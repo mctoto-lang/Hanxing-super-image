@@ -27,3 +27,16 @@ export function formatCnDateTime(input: string | number | Date | null | undefine
   const [h, min, s] = time.split(":")
   return `${y}年${m}月${d}日${h}时${min}分${s}秒`
 }
+
+/** 日期分组标签：今天 / 昨天 / 前天 / 2026年8月19日 */
+export function formatDayLabel(date: Date): string {
+  const startOfDay = (d: Date) =>
+    new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+  const diffDays = Math.round(
+    (startOfDay(new Date()) - startOfDay(date)) / 86_400_000,
+  )
+  if (diffDays === 0) return "今天"
+  if (diffDays === 1) return "昨天"
+  if (diffDays === 2) return "前天"
+  return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`
+}

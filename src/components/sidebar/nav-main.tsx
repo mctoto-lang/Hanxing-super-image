@@ -3,7 +3,8 @@
 import * as React from "react"
 import { ChevronRight } from "lucide-react"
 import Link from "next/link"
-import { usePathname } from "next/navigation"
+import { videoNavigationUrl } from "@/lib/video/workspace-url"
+import { usePathname, useSearchParams } from "next/navigation"
 
 import {
   Collapsible,
@@ -55,6 +56,7 @@ function CollapsibleItem({
   active: boolean
 }) {
   const pathname = usePathname()
+  const conversation = useSearchParams().get("c")
   const hasSub = (item.items?.length ?? 0) > 0
   // 父组展开条件：自身命中 或 任一子项命中（在子页面时保持展开）
   const subActive =
@@ -109,7 +111,7 @@ function CollapsibleItem({
                 <SidebarMenuSubItem key={subItem.title}>
                   <SidebarMenuSubButton
                     isActive={subItemActive}
-                    render={<Link href={subItem.url} />}
+                    render={<Link href={videoNavigationUrl(subItem.url, pathname, conversation)} />}
                   >
                     <span>{subItem.title}</span>
                   </SidebarMenuSubButton>

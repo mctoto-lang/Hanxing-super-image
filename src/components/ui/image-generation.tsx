@@ -12,6 +12,7 @@ export function ImageGeneration({
   resolution = "1024 × 1024",
   showMeta = true,
   ratio = "1 / 1",
+  label = "Generating image",
   className,
 }: {
   prompt?: string
@@ -21,6 +22,7 @@ export function ImageGeneration({
   showMeta?: boolean
   /** 画布宽高比（CSS aspect-ratio 值），默认 1:1 */
   ratio?: string
+  label?: string
   className?: string
 }) {
   return (
@@ -28,7 +30,7 @@ export function ImageGeneration({
       <div
         className="igCanvas"
         role="img"
-        aria-label="Generating image"
+        aria-label={label}
         style={{ aspectRatio: ratio }}
       >
         <span className="igDots" aria-hidden />
@@ -37,7 +39,7 @@ export function ImageGeneration({
       </div>
       {showMeta ? (
         <div className="igMeta">
-          <span className="igLabel">Generating image</span>
+          <span className="igLabel">{label}</span>
           <span className="igPrompt">“{prompt}”</span>
         </div>
       ) : null}

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>StarChart — Fold</title>
+  <rect width="64" height="64" rx="14" fill="#29223D"/>
+  <path fill="#F9F5FF" d="M24 11h29l-8.8 11H25l-9 6.7-4-5.4Z"/>
+  <path fill="#BCA4E8" d="m12 23.3 12.5-4.5 24.9 15.3 2.6 6.7-13.4 5.6-24.3-16c-2.8-1.7-3.8-4.3-2.3-7.1Z"/>
+  <path fill="#F9F5FF" d="M40 52.8H10l9.3-11.4h19.3L50 34.2c3.8 2.2 3.3 5.9 1.1 8.2Z"/>
+</svg>

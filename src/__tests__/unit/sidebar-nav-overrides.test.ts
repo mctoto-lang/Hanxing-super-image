@@ -177,10 +177,9 @@ describe("video/selection 占位导航", () => {
     ])
     const video = groups.find((g) => g.title === "视频生成")
     expect(video?.items?.map((i) => i.title)).toEqual([
-      "视频创作",
+      "视频生成",
       "视频复刻",
-      "带货视频",
-      "批量生成",
+      "营销工具",
       "我的作品",
     ])
     const selection = groups.find((g) => g.title === "选品工具")
@@ -201,7 +200,7 @@ describe("video/selection 占位导航", () => {
     expect(titles).toContain("视频生成")
     expect(titles).not.toContain("选品工具")
 
-    const custom = titlesOf(
+    const custom = buildNavMain(
       mkCtx({
         modules: ["video"],
         enterprise: { navTitleOverrides: { video: "视频工作台" } },

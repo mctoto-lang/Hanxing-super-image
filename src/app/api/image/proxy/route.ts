@@ -8,6 +8,8 @@ import {
   type StorageConfig,
 } from "@/lib/storage/config"
 import { signUploadToken } from "@/lib/storage/upload-token"
+import { SELECTION_COVER_PREFIX } from "@/lib/selection/cover-key"
+import { isPrivateVideoKey } from "@/lib/video/media-key"
 
 /**
  * 图片代理（手册 §10.7 防 SSRF）
@@ -84,6 +86,7 @@ function extractTenantSegment(pathname: string, cfg: StorageConfig): string | nu
   if (p.startsWith("uploads/")) {
     return p.split("/")[1] || null
   }
+  if (p.startsWith(SELECTION_COVER_PREFIX)) return p.slice(SELECTION_COVER_PREFIX.length).split("/")[0] || null
   for (const prefix of [
     cfg.refPrefix,
     cfg.generatePrefix,
@@ -243,7 +246,14 @@ export async function GET(request: Request) {
   }
 
   // 租户绑定：平台存储上的租户内容只允许本企业用户/超管访问
-  const tenantSeg = extractTenantSegment(targetUrl.pathname, cfg)
+  let pathname: string
+  try { pathname = decodeURIComponent(targetUrl.pathname) }
+  catch { return new NextResponse("invalid path", { status: 400 }) }
+  if (isOwnStorageHost(targetUrl, cfg) &&
+      (pathname.startsWith("/api/video/") || isPrivateVideoKey(pathname.replace(/^\/+/, ""), cfg.configPrefix))) {
+    return new NextResponse("private video media", { status: 403 })
+  }
+  const tenantSeg = extractTenantSegment(pathname, cfg)
   if (
     tenantSeg &&
     !session.user.isSuperAdmin &&

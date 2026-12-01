@@ -23,6 +23,7 @@ const eslintConfig = defineConfig([
     ".zcode/**",
     // 浏览器验证与探针脚本的临时目录（已写入 .git/info/exclude）
     ".zcode-tmp/**",
+    ".tmp/**",
   ]),
   {
     rules: {

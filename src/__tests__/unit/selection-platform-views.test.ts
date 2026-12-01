@@ -8,9 +8,6 @@ import {
   platformsForCategory,
 } from "@/lib/selection/platforms"
 import {
-  BOOKMARK_SORT_LABELS,
-  BOOKMARK_SORTS,
-  isBookmarkSort,
   isCalendarDate,
   parsePoolFilter,
   platformSwitchQuery,
@@ -220,12 +217,6 @@ describe("平台标签视图 URL 状态", () => {
     expect(poolHref("/selection/discover", {}, { page: 1, pageSize: 25 })).toBe("/selection/discover")
   })
 
-  it("我的选品排序键", () => {
-    expect(BOOKMARK_SORTS).toEqual(["newest", "price_asc", "price_desc", "sales_desc", "likes_desc"])
-    expect(isBookmarkSort("likes_desc")).toBe(true)
-    expect(isBookmarkSort("views_desc")).toBe(false)
-    expect(BOOKMARK_SORT_LABELS.newest).toBe("最近收藏")
-  })
 })
 
 describe("任务跳转路由", () => {

@@ -226,20 +226,22 @@ export function SocialCard({
           </div>
         </div>
       )}
-      <div className="absolute left-2 top-2 flex flex-wrap gap-1">
-        {badges.slice(0, 3).map((b) => (
-          <span
-            key={b.text}
-            className={cn(
-              "rounded-sm px-1.5 py-0.5 text-[10px] font-medium backdrop-blur-sm",
-              b.tone === "amber" ? "bg-amber-400/90 text-amber-950" : "bg-black/70 text-white",
-            )}
-          >
-            {b.text}
-          </span>
-        ))}
+      <div className="absolute inset-x-2 top-2 z-10 flex items-start gap-1">
+        <div className="flex min-w-0 flex-1 flex-wrap gap-1">
+          {badges.slice(0, 3).map((b) => (
+            <span
+              key={b.text}
+              className={cn(
+                "max-w-full rounded-sm px-1.5 py-0.5 text-[10px] font-medium backdrop-blur-sm [overflow-wrap:anywhere]",
+                b.tone === "amber" ? "bg-amber-400/90 text-amber-950" : "bg-black/70 text-white",
+              )}
+            >
+              {b.text}
+            </span>
+          ))}
+        </div>
+        <CardActions item={item} {...rest} />
       </div>
-      <CardActions item={item} {...rest} />
     </motion.div>
   )
 }

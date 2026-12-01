@@ -402,7 +402,7 @@ function mapTemuDetail(row: Row): PartialNormalized {
     currency: S(row, "currency") ?? "USD",
     rating: money(N(row, "rating")),
     reviewCount: N(row, "reviewCount"),
-    images: gallery.length > 0 ? gallery : cover ? [cover] : null,
+    images: listOrNull(unique([cover, ...gallery])),
     videos: video ? [video] : null,
     categoryPath: splitPath(S(row, "categoryPath")),
     tags: tagsOf(
@@ -424,7 +424,7 @@ function mapShopifyProducts(row: Row): PartialNormalized {
     originalPrice: money(N(priceObj, "previous")),
     currency: S(source, "currency"),
     sellerName: S(row, "brand") ?? S(source, "retailer"),
-    images: urlArray(row.medias, "url", "src"),
+    images: listOrNull((urlArray(row.medias, "url", "src") ?? []).filter(url => !isDirectVideoUrl(url))),
     categoryPath: strArray(row.categories),
     tags: strArray(row.tags) ?? tagsOf(row.fullyOutOfStock === true ? "全线售罄" : null),
   }
@@ -487,7 +487,7 @@ function mapPinterest(row: Row): PartialNormalized {
     firstHttp(row.image, row.imageUrl, imageUrls.original) ??
     firstHttp(imageUrls["736x"], imageUrls["474x"], row.thumbnailUrl) ??
     (urlArray(row.images, "url", "src") ?? [])[0] ??
-    null
+    firstHttp(row.videoThumbnailUrl)
   return {
     externalId: S(row, "id", "pinId"),
     // link 是外跳商家链接（无外跳时 null），只有 url 才是 Pin 自身
@@ -577,7 +577,8 @@ function fbMedia(row: Row): { images: string[] | null; videos: string[] | null }
       })
       .map((a) => firstHttp(S(a, "url"))),
   )
-  return { images: listOrNull(images), videos: listOrNull(videos) }
+  const thumbnails = atts.map(a => firstHttp(a.thumbnailUrl, a.thumbnail, obj(a.thumbnail).uri))
+  return { images: listOrNull(images) ?? listOrNull(unique(thumbnails)), videos: listOrNull(videos) }
 }
 
 /**
@@ -657,7 +658,7 @@ function mapX(row: Row): PartialNormalized {
     sharesCount: N(row, "retweetCount"),
     viewsCount: N(row, "viewCount"),
     sellerName: S(author, "username", "name"),
-    images: listOrNull(photos),
+    images: listOrNull(photos) ?? listOrNull(unique([firstHttp(videoMedia?.mediaUrl)])),
     videos: video ? [video] : null,
     hashtags: xHashtags(row),
     publishedAt: toDate(row.createdAt),
@@ -707,7 +708,7 @@ function mapEtsyTrending(row: Row): PartialNormalized {
     reviewCount: N(row, "review_count") ?? parseCountText(row.review_count),
     likesCount: N(row, "favorites"),
     sellerName: S(row, "shop_name"),
-    images: null,
+    images: urlArray(row.images, "url") ?? listOrNull(unique([firstHttp(row.image_url, row.imageUrl, row.image)])),
     category: S(row, "keyword"),
     tags: tagsOf(
       N(row, "trending_score") != null ? `热度 ${N(row, "trending_score")}` : null,
@@ -805,6 +806,7 @@ export function normalizeReviewItem(row: Row): NormalizedReview {
     "reviewId",
     "review_id",
     "externalId",
+    "transactionId",
   )
   const content = S(
     row,
@@ -818,7 +820,7 @@ export function normalizeReviewItem(row: Row): NormalizedReview {
     "reviewContent",
   )
   const authorName =
-    S(row, "authorName", "username", "reviewerName", "ownerUsername", "author", "name", "userName") ??
+    S(row, "authorName", "username", "reviewerName", "ownerUsername", "author", "name", "userName", "buyerName") ??
     S(author, "username", "name", "nickName") ??
     S(authorMeta, "nickName", "name", "username") ??
     S(commenter, "name", "username")

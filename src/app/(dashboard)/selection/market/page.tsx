@@ -6,15 +6,14 @@ import { db } from "@/db/client"
 import { selectionTasks } from "@/db/schema"
 import { requireUserContext } from "@/lib/auth/session"
 import { NoPermission } from "@/components/shared/no-permission"
-import { PageHeader } from "@/components/shared/page-header"
 import { TablePagination, parsePageSizeParam } from "@/components/shared/table-pagination"
 import { Button } from "@/components/ui/button"
 import { SelectionActiveTaskBanner } from "@/components/selection/active-task-banner"
 import { PlatformTabs } from "@/components/selection/platform-tabs"
+import { PlatformDigests } from "@/components/selection/platform-digests"
 import { PoolFilterBar } from "@/components/selection/pool-filter-bar"
 import { PoolGrid } from "@/components/selection/pool-grid"
 import { SelectionEmpty } from "@/components/selection/empty-state"
-import { KpiStrip, poolKpiItems } from "@/components/selection/kpi-strip"
 import { platformLabel } from "@/components/selection/labels"
 import { platformView, sortOptionsFor } from "@/lib/selection/platform-views"
 import { isPoolSort } from "@/lib/selection/pool-types"
@@ -24,7 +23,6 @@ import { parseUuid } from "@/lib/selection/ids"
 import {
   getSelectionPoolCountsAction,
   getSelectionPoolMetaAction,
-  getSelectionPoolStatsAction,
   getSelectionResultsPoolAction,
 } from "@/server/actions/selection"
 
@@ -39,8 +37,7 @@ function first(v: string | string[] | undefined): string {
 
 /**
  * 市场分析 = 社媒帖子流的平台标签视图（TikTok / Instagram / Pinterest / Reddit /
- * X / Facebook 各自独立）：每个平台用自己的 KPI 与互动指标（跨平台把播放 / 点赞 /
- * 保存混加没有意义），卡片与详情按平台定制，带视频的帖子可在详情里播放。
+ * X / Facebook 各自独立）。卡片和详情使用各平台的互动指标，详情支持视频播放。
  */
 export default async function SelectionMarketPage({
   searchParams,
@@ -100,7 +97,7 @@ export default async function SelectionMarketPage({
     dateTo: filter.dateTo || undefined,
   }
 
-  const [activeTasks, pool, stats, meta] = await Promise.all([
+  const [activeTasks, pool, meta] = await Promise.all([
     db
       .select({
         id: selectionTasks.id,
@@ -122,17 +119,11 @@ export default async function SelectionMarketPage({
       .orderBy(desc(selectionTasks.createdAt))
       .limit(5),
     getSelectionResultsPoolAction({ ...actionInput, page, pageSize }),
-    getSelectionPoolStatsAction(actionInput),
     getSelectionPoolMetaAction({ platform }),
   ])
 
   if (!pool.ok) {
-    return (
-      <div className="space-y-6">
-        <PageHeader title="市场分析" description="社媒平台帖子热度流。" />
-        <p className="text-sm text-destructive">{pool.error}</p>
-      </div>
-    )
+    return <p className="text-sm text-destructive">{pool.error}</p>
   }
 
   const query = poolQuery({ ...filter, sort })
@@ -142,11 +133,6 @@ export default async function SelectionMarketPage({
 
   return (
     <div className="space-y-4">
-      <PageHeader
-        title="市场分析"
-        description="社媒平台帖子热度流：按平台标签独立查看各平台的帖子与互动数据，点击卡片看详情（带视频的可直接播放）、可加入竞品监控。"
-      />
-
       <SelectionActiveTaskBanner initialTasks={activeTasks} />
 
       <PlatformTabs
@@ -156,12 +142,11 @@ export default async function SelectionMarketPage({
         filter={filter}
         basePath={BASE_PATH}
       >
+        <PlatformDigests key={platform} platform={platform} />
         <Button variant="outline" size="sm" nativeButton={false} render={<Link href={scrapeHref} />}>
           抓取 {platformLabel(platform)} 数据
         </Button>
       </PlatformTabs>
-
-      <KpiStrip items={poolKpiItems(platform, stats.ok ? stats.stats : null)} />
 
       <PoolFilterBar
         state={filter}
@@ -201,8 +186,7 @@ export default async function SelectionMarketPage({
             basePath={BASE_PATH}
             columns={platformView(platform).columns}
             bookmarkedIds={pool.bookmarkedIds}
-            monitoredUrls={pool.monitoredUrls}
-            monitoredIds={pool.monitoredIds}
+            monitorTargets={pool.monitorTargets}
           />
           <TablePagination
             page={pool.page}

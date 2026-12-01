@@ -1,4 +1,4 @@
-import { and, asc, eq, lte, sql } from "drizzle-orm"
+import { and, asc, eq, inArray, lte, sql } from "drizzle-orm"
 import { db } from "@/db/client"
 import { selectionMonitors, selectionTasks } from "@/db/schema"
 import {
@@ -13,6 +13,7 @@ import {
   isSelectionPlatform,
 } from "@/lib/selection/platforms"
 import { resolveSelectionToken } from "@/lib/selection/provider-config"
+import { lockSelectionTarget } from "@/server/services/selection-objects"
 
 /**
  * 竞品监控调度核心（0106，worker 调度循环与手动「立即抓取」共用）
@@ -36,6 +37,8 @@ interface RunSpec {
   actorId: string
   maxResults: number
   estimatedCredits: number
+  actorInput: Record<string, unknown>
+  actorOptions: { timeoutSecs?: number; memoryMB?: number }
 }
 
 /**
@@ -53,7 +56,7 @@ export async function runDueMonitorsOnce(
 }> {
   const { force = false, enterpriseId } = opts
   const now = new Date()
-  const conds = [eq(selectionMonitors.status, "active")]
+  const conds = [eq(selectionMonitors.status, "active"), eq(selectionMonitors.scheduleMode, "interval")]
   if (!force) conds.push(lte(selectionMonitors.nextRunAt, now))
   if (enterpriseId) conds.push(eq(selectionMonitors.enterpriseId, enterpriseId))
   const candidates = await db
@@ -82,6 +85,7 @@ export async function runDueMonitorsOnce(
           and(
             eq(selectionMonitors.id, monitor.id),
             eq(selectionMonitors.status, "active"),
+            eq(selectionMonitors.scheduleMode, "interval"),
             ...(force
               ? []
               : [lte(selectionMonitors.nextRunAt, now), eq(selectionMonitors.runCount, monitor.runCount)]),
@@ -106,14 +110,16 @@ export async function runDueMonitorsOnce(
 /** 创建监控目标的一次重抓任务（monitor 指标 + review 评论，reddit 合一） */
 export async function createMonitorRunTasks(
   monitorId: string,
+  opts: { userId?: string; manual?: boolean } = {},
 ): Promise<"ran" | "paused" | "skipped"> {
   const [monitor] = await db
     .select()
     .from(selectionMonitors)
     .where(eq(selectionMonitors.id, monitorId))
     .limit(1)
-  if (!monitor || monitor.status !== "active") return "skipped"
+  if (!monitor || (!opts.manual && (monitor.status !== "active" || monitor.scheduleMode !== "interval"))) return "skipped"
   if (!isSelectionPlatform(monitor.platform)) return "skipped"
+  const payerId = opts.manual ? opts.userId! : monitor.userId
   const cfg = SELECTION_PLATFORM_CONFIGS[monitor.platform]
   const mon = cfg.monitor
   if (!mon || (!mon.metricsActorId && !mon.reviewActorId)) return "skipped"
@@ -134,6 +140,7 @@ export async function createMonitorRunTasks(
   if (inFlight.length > 0) return "skipped"
 
   const cred = await resolveSelectionToken({ enterpriseId: monitor.enterpriseId })
+  if (!cred && opts.manual) throw new Error("请联系管理员配置 Apify 抓取凭证")
   if (!cred) {
     await pauseMonitor(
       monitor.id,
@@ -168,6 +175,8 @@ export async function createMonitorRunTasks(
       specs.push({
         taskType: "monitor",
         actorId: built.actorId,
+        actorInput: built.runInput,
+        actorOptions: { timeoutSecs: built.timeoutSecs, memoryMB: built.memoryMB },
         maxResults: 1,
         estimatedCredits: estimateCredits(monitor.platform, "monitor", 1),
       })
@@ -185,22 +194,41 @@ export async function createMonitorRunTasks(
       specs.push({
         taskType: "review",
         actorId: built.actorId,
+        actorInput: built.runInput,
+        actorOptions: { timeoutSecs: built.timeoutSecs, memoryMB: built.memoryMB },
         maxResults: reviewMax,
         estimatedCredits: estimateCredits(monitor.platform, "review", reviewMax),
       })
     }
     if (specs.length === 0) return "skipped"
 
-    await db.transaction(async (tx) => {
+    const created = await db.transaction(async (tx) => {
+      await lockSelectionTarget(tx, monitor.enterpriseId, monitor.targetUrl)
+      const [current] = await tx.select({ status: selectionMonitors.status, scheduleMode: selectionMonitors.scheduleMode })
+        .from(selectionMonitors)
+        .where(eq(selectionMonitors.id, monitorId))
+        .limit(1)
+      if (!current || (!opts.manual && (current.status !== "active" || current.scheduleMode !== "interval"))) return false
+      const [busy] = await tx.select({ id: selectionTasks.id }).from(selectionTasks).where(and(
+        eq(selectionTasks.enterpriseId, monitor.enterpriseId), eq(selectionTasks.platform, monitor.platform),
+        sql`(${selectionTasks.monitorId} = ${monitorId} or ${selectionTasks.searchParams}->>'targetUrl' = ${monitor.targetUrl})`,
+        inArray(selectionTasks.taskType, specs.map(spec => spec.taskType)),
+        sql`${selectionTasks.status}::text in ('queued','processing')`,
+      )).limit(1)
+      if (busy) return false
       for (const spec of specs) {
         const [t] = await tx
           .insert(selectionTasks)
           .values({
             enterpriseId: monitor.enterpriseId,
-            userId: monitor.userId,
+            userId: payerId,
             taskType: spec.taskType,
             platform: monitor.platform,
             actorId: spec.actorId,
+            actorInput: spec.actorInput,
+            actorOptions: spec.actorOptions,
+            adapterVersion: "workspace-v1",
+            trigger: opts.manual ? "manual" : "schedule",
             searchParams: params,
             keyword: (monitor.title ?? monitor.targetUrl).slice(0, 255),
             country: monitor.country,
@@ -213,7 +241,7 @@ export async function createMonitorRunTasks(
           .returning({ id: selectionTasks.id })
         await deductUserCredits({
           enterpriseId: monitor.enterpriseId,
-          userId: monitor.userId,
+          userId: payerId,
           amount: spec.estimatedCredits,
           taskId: t!.id,
           type: "selection_deduct",
@@ -221,9 +249,12 @@ export async function createMonitorRunTasks(
           tx,
         })
       }
+      if (opts.manual) await tx.update(selectionMonitors).set({ lastRunAt: new Date(), runCount: sql`${selectionMonitors.runCount} + 1`, updatedAt: new Date() }).where(eq(selectionMonitors.id, monitorId))
+      return true
     })
-    return "ran"
+    return created ? "ran" : "skipped"
   } catch (err) {
+    if (opts.manual) throw err
     if (err instanceof CreditsInsufficientError) {
       await pauseMonitor(
         monitor.id,

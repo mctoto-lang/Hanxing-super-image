@@ -208,7 +208,8 @@ describe("监控/评论入参组装", () => {
       buildActorInput({ ...base, platform: "etsy", taskType: "monitor", maxResults: 1 }),
     ).toThrow(/无指标重抓能力/)
     const r = buildActorInput({ ...base, platform: "etsy", taskType: "review", maxResults: 40 })
-    expect(r.runInput).toEqual({ productUrls: [base.params.targetUrl], maxReviewsPerListing: 40 })
+    expect(r.actorId).toBe("sourabhbgp/etsy-scraper")
+    expect(r.runInput).toEqual({ mode: "reviews", reviewScope: "listing", reviewSources: [base.params.targetUrl], reviewSort: "recency", maxItems: 40 })
   })
 
   it("Pinterest 市场搜索换 automation-lab：searchQueries+maxPins", () => {

@@ -1,15 +1,15 @@
-import { and, eq, gte, ilike, inArray, lt, or, sql } from "drizzle-orm"
+import { and, eq, gte, ilike, inArray, isNull, lt, or, sql } from "drizzle-orm"
 import { db } from "@/db/client"
 import {
   creditTransactions,
   enterprises,
   generationTasks,
-  selectionTasks,
   taskSourceEnum,
   users,
   creditTxTypeEnum,
 } from "@/db/schema"
 import { createRewardNotice } from "@/server/services/reward-notice-service"
+import { listVideoLedgerBills, type VideoLedgerBill } from "@/server/services/video-ledger"
 
 type CreditTxType = (typeof creditTxTypeEnum.enumValues)[number]
 
@@ -592,9 +592,11 @@ export async function listTransactions(opts: {
       userName: string | null
       /** 关联生图任务的 source（对话 / 无任务流水为 null） */
       source: string | null
+      videoBill: VideoLedgerBill | null
     }
   >
   total: number
+  netConsumption: number
 }> {
   const {
     enterpriseId,
@@ -622,7 +624,9 @@ export async function listTransactions(opts: {
     conds.push(
       inArray(creditTransactions.type, ["selection_deduct", "selection_refund"]),
     )
-  } else if (module) {
+  } else if (module === "video") {
+    conds.push(inArray(creditTransactions.type, ["video_deduct", "video_refund"]))
+  } else if (module && taskSourceEnum.enumValues.some((source) => source === module)) {
     conds.push(
       eq(
         generationTasks.source,
@@ -634,8 +638,14 @@ export async function listTransactions(opts: {
   if (toEnd) conds.push(lt(creditTransactions.createdAt, toEnd))
   const where = and(...conds)
 
-  // 模块推导：taskId → generation_task.source；join 不到再看 selection_task
-  const sourceExpr = sql<string | null>`coalesce(${generationTasks.source}::text, case when ${selectionTasks.id} is not null then 'selection' else null end)`
+  // 视频和选品的交易类型已直接记录模块，其余通过所属企业的生图任务追溯。
+  const sourceExpr = sql<string | null>`case
+    when ${creditTransactions.type}::text in ('video_deduct','video_refund') then 'video'
+    when ${creditTransactions.type}::text in ('selection_deduct','selection_refund') then 'selection'
+    else ${generationTasks.source}::text end`
+  const actorMatch = and(eq(creditTransactions.userId, users.id),
+    or(eq(users.enterpriseId, enterpriseId), and(isNull(users.enterpriseId), eq(users.isSuperAdmin, true))))
+  const imageTaskMatch = and(eq(creditTransactions.taskId, generationTasks.id), eq(generationTasks.enterpriseId, enterpriseId))
 
   const joinUsers = () =>
     db
@@ -646,31 +656,38 @@ export async function listTransactions(opts: {
         source: sourceExpr,
       })
       .from(creditTransactions)
-      .leftJoin(users, eq(creditTransactions.userId, users.id))
-      .leftJoin(generationTasks, eq(creditTransactions.taskId, generationTasks.id))
-      .leftJoin(selectionTasks, eq(creditTransactions.taskId, selectionTasks.id))
+      .leftJoin(users, actorMatch)
+      .leftJoin(generationTasks, imageTaskMatch)
 
-  const [rows, [{ count }]] = await Promise.all([
+  const [rows, [{ count, netConsumption }]] = await Promise.all([
     joinUsers()
       .where(where)
-      .orderBy(sql`${creditTransactions.createdAt} DESC`)
+      .orderBy(sql`${creditTransactions.createdAt} DESC, ${creditTransactions.id} DESC`)
       .limit(limit)
       .offset(offset),
     db
-      .select({ count: sql<number>`count(*)::int` })
+      .select({
+        count: sql<number>`count(*)::int`,
+        netConsumption: sql<number>`-coalesce(sum(${creditTransactions.amount}) filter (where ${creditTransactions.type}::text in (
+          'consumption','refund','allocation_deduct','allocation_refund','selection_deduct','selection_refund','video_deduct','video_refund'
+        )),0)`.mapWith(Number),
+      })
       .from(creditTransactions)
-      .leftJoin(users, eq(creditTransactions.userId, users.id))
-      .leftJoin(generationTasks, eq(creditTransactions.taskId, generationTasks.id))
-      .leftJoin(selectionTasks, eq(creditTransactions.taskId, selectionTasks.id))
+      .leftJoin(users, actorMatch)
+      .leftJoin(generationTasks, imageTaskMatch)
       .where(where),
   ])
 
+  const taskIds = [...new Set(rows.flatMap((row) => row.source === "video" && row.tx.taskId ? [row.tx.taskId] : []))]
+  const bills = await listVideoLedgerBills(enterpriseId, taskIds)
+  const byTask = new Map(bills.map((bill) => [bill.taskId, bill]))
   return {
-    items: rows.map((r) => ({
-      ...r.tx,
-      userName: r.name || r.username || null,
-      source: r.source ?? null,
-    })),
+    items: rows.map((r) => {
+      const bill = r.source === "video" && r.tx.taskId ? byTask.get(r.tx.taskId) : null
+      return { ...r.tx, userName: r.name || r.username || null, source: r.source ?? null,
+        videoBill: bill && r.tx.userId === bill.userId ? bill : null }
+    }),
     total: count,
+    netConsumption,
   }
 }

@@ -70,6 +70,20 @@ export function verifyUploadToken(
   const s = searchParams.get("s") ?? ""
   if (!Number.isInteger(e) || e < Math.floor(Date.now() / 1000)) return false
   const expected = mac(pathname, e)
-  if (expected.length !== s.length) return false
+  if (!/^[a-f0-9]{64}$/.test(s)) return false
   return timingSafeEqual(Buffer.from(expected, "utf8"), Buffer.from(s, "utf8"))
+}
+
+/** The worker validates ownership before delegating read access to one provider. */
+export const VIDEO_INPUT_TOKEN_TTL_SEC = 2 * 60 * 60
+
+export function signVideoInputToken(pathname: string): string {
+  if (!pathname.startsWith("/api/video/media/") || pathname.includes("?") || pathname.includes("#")) {
+    throw new Error("无效的视频素材路径")
+  }
+  const url = new URL(pathname, env.NEXT_PUBLIC_APP_URL)
+  const e = Math.floor(Date.now() / 1000) + VIDEO_INPUT_TOKEN_TTL_SEC
+  url.searchParams.set("e", String(e))
+  url.searchParams.set("s", mac(url.pathname, e))
+  return url.href
 }

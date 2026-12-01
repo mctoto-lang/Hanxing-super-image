@@ -42,6 +42,7 @@ export interface EditableGroup {
   description: string | null
   allowedModels: string[]
   allowedChatModels: string[]
+  allowedVideoModels: string[]
   allowedPages: string[]
   maxConcurrent: number
   priority: number
@@ -105,6 +106,7 @@ export function GroupEditDialog({
   group,
   imageModels,
   chatModels,
+  videoModels,
   baseOptions,
   temuOptions,
   temuEnabled,
@@ -112,6 +114,7 @@ export function GroupEditDialog({
   group: EditableGroup
   imageModels: GroupModelOption[]
   chatModels: GroupModelOption[]
+  videoModels: GroupModelOption[]
   /** 模块勾选项（企业已开通范围内，由页面按 enabledModules 预过滤） */
   baseOptions: ModuleOption[]
   temuOptions: ModuleOption[]
@@ -142,6 +145,9 @@ export function GroupEditDialog({
   const [chatSelected, setChatSelected] = React.useState<ReadonlySet<string>>(
     () => new Set(group.allowedChatModels),
   )
+  const [videoSelected, setVideoSelected] = React.useState<ReadonlySet<string>>(
+    () => new Set(group.allowedVideoModels),
+  )
 
   React.useEffect(() => {
     if (open) {
@@ -154,6 +160,7 @@ export function GroupEditDialog({
       setPages(new Set(group.allowedPages))
       setImageSelected(new Set(group.allowedModels))
       setChatSelected(new Set(group.allowedChatModels))
+      setVideoSelected(new Set(group.allowedVideoModels))
       setServerError(null)
     }
   }, [open, form, group])
@@ -172,6 +179,7 @@ export function GroupEditDialog({
   const staleChatIds = [...chatSelected].filter(
     (id) => !chatModels.some((m) => m.id === id),
   )
+  const staleVideoIds = [...videoSelected].filter((id) => !videoModels.some((m) => m.id === id))
   const removeStale = (
     setter: React.Dispatch<React.SetStateAction<ReadonlySet<string>>>,
   ) => (id: string) =>
@@ -202,6 +210,7 @@ export function GroupEditDialog({
       allowedPages: [...pages] as never,
       allowedModels: [...imageSelected],
       allowedChatModels: [...chatSelected],
+      allowedVideoModels: [...videoSelected],
       maxConcurrent: values.maxConcurrent,
       priority: values.priority,
     })
@@ -389,6 +398,8 @@ export function GroupEditDialog({
                 items={staleChatIds.map((id) => ({ id, label: id }))}
                 onRemove={removeStale(setChatSelected)}
               />
+              <GroupModelPicker label="可用视频模型" options={videoModels} selected={videoSelected} onChange={setVideoSelected} />
+              <StalePickRow items={staleVideoIds.map((id) => ({ id, label: id }))} onRemove={removeStale(setVideoSelected)} />
               {serverError ? (
                 <p className="text-sm text-destructive">{serverError}</p>
               ) : null}

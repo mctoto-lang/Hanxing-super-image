@@ -161,6 +161,7 @@ export async function startActorRun(input: {
   actorId: string
   runInput: Record<string, unknown>
   maxResults: number
+  maxTotalChargeUsd?: number
   /** Apify 侧最长运行秒数（默认 10 分钟） */
   timeoutSecs?: number
   /** 申请的运行内存（MB；缺省用 Actor 默认值） */
@@ -174,6 +175,7 @@ export async function startActorRun(input: {
   const qs = new URLSearchParams({
     timeout: String(input.timeoutSecs ?? 600),
     maxItems: String(input.maxResults),
+    maxTotalChargeUsd: String(input.maxTotalChargeUsd ?? Math.min(10, Math.max(0.5, input.maxResults * 0.02))),
   })
   if (input.memoryMB != null) qs.set("memory", String(input.memoryMB))
   const data = (await apifyFetch(

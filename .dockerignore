@@ -10,6 +10,12 @@ Dockerfile
 coverage
 uploads
 backups
+.tmp
+.zcode
+.zcode-tmp
+.mimosa
+chrome-zcode-profile
+debug.log
 *.sqlite
 *.db
 .pnpm-store

@@ -83,6 +83,11 @@ export const selectionTasks = pgTable(
     actorId: varchar("actor_id", { length: 255 }).notNull(),
     /** 表单原始参数（不同平台字段不同，jsonb 灵活存储） */
     searchParams: jsonb("search_params").$type<Record<string, unknown>>().notNull(),
+    /** Freeze input alongside actor ID so registry upgrades do not change queued runs. */
+    actorInput: jsonb("actor_input").$type<Record<string, unknown>>(),
+    actorOptions: jsonb("actor_options").$type<{ timeoutSecs?: number; memoryMB?: number }>(),
+    adapterVersion: varchar("adapter_version", { length: 32 }).default("legacy-v1").notNull(),
+    trigger: varchar("trigger", { length: 16 }).default("manual").notNull(),
     /** 展示用关键词（列表/筛选用；非关键词型任务存目标描述如店铺域名） */
     keyword: varchar("keyword", { length: 255 }),
     /** 抓取目标国家/站点（ISO 码大写，如 US；平台无国家参数时为 null） */
@@ -196,7 +201,7 @@ export const selectionResults = pgTable(
 )
 
 /**
- * 选品收藏（我的选品页；按用户隔离，集合用 collectionName 字符串分组不建表）
+ * 选品收藏。sharedAt 为空时仅收藏者可见。
  */
 export const selectionBookmarks = pgTable(
   "selection_bookmark",
@@ -214,6 +219,7 @@ export const selectionBookmarks = pgTable(
     collectionName: varchar("collection_name", { length: 100 }),
     /** high / medium / low */
     priority: varchar("priority", { length: 16 }),
+    sharedAt: timestamp("shared_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),
@@ -224,6 +230,7 @@ export const selectionBookmarks = pgTable(
   (t) => [
     uniqueIndex("sb_user_result").on(t.userId, t.resultId),
     index("sb_user_created").on(t.userId, t.createdAt),
+    index("sb_shared_created").on(t.sharedAt, t.id).where(sql`${t.sharedAt} is not null`),
   ],
 )
 
@@ -270,6 +277,8 @@ export const selectionMonitors = pgTable(
     lastMetricsAt: timestamp("last_metrics_at", { withTimezone: true }),
     /** 重抓间隔（小时；6/12/24/48/72） */
     intervalHours: integer("interval_hours").default(24).notNull(),
+    scheduleMode: varchar("schedule_mode", { length: 16 }).default("manual").notNull(),
+    changeThreshold: integer("change_threshold").default(0).notNull(),
     /** 是否随重抓一起抓评论（平台支持时） */
     trackReviews: boolean("track_reviews").default(true).notNull(),
     /** 单次评论抓取条数上限 */
@@ -338,6 +347,7 @@ export const selectionReviews = pgTable(
     uniqueIndex("srv_task_dedupe").on(t.taskId, t.dedupeKey),
     index("srv_ent_platform").on(t.enterpriseId, t.platform, t.scrapedAt),
     index("srv_monitor").on(t.monitorId, t.scrapedAt),
+    index("sr_object_sample").on(t.enterpriseId, t.platform, t.targetUrl, t.publishedAt),
   ],
 )
 

@@ -97,22 +97,6 @@ export function poolHref(
   return qs ? `${basePath}?${qs}` : basePath
 }
 
-/** 我的选品排序键（URL 驱动；"use server" 文件不能导出同步函数，放这里供页面与 action 共用） */
-export const BOOKMARK_SORTS = ["newest", "price_asc", "price_desc", "sales_desc", "likes_desc"] as const
-export type BookmarkSort = (typeof BOOKMARK_SORTS)[number]
-
-export const BOOKMARK_SORT_LABELS: Record<BookmarkSort, string> = {
-  newest: "最近收藏",
-  price_asc: "价格从低到高",
-  price_desc: "价格从高到低",
-  sales_desc: "销量优先",
-  likes_desc: "点赞优先",
-}
-
-export function isBookmarkSort(v: string): v is BookmarkSort {
-  return (BOOKMARK_SORTS as readonly string[]).includes(v)
-}
-
 /** 平台标签切换：保留其它筛选，但国家 / 来源任务 / 搜索词属于原平台，切换时清掉 */
 export function platformSwitchQuery(state: PoolFilterState, nextPlatform: string): Record<string, string | undefined> {
   return poolQuery({

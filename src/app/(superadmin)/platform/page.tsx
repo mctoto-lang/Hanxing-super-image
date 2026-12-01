@@ -168,7 +168,7 @@ async function ImageDashboard({ range }: { range: number }) {
         <StatCard icon={<Timer className="size-3.5 text-chart-4" />} label="平均生成耗时">
           {avgDuration ?? "—"}
         </StatCard>
-        <StatCard icon={<Coins className="size-3.5 text-chart-3" />} label="今日积分消耗">
+        <StatCard icon={<Coins className="size-3.5 text-chart-3" />} label="今日生图积分消耗">
           {stats.todayCreditsConsumed.toLocaleString("zh-CN")}
         </StatCard>
       </div>
@@ -220,14 +220,14 @@ async function ImageDashboard({ range }: { range: number }) {
         </Card>
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">积分消耗趋势</CardTitle>
+            <CardTitle className="text-base">生图积分消耗趋势</CardTitle>
             <CardDescription>近 30 天每日生图积分消耗</CardDescription>
           </CardHeader>
           <CardContent>
             <MultiSeriesAreaChart
               data={stats.creditsTrend}
-              series={[{ key: "amount", label: "积分消耗" }]}
-              emptyText="近 30 天暂无积分消耗"
+              series={[{ key: "amount", label: "生图积分消耗" }]}
+              emptyText="近 30 天暂无生图积分消耗"
             />
           </CardContent>
         </Card>

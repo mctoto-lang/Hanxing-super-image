@@ -6,12 +6,18 @@ import {
   chatApiConfigs,
   chatConversations,
   chatMessages,
+  creditTransactions,
   enterprises,
   generationTasks,
   models,
+  selectionTasks,
   users,
+  videoBatches, videoModels, videoTasks,
 } from "@/db/schema"
-import { getMemberUsageStats } from "@/server/services/member-stats-service"
+import { findUsageMembers, getMemberUsageStats, getUsageBreakdown } from "@/server/services/member-stats-service"
+import { getEnterpriseOperations, listEnterpriseVideoActivity } from "@/server/services/enterprise-operations"
+import { listTransactions } from "@/server/services/credits-service"
+import { getVideoCapabilities } from "@/lib/video/capabilities"
 
 /**
  * 成员管理数据面板聚合集成测试（真实本地 PG）。
@@ -275,7 +281,7 @@ describe("getMemberUsageStats（成员数据面板聚合）", () => {
     expect(day3.chatCredits).toBe(0)
   })
 
-  it("明细：模块占比六模块固定顺序 + 各模块 Top 成员", async () => {
+  it("明细：模块占比固定顺序 + 各模块 Top 成员", async () => {
     const s = await getMemberUsageStats(entId)
     expect(s.breakdown.modules.map((m) => m.key)).toEqual([
       "chat",
@@ -284,6 +290,9 @@ describe("getMemberUsageStats（成员数据面板聚合）", () => {
       "product",
       "weartry",
       "mockup",
+      "agent",
+      "video",
+      "selection",
     ])
     const byKey = Object.fromEntries(s.breakdown.modules.map((m) => [m.key, m]))
     expect(byKey.chat!.credits).toBeCloseTo(2.5, 5)
@@ -327,5 +336,61 @@ describe("getMemberUsageStats（成员数据面板聚合）", () => {
       credits: 5,
       calls: 1,
     })
+  })
+
+  it("成员筛选支持停用与无用量账号，按企业隔离，采用视频与选品实收", async () => {
+    const [inactive] = await findUsageMembers(entId, { q: "统计丙" })
+    expect(inactive?.status).toBe("disabled")
+    const empty = await getUsageBreakdown(entId, dayKeyOf(30), todayKey(), inactive!.id)
+    expect(empty.models).toHaveLength(0)
+    expect(empty.modules.every(m => m.credits === 0)).toBe(true)
+    expect(await findUsageMembers(randomUUID(), { id: inactive!.id })).toHaveLength(0)
+    const [model] = await db.insert(videoModels).values({
+      enterpriseId: entId, name: "wan-3.0", displayName: "统计视频模型", protocol: "grsai",
+      apiEndpoint: "https://example.com", apiKeyEncrypted: "dummy", capabilities: getVideoCapabilities("grsai", "wan-3.0")!,
+      prices: { "720p": { input: 1, output: 2 }, "480p": { input: 0, output: 2 } },
+    }).returning()
+    const [batch] = await db.insert(videoBatches).values({ enterpriseId: entId, userId: userB, clientRequestId: randomUUID() }).returning()
+    const [task] = await db.insert(videoTasks).values({
+      enterpriseId: entId, userId: userB, batchId: batch!.id, modelId: model!.id, modelName: model!.displayName,
+      scenario: "create", status: "completed", prompt: "private prompt", requestedSeconds: 5, actualSeconds: 4,
+      requestedResolution: "720p", actualResolution: "480p", aspectRatio: "16:9",
+      input: { videos: [{ url: "private/ref", seconds: 2.4 }] }, priceSnapshot: model!.prices, estimatedCredits: 13,
+      actualCredits: 8, resultUrl: "private/movie", error: "network private prompt",
+    }).returning()
+    await db.insert(selectionTasks).values({ enterpriseId: entId, userId: userB, actorId: "fixture", maxResults: 5,
+      searchParams: {}, estimatedCredits: 9, actualCredits: 3, taskType: "market", platform: "amazon", status: "completed" })
+    const period = await getUsageBreakdown(entId, dayKeyOf(30), todayKey(), userB)
+    expect(period.modules.find(m => m.key === "video")?.credits).toBe(8)
+    expect(period.modules.find(m => m.key === "selection")?.credits).toBe(3)
+    expect(period.models.reduce((s, m) => s + m.credits, 0)).toBe(13)
+    expect(period.models.some(m => m.key === `video:${model!.id}`)).toBe(true)
+    expect((await getEnterpriseOperations(entId)).usage).toBeCloseTo(48.5)
+    const activity = await listEnterpriseVideoActivity(entId, 1, userB)
+    expect(activity.items[0]).toMatchObject({ id: task!.id, actual: 8, estimated: 13, errorCategory: "连接或响应超时" })
+    expect(JSON.stringify(activity)).not.toContain("private")
+    expect((await listEnterpriseVideoActivity(randomUUID(), 1)).items).toHaveLength(0)
+    await db.insert(creditTransactions).values([
+      { enterpriseId: entId, userId: userB, taskId: task!.id, type: "video_deduct", amount: -13, balanceAfter: 0 },
+      { enterpriseId: entId, userId: userB, taskId: task!.id, type: "video_refund", amount: 5, balanceAfter: 5 },
+      { enterpriseId: entId, userId: userB, type: "allocation", amount: -90, balanceAfter: 0 },
+    ])
+    for (const offset of [0, 1]) {
+      const ledger = await listTransactions({ enterpriseId: entId, userId: userB, module: "video", offset, limit: 1 })
+      expect(ledger.netConsumption).toBe(8)
+      expect(ledger.total).toBe(2)
+      expect(ledger.items[0]?.source).toBe("video")
+      expect(ledger.items[0]?.videoBill).toMatchObject({
+        taskId: task!.id, referenceSeconds: 3, requestedSeconds: 5, actualSeconds: 4,
+        requestedRate: { input: 1, output: 2 }, actualRate: { input: 0, output: 2 },
+        requestedResolution: "720p", actualResolution: "480p", estimatedCredits: 13, refundedCredits: 5, actualCredits: 8,
+      })
+      expect(JSON.stringify(ledger.items[0]?.videoBill)).not.toContain("private")
+    }
+    await db.insert(creditTransactions).values({ enterpriseId: entId, userId: userA, taskId: task!.id, type: "video_refund", amount: 2, balanceAfter: 2 })
+    const mismatched = await listTransactions({ enterpriseId: entId, userId: userA, module: "video" })
+    expect(mismatched.items[0]?.videoBill).toBeNull()
+    const scoped = await listTransactions({ enterpriseId: entId, userId: userB, type: "video_deduct" })
+    expect(scoped.items[0]?.videoBill?.refundedCredits).toBe(5)
   })
 })

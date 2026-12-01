@@ -26,7 +26,7 @@ const SOCIAL = ["instagram", "tiktok", "pinterest", "reddit", "x", "facebook"]
 function moneyText(v: string | null, currency: string | null): string | null {
   if (v == null) return null
   const n = Number(v)
-  return Number.isFinite(n) ? `${moneyPrefix(currency)}${n % 1 === 0 ? n.toFixed(0) : n.toFixed(2)}` : null
+  return Number.isFinite(n) ? `${currency ? moneyPrefix(currency) : ""}${n % 1 === 0 ? n.toFixed(0) : n.toFixed(2)}${currency ? "" : "（币种未知）"}` : null
 }
 
 /**

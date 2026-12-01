@@ -37,7 +37,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { ImageViewer } from "@/components/ui/image-viewer"
-import { BeamWrapper } from "@/components/create/beam-wrapper"
+import { RotorBeam } from "@/components/ui/rotor-beam"
 import {
   Tooltip,
   TooltipContent,
@@ -658,7 +658,7 @@ export const FlipCard = memo(function FlipCard({
     batchRegenerating ||
     batchTranslating ||
     batchGeneratingImage
-  // 图片生成中用流光边框（BeamWrapper）高亮；提示词类操作保留 ring
+  // 图片生成中用流光边框（RotorBeam）高亮；提示词类操作保留 ring
   const isPromptLoading =
     deepening ||
     regeneratingPrompt ||
@@ -731,14 +731,8 @@ export const FlipCard = memo(function FlipCard({
 
   return (
     <>
-      {/* 流光边框常开（生成中 / Agent 撰写中（含排队）/ Agent 评审中）；屏外动画暂停由 border-beam 包内置的
-          IntersectionObserver（data-paused）+ 卡片 content-visibility 处理 */}
-      <BeamWrapper
-        active={hasGeneratingImage || isAgentDrafting || isAgentReviewing}
-        colorVariant="colorful"
-        size="md"
-        borderRadius={18}
-      >
+      {/* 流光边框：生成中 / Agent 撰写中 / 评审中；屏外暂停由 RotorBeam 内置的 IntersectionObserver 处理 */}
+      <RotorBeam active={hasGeneratingImage || isAgentDrafting || isAgentReviewing}>
         <div
           onClick={handleCardClick}
           style={{ aspectRatio: "3 / 5" }}
@@ -1367,7 +1361,7 @@ export const FlipCard = memo(function FlipCard({
             </div>
           </div>
         </div>
-      </BeamWrapper>
+      </RotorBeam>
 
       <ImageGalleryDialog
         open={showGallery}

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll, vi } from "vitest"
 import { randomUUID } from "node:crypto"
 import { eq, sql } from "drizzle-orm"
 import { db } from "@/db/client"
-import { enterprises, inventoryProducts, users } from "@/db/schema"
+import { enterprises, inventoryProducts, inventoryStocks, inventoryWarehouses, permissionGroups, users } from "@/db/schema"
 import { MODULE_NAMES } from "@/db/schema/_shared"
 import { temuStores, temuSalesOverviews, temuProducts, temuSkuMaps } from "@/db/schema/temu"
 import {
@@ -11,6 +11,7 @@ import {
   getTemuProductsPageAction,
 } from "@/server/actions/temu"
 import { getShipInventoryRefAction } from "@/server/actions/temu-ship"
+import { getInventoryOverviewAction } from "@/server/actions/inventory"
 import { temuDayStr } from "@/server/services/temu-time"
 import { normalizeSn } from "@/server/services/inventory-core"
 
@@ -338,6 +339,86 @@ describe("款名搜索（qf=style，库存档案归一化关联）", () => {
     expect(rows).toHaveLength(samples.length)
     for (const r of rows) {
       expect(r.norm).toBe(normalizeSn(r.input))
+    }
+  })
+})
+
+
+describe("商品信息页仓库库存", () => {
+  it("按页显示企业库存总量，优先精确货号，并隔离演示店和库存权限", async () => {
+    const [shop, demo] = await db.insert(temuStores).values([
+      { enterpriseId: entId, name: "库存测试第二店", tokenState: "none" },
+      { enterpriseId: entId, name: "库存测试演示店", tokenState: "none", isDemo: true },
+    ]).returning()
+    const [main, historical] = await db.insert(inventoryWarehouses).values([
+      { enterpriseId: entId, code: "main", name: "主仓" },
+      { enterpriseId: entId, code: "history", name: "历史仓" },
+    ]).returning()
+    const [exact, padded] = await db.insert(inventoryProducts).values([
+      { enterpriseId: entId, productCode: "Z43", name: "精确货号" },
+      { enterpriseId: entId, productCode: "Z043", name: "补零货号" },
+    ]).returning()
+    await db.insert(inventoryStocks).values([
+      { enterpriseId: entId, productId: exact!.id, warehouseId: main!.id, qty: 8 },
+      { enterpriseId: entId, productId: padded!.id, warehouseId: main!.id, qty: 30 },
+      { enterpriseId: entId, productId: padded!.id, warehouseId: historical!.id, qty: 43 },
+    ])
+    await db.insert(temuProducts).values([
+      { storeId, productSkcId: "999901", productSn: "Z43", productName: "warehouse-fixture", skcCreatedAt: 9000 },
+      { storeId: shop!.id, productSkcId: "999902", productSn: "Z00043", productName: "warehouse-fixture", skcCreatedAt: 8999 },
+      { storeId: shop!.id, productSkcId: "999903", productSn: "Z43", productName: "warehouse-fixture", skcCreatedAt: 8998 },
+      { storeId, productSkcId: "999904", productSn: "B77", productName: "warehouse-fixture", skcCreatedAt: 8997 },
+      { storeId, productSkcId: "999905", productSn: "B55", productName: "warehouse-fixture", skcCreatedAt: 8996 },
+      { storeId, productSkcId: "999906", productSn: null, productName: "warehouse-fixture", skcCreatedAt: 8995 },
+      { storeId: demo!.id, productSkcId: "999907", productSn: "Z43", productName: "warehouse-fixture", skcCreatedAt: 8994 },
+      ...Array.from({ length: 15 }, (_, i) => ({
+        storeId,
+        productSkcId: String(999920 + i),
+        productSn: "Z43",
+        productName: "warehouse-fixture",
+        skcCreatedAt: 8900 - i,
+      })),
+    ])
+    const load = (page: number) => getTemuProductsPageAction(undefined, "warehouse-fixture", undefined, page, undefined, "name")
+    const overview = await getInventoryOverviewAction({})
+    if (!overview.ok) throw new Error(overview.error)
+    const totalByCode = new Map(overview.rows.map((row) => [row.productCode, row.totalQty]))
+    expect(totalByCode.get("Z043")).toBe(73)
+
+    const [first, next] = await Promise.all([load(1), load(2)])
+    expect(first.rows).toHaveLength(20)
+    expect(next.rows).toHaveLength(2)
+    const qty = Object.fromEntries(first.rows.map((row) => [row.productSkcId, row.warehouseStockQty]))
+    expect(qty).toMatchObject({
+      "999901": totalByCode.get("Z43"),
+      "999902": totalByCode.get("Z043"),
+      "999903": totalByCode.get("Z43"),
+      "999904": 0,
+      "999905": null,
+      "999906": null,
+      "999907": null,
+    })
+    expect(next.rows.every((row) => row.warehouseStockQty === 8)).toBe(true)
+
+    await db.update(inventoryStocks).set({ qty: 11 }).where(eq(inventoryStocks.productId, exact!.id))
+    expect((await load(1)).rows.find((row) => row.productSkcId === "999901")?.warehouseStockQty).toBe(11)
+
+    const original = mockSession.userId
+    try {
+      for (const allowedPages of [["temu", "temu_products"], ["inventory"]] as const) {
+        const [group] = await db.insert(permissionGroups).values({
+          enterpriseId: entId, name: randomUUID(), allowedPages: [...allowedPages],
+        }).returning()
+        const [user] = await db.insert(users).values({
+          enterpriseId: entId, groupId: group!.id, username: "stock-" + randomUUID().slice(0, 12), passwordHash: "fixture",
+        }).returning()
+        mockSession.userId = user!.id
+        const page = await load(1)
+        expect(page.rows).toHaveLength(20)
+        expect(page.rows.every((row) => !Object.hasOwn(row, "warehouseStockQty"))).toBe(true)
+      }
+    } finally {
+      mockSession.userId = original
     }
   })
 })

@@ -132,6 +132,9 @@ services:
       SUBSCRIPTION_POLL_INTERVAL_MS: ${SUBSCRIPTION_POLL_INTERVAL_MS:-60000}
       # worker 进程专属：DB 池随单进程任务并发放大（web 进程保持默认 10）
       DB_POOL_MAX: ${WORKER_DB_POOL_MAX:-30}
+      NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:-http://localhost:3000}
+    volumes:
+      - uploads:/app/uploads
     networks:
       - default
       - panel

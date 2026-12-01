@@ -4,7 +4,7 @@ import { NoPermission } from "@/components/shared/no-permission"
 import { ComingSoon02 } from "@/components/ui/coming-soon-02"
 
 /**
- * 模块占位页统一守卫 + Coming Soon 渲染（视频生成/选品工具 11 个占位子页共用）：
+ * 待开发模块占位页的统一守卫与 Coming Soon 渲染：
  * 内置 requireUserContext + canAccess 无权限拦截（NoPermission 文案随模块名），
  * 各占位页退化为单行调用；模块转正式功能时直接在页面侧替换实现。
  */

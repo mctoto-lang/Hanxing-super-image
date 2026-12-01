@@ -233,6 +233,11 @@ export function resolveMonitorTarget(raw: string): MonitorTargetResult {
   return { ok: false, error: UNSUPPORTED_HOST }
 }
 
+export function monitorUrlForPlatform(platform: string, url: string) {
+  const resolved = resolveMonitorTarget(url)
+  return resolved.ok && resolved.target.platform === platform ? resolved.target.url : url
+}
+
 /** 可通过粘贴链接添加监控的平台（UI 提示文案用） */
 export const MONITOR_URL_PLATFORMS: SelectionPlatform[] = [
   "amazon",

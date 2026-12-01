@@ -30,6 +30,7 @@ import {
   systemSettings,
   temuStores,
   users,
+  videoTasks,
   type ModuleName,
   type SystemSettingValue,
 } from "@/db/schema"
@@ -58,6 +59,9 @@ import {
   saveSelectionProvider,
 } from "@/lib/selection/provider-config"
 import { listTransactions, rechargeCredits } from "@/server/services/credits-service"
+import { usageLast30Days } from "@/server/services/enterprise-operations"
+import { memberListWhere } from "@/server/services/member-filters"
+import { parseDayRange } from "@/lib/admin/table-filters"
 import {
   createEnterpriseSchema,
   createUserSchema,
@@ -119,10 +123,12 @@ export async function createEnterpriseAction(input: {
   enabledModules?: ModuleName[]
   maxConcurrent?: number
   chatMaxConcurrent?: number
+  videoMaxConcurrent?: number
   initialCredits?: number
   allowCustomModels?: boolean
   visiblePresetModels?: string[]
   visiblePresetChatModels?: string[]
+  visiblePresetVideoModels?: string[]
   /** 同时创建首个 owner 的账号信息（可选） */
   owner?: { username: string; password: string; name?: string }
 }) {
@@ -149,10 +155,12 @@ export async function createEnterpriseAction(input: {
       enabledModules: d.enabledModules ?? ["create", "assets", "mockup", "settings", "inventory"],
       maxConcurrent: d.maxConcurrent ?? 5,
       chatMaxConcurrent: d.chatMaxConcurrent ?? 5,
+      videoMaxConcurrent: d.videoMaxConcurrent ?? 2,
       creditsBalance: d.initialCredits ?? 0,
       allowCustomModels: d.allowCustomModels ?? true,
       visiblePresetModels: d.visiblePresetModels ?? [],
       visiblePresetChatModels: d.visiblePresetChatModels ?? [],
+      visiblePresetVideoModels: d.visiblePresetVideoModels ?? [],
     })
     .returning()
 
@@ -545,6 +553,7 @@ export async function updateEnterpriseConcurrencyAction(input: {
   enterpriseId: string
   maxConcurrent: number
   chatMaxConcurrent: number
+  videoMaxConcurrent?: number
 }) {
   await requireSuperAdmin()
   const parsed = updateEnterpriseConcurrencySchema.safeParse(input)
@@ -558,6 +567,7 @@ export async function updateEnterpriseConcurrencyAction(input: {
     .set({
       maxConcurrent: d.maxConcurrent,
       chatMaxConcurrent: d.chatMaxConcurrent,
+      ...(input.videoMaxConcurrent !== undefined ? { videoMaxConcurrent: d.videoMaxConcurrent } : {}),
       updatedAt: new Date(),
     })
     .where(eq(enterprises.id, d.enterpriseId))
@@ -578,6 +588,7 @@ export async function updateEnterpriseModelConfigAction(input: {
   allowCustomModels: boolean
   visiblePresetModels: string[]
   visiblePresetChatModels: string[]
+  visiblePresetVideoModels?: string[]
 }) {
   await requireSuperAdmin()
   const parsed = updateEnterpriseModelConfigSchema.safeParse(input)
@@ -592,6 +603,7 @@ export async function updateEnterpriseModelConfigAction(input: {
       allowCustomModels: d.allowCustomModels,
       visiblePresetModels: d.visiblePresetModels,
       visiblePresetChatModels: d.visiblePresetChatModels,
+      ...(input.visiblePresetVideoModels !== undefined ? { visiblePresetVideoModels: d.visiblePresetVideoModels } : {}),
       updatedAt: new Date(),
     })
     .where(eq(enterprises.id, d.enterpriseId))
@@ -715,13 +727,16 @@ export async function getEnterpriseDetailAction(enterpriseId: string) {
       enabledModules: enterprises.enabledModules,
       maxConcurrent: enterprises.maxConcurrent,
       chatMaxConcurrent: enterprises.chatMaxConcurrent,
+      videoMaxConcurrent: enterprises.videoMaxConcurrent,
       allowCustomModels: enterprises.allowCustomModels,
       visiblePresetModels: enterprises.visiblePresetModels,
       visiblePresetChatModels: enterprises.visiblePresetChatModels,
+      visiblePresetVideoModels: enterprises.visiblePresetVideoModels,
       isTest: enterprises.isTest,
       navTitleOverrides: enterprises.navTitleOverrides,
       createdAt: enterprises.createdAt,
       memberCount: db.$count(users, eq(users.enterpriseId, enterprises.id)),
+      videoCount: db.$count(videoTasks, eq(videoTasks.enterpriseId, enterprises.id)),
       taskCount: db.$count(
         generationTasks,
         eq(generationTasks.enterpriseId, enterprises.id),
@@ -764,24 +779,15 @@ export async function listEnterpriseMembersAction(opts: {
   page?: number
   pageSize?: number
   q?: string
+  role?: string
+  status?: string
+  groupId?: string
 }) {
   await requireSuperAdmin()
   const page = Math.max(1, Math.floor(opts.page ?? 1))
   const pageSize = Math.min(50, Math.max(1, Math.floor(opts.pageSize ?? 20)))
   const offset = (page - 1) * pageSize
-  const q = opts.q?.trim()
-
-  const scopeCond = eq(users.enterpriseId, opts.enterpriseId)
-  const where = q
-    ? and(
-        scopeCond,
-        or(
-          ilike(users.username, `%${q}%`),
-          ilike(users.name, `%${q}%`),
-          ilike(users.email, `%${q}%`),
-        ),
-      )
-    : scopeCond
+  const where = memberListWhere(opts.enterpriseId, opts)
 
   const [items, [{ total }]] = await Promise.all([
     db
@@ -818,6 +824,10 @@ export async function listEnterpriseTransactionsAction(opts: {
   pageSize?: number
   type?: Parameters<typeof listTransactions>[0]["type"]
   q?: string
+  module?: string
+  from?: string
+  to?: string
+  userId?: string
 }) {
   await requireSuperAdmin()
   const page = Math.max(1, Math.floor(opts.page ?? 1))
@@ -828,6 +838,9 @@ export async function listEnterpriseTransactionsAction(opts: {
     offset: (page - 1) * pageSize,
     type: opts.type,
     q: opts.q?.trim() || undefined,
+    module: opts.module,
+    userId: opts.userId,
+    ...parseDayRange(opts.from, opts.to),
   })
   return { ...result, page, pageSize }
 }
@@ -844,7 +857,6 @@ export async function listEnterpriseGroupsAction(enterpriseId: string) {
     .from(permissionGroups)
     .where(eq(permissionGroups.enterpriseId, enterpriseId))
     .orderBy(desc(permissionGroups.isDefault), permissionGroups.createdAt)
-    .limit(50)
   return { items }
 }
 
@@ -871,6 +883,7 @@ export interface EnterpriseListFilters {
   status?: "active" | "suspended"
   /** 套餐筛选：套餐 id 或 "none"（免费版，缺省 = 全部） */
   planId?: string
+  expiring?: boolean
   /** 排序：createdAt_desc（默认）/ createdAt_asc / credits_desc */
   sort?: "createdAt_desc" | "createdAt_asc" | "credits_desc"
 }
@@ -900,6 +913,11 @@ export async function listEnterprisesAction(
   } else if (opts.planId) {
     conditions.push(eq(enterpriseSubscriptions.planId, opts.planId))
   }
+  if (opts.expiring) {
+    const now = new Date()
+    conditions.push(gte(enterpriseSubscriptions.expiresAt, now),
+      lt(enterpriseSubscriptions.expiresAt, new Date(now.getTime() + 7 * 86_400_000)))
+  }
   const where = conditions.length > 0 ? and(...conditions) : undefined
 
   const orderBy =
@@ -921,14 +939,18 @@ export async function listEnterprisesAction(
         enabledModules: enterprises.enabledModules,
         maxConcurrent: enterprises.maxConcurrent,
         chatMaxConcurrent: enterprises.chatMaxConcurrent,
+        videoMaxConcurrent: enterprises.videoMaxConcurrent,
         allowCustomModels: enterprises.allowCustomModels,
         visiblePresetModels: enterprises.visiblePresetModels,
         visiblePresetChatModels: enterprises.visiblePresetChatModels,
+        visiblePresetVideoModels: enterprises.visiblePresetVideoModels,
         isTest: enterprises.isTest,
         navTitleOverrides: enterprises.navTitleOverrides,
         createdAt: enterprises.createdAt,
         // 成员数 / 累计生图任务数（标量子查询，每页 ≤50 行）
         memberCount: db.$count(users, eq(users.enterpriseId, enterprises.id)),
+        videoCount: db.$count(videoTasks, eq(videoTasks.enterpriseId, enterprises.id)),
+        usage30d: usageLast30Days(),
         taskCount: db.$count(
           generationTasks,
           eq(generationTasks.enterpriseId, enterprises.id),

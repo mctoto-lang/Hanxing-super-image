@@ -1,5 +1,5 @@
 import COS from "cos-nodejs-sdk-v5"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import type { StorageAdapter } from "./index"
 import { describeFetchError } from "@/lib/fetch-error"
 import { transferSemaphore } from "./semaphore"
@@ -21,6 +21,7 @@ import {
 } from "./config"
 import { parseDataImageUrl } from "./data-url"
 import { probeImageSize, type SavedImage } from "./image-dim"
+import { isPrivateVideoKey } from "@/lib/video/media-key"
 
 /**
  * 腾讯云 COS 存储适配器（双桶 + category 路由）。
@@ -220,8 +221,10 @@ export function createCosAdapter(cfg: StorageConfig): CosAdapter {
     async saveFromBuffer(buffer, enterpriseId, ext, category) {
       const target = resolveCosTarget(cfg, category)
       if (!target.bucket) throw new Error("COS 上传失败：未配置对应桶名")
-      const filename = `${randomUUID()}.${ext}`
-      const key = buildKey(target.prefix, enterpriseId, filename)
+      // A replay or concurrent harvest of the same cover writes the same immutable tenant object.
+      const key = category === "selection-cover"
+        ? `${target.prefix}${enterpriseId}/${createHash("sha256").update(buffer).digest("hex")}.${ext}`
+        : buildKey(target.prefix, enterpriseId, `${randomUUID()}.${ext}`)
       const domain = uploadDomain(cfg, target.bucket)
       await cos.putObject({
         Bucket: target.bucket,
@@ -295,7 +298,7 @@ export function createCosAdapter(cfg: StorageConfig): CosAdapter {
       let n = 0
       for (const url of urls) {
         const key = keyFromUrl(url)
-        if (!key || !cfg.cosBucket) continue
+        if (!key || !cfg.cosBucket || isPrivateVideoKey(key, cfg.configPrefix)) continue
         try {
           await cos.deleteObject({
             Bucket: cfg.cosBucket,
@@ -354,7 +357,7 @@ export function createCosAdapter(cfg: StorageConfig): CosAdapter {
         const m = parsed.hostname.match(/^([^.]+)\.cos\.[^.]+\.myqcloud\.com$/)
         if (!m || !buckets.has(m[1]!)) return null
         const key = decodeURIComponent(parsed.pathname.replace(/^\/+/, ""))
-        if (!key) return null
+        if (!key || isPrivateVideoKey(key, cfg.configPrefix)) return null
         return cos.getObjectUrl({
           Method: "GET",
           Bucket: m[1]!,

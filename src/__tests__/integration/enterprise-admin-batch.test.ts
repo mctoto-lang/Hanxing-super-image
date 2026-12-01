@@ -9,6 +9,8 @@ import {
   generationTasks,
 } from "@/db/schema"
 import { verifyPassword } from "@/lib/crypto"
+import { getUsageBreakdownAction, getPlatformUsageBreakdownAction, searchUsageMembersAction } from "@/server/actions/admin-stats"
+import { listTransactionsAction } from "@/server/actions/credits"
 import {
   updateEnterpriseInfoAction,
   setEnterpriseStatusAction,
@@ -201,6 +203,22 @@ afterAll(async () => {
   await db.delete(enterprises).where(eq(enterprises.id, entB))
   await db.delete(enterprises).where(eq(enterprises.id, entC))
   await db.delete(users).where(eq(users.id, superAdmin))
+})
+
+describe("企业消耗与账本访问范围", () => {
+  it("管理员的成员筛选锁定本企业，平台入口单独验证超管，普通用户不能读取企业汇总", async () => {
+    const range = { from: "2026-01-01", to: "2026-02-01", userId: memberA }
+    mockSession.userId = ownerA
+    await expect(getUsageBreakdownAction({ ...range, userId: adminB })).rejects.toThrow("找不到所选成员")
+    await expect(getPlatformUsageBreakdownAction(entA, range)).rejects.toThrow("平台超管")
+    expect((await searchUsageMembersAction("")).some((m) => m.id === adminB)).toBe(false)
+    mockSession.userId = memberA
+    await expect(getUsageBreakdownAction(range)).rejects.toThrow("企业管理员")
+    await expect(listTransactionsAction({ page: 1 })).rejects.toThrow("企业管理员")
+    mockSession.userId = superAdmin
+    await expect(getPlatformUsageBreakdownAction(entB, range)).rejects.toThrow("找不到所选成员")
+    await expect(getPlatformUsageBreakdownAction(entA, range)).resolves.toHaveProperty("modules")
+  })
 })
 
 describe("成员生命周期 setMemberStatusAction", () => {

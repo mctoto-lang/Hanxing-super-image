@@ -12,6 +12,8 @@ export const MODULE_LABELS: Record<string, string> = {
   weartry: "穿戴图片",
   mockup: "样机渲染",
   agent: "AI Agent",
+  video: "视频生成",
+  selection: "选品工具",
 }
 
 /** 积分流水「模块」筛选选项（消费可来自 AI 对话） */
@@ -22,6 +24,9 @@ export const CREDIT_MODULE_OPTIONS = [
   "product",
   "weartry",
   "mockup",
+  "agent",
+  "video",
+  "selection",
 ] as const
 
 /** 操作日志「模块」筛选选项（generation_task.source 枚举） */

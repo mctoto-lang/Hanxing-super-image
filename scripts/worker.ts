@@ -72,7 +72,7 @@ void (async () => {
     const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
     console.log(
-      `[worker] 队列消费者启动（主机 ${os.hostname()}，间隔 ${interval}ms，消费生图 + 对话 + 工作台 Agent 队列）`,
+      `[worker] 队列消费者启动（主机 ${os.hostname()}，间隔 ${interval}ms，消费生图、视频、对话及工作台 Agent 队列）`,
     )
 
     type LoopResult = { processed: number; failed: number }[]
@@ -231,6 +231,10 @@ void (async () => {
     // 仅作兜底，不再作为启动门槛。
     const selectionLoops: Promise<void>[] = []
     {
+      const { runSelectionAnalysisLoop } = await import("@/server/services/selection-analysis")
+      selectionLoops.push(runSelectionAnalysisLoop(() => running))
+    }
+    {
       const { runSelectionLoops } = await import(
         "@/lib/queue/selection-processor"
       )
@@ -245,7 +249,9 @@ void (async () => {
       selectionLoops.push(runSelectionMonitorLoop(() => running))
     }
 
+    const { runVideoQueue } = await import("@/lib/queue/video-processor")
     await Promise.all([
+      runVideoQueue(() => running, interval),
       processQueueContinuous({ isRunning: () => running }),
       runLoop("chat", processChatQueueOnce),
       runLoop("workspace-agent", processWorkspaceAgentQueueOnce),

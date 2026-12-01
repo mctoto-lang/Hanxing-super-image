@@ -51,12 +51,14 @@ interface GroupCreateFormValues {
 export function GroupCreateDialog({
   imageModels,
   chatModels,
+  videoModels,
   baseOptions,
   temuOptions,
   temuEnabled,
 }: {
   imageModels: GroupModelOption[]
   chatModels: GroupModelOption[]
+  videoModels: GroupModelOption[]
   /** 模块勾选项（企业已开通范围内，由页面按 enabledModules 预过滤） */
   baseOptions: ModuleOption[]
   temuOptions: ModuleOption[]
@@ -68,6 +70,7 @@ export function GroupCreateDialog({
   const [pages, setPages] = React.useState<Set<string>>(new Set())
   const [imageSelected, setImageSelected] = React.useState<Set<string>>(new Set())
   const [chatSelected, setChatSelected] = React.useState<Set<string>>(new Set())
+  const [videoSelected, setVideoSelected] = React.useState<Set<string>>(new Set())
   const router = useRouter()
 
   const form = useForm<GroupCreateFormValues>({
@@ -83,6 +86,7 @@ export function GroupCreateDialog({
       setPages(new Set())
       setImageSelected(new Set())
       setChatSelected(new Set())
+      setVideoSelected(new Set())
       setServerError(null)
     }
   }, [open, form])
@@ -118,6 +122,7 @@ export function GroupCreateDialog({
       allowedPages,
       allowedModels: [...imageSelected],
       allowedChatModels: [...chatSelected],
+      allowedVideoModels: [...videoSelected],
       maxConcurrent: values.maxConcurrent,
       priority: values.priority,
     })
@@ -284,6 +289,7 @@ export function GroupCreateDialog({
               selected={chatSelected}
               onChange={setChatSelected}
             />
+            <GroupModelPicker label="可用视频模型" options={videoModels} selected={videoSelected} onChange={setVideoSelected} />
             {serverError ? (
               <p className="text-sm text-destructive">{serverError}</p>
             ) : null}

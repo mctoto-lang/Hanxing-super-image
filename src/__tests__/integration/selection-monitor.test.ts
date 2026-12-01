@@ -51,6 +51,7 @@ async function insertMonitor(overrides: Partial<typeof selectionMonitors.$inferI
       title: "测试监控目标",
       country: "US",
       intervalHours: 24,
+      scheduleMode: "interval",
       trackReviews: true,
       reviewMax: 50,
       status: "active",
@@ -209,7 +210,7 @@ describe("竞品监控调度与计费", () => {
     expect(tasks).toHaveLength(1)
     expect(tasks[0]).toMatchObject({
       taskType: "review",
-      actorId: "khadinakbar/etsy-reviews-scraper",
+      actorId: "sourabhbgp/etsy-scraper",
     })
   })
 
@@ -287,6 +288,7 @@ describe("竞品监控调度与计费", () => {
         title: "其他企业到期监控",
         country: "US",
         intervalHours: 24,
+      scheduleMode: "interval",
         trackReviews: false,
         reviewMax: 50,
         status: "active",

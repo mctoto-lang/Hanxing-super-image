@@ -1,6 +1,7 @@
 import { requireEnterpriseAdmin } from "@/lib/auth/session"
 import { listGroupsAction, listAllGroupsAction } from "@/server/actions/admin-groups"
 import { listAllModelsAction } from "@/server/actions/admin-models"
+import { listVideoModelsForAdmin } from "@/server/actions/video-models"
 import {
   listAllAdminChatModelsAction,
 } from "@/server/actions/admin-chat-models"
@@ -44,7 +45,7 @@ export default async function AdminGroupsPage({
 }) {
   const ctx = await requireEnterpriseAdmin()
   const page = parsePageParam(await searchParams)
-  const [{ items: groups, total, pageSize }, allGroups, imageModels, chatModels] =
+  const [{ items: groups, total, pageSize }, allGroups, imageModels, chatModels, videoModels] =
     await Promise.all([
       listGroupsAction({ page, pageSize: 20 }),
       // 组成员弹窗「全部转移至」下拉需要全量组（跨页场景，>50 组时按 total 翻页拉全量）
@@ -53,6 +54,7 @@ export default async function AdminGroupsPage({
       // 过滤在内存完成、分页只是切片，listAll 变体一次取全，避免按页重复全表查询
       listAllModelsAction(),
       listAllAdminChatModelsAction(),
+      listVideoModelsForAdmin("enterprise"),
     ])
 
   // 模块勾选项按企业已开通模块过滤（超管对企业关闭的模块不露出）
@@ -79,6 +81,10 @@ export default async function AdminGroupsPage({
   }))
   const visibleImageIds = new Set(imageOptions.map((m) => m.id))
   const visibleChatIds = new Set(chatOptions.map((m) => m.id))
+  const videoOptions = videoModels.map((m) => ({
+    id: m.id, displayName: m.displayName, isActive: m.isActive, isPreset: m.enterpriseId === null,
+  }))
+  const visibleVideoIds = new Set(videoOptions.map((m) => m.id))
 
   return (
     <div className="space-y-4">
@@ -86,6 +92,7 @@ export default async function AdminGroupsPage({
         <GroupCreateDialog
           imageModels={imageOptions}
           chatModels={chatOptions}
+          videoModels={videoOptions}
           baseOptions={baseOptions}
           temuOptions={temuOptions}
           temuEnabled={temuEnabled}
@@ -108,6 +115,7 @@ export default async function AdminGroupsPage({
                 <TableHead>允许页面</TableHead>
                 <TableHead>生图模型</TableHead>
                 <TableHead>对话模型</TableHead>
+                <TableHead>视频模型</TableHead>
                 <TableHead>并发上限</TableHead>
                 <TableHead>成员数</TableHead>
                 <TableHead>优先级</TableHead>
@@ -116,7 +124,7 @@ export default async function AdminGroupsPage({
             </TableHeader>
             <TableBody>
               {groups.length === 0 ? (
-                <TableEmpty colSpan={9} noun="权限组" />
+                <TableEmpty colSpan={10} noun="权限组" />
               ) : null}
               {groups.map((g) => {
                 const allowedModels = g.allowedModels as string[]
@@ -183,6 +191,9 @@ export default async function AdminGroupsPage({
                       <span className="text-xs">已选 {visibleChatCount}</span>
                     )}
                   </TableCell>
+                  <TableCell className="text-xs">
+                    {g.allowedVideoModels.length ? `已选 ${g.allowedVideoModels.filter((id) => visibleVideoIds.has(id)).length}` : "全部"}
+                  </TableCell>
                   <TableCell className="tabular-nums">
                     {g.maxConcurrent}
                   </TableCell>
@@ -208,6 +219,7 @@ export default async function AdminGroupsPage({
                           description: g.description,
                           allowedModels,
                           allowedChatModels,
+                          allowedVideoModels: g.allowedVideoModels,
                           allowedPages: g.allowedPages as string[],
                           maxConcurrent: g.maxConcurrent,
                           priority: g.priority,
@@ -215,6 +227,7 @@ export default async function AdminGroupsPage({
                         }}
                         imageModels={imageOptions}
                         chatModels={chatOptions}
+                        videoModels={videoOptions}
                         baseOptions={baseOptions}
                         temuOptions={temuOptions}
                         temuEnabled={temuEnabled}

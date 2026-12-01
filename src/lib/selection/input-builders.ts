@@ -254,8 +254,8 @@ function buildReviewInputRaw(
       return { actorId, runInput: { productUrls: [{ url: productUrl }], maxReviews: max, sort }, keyword }
     }
     case "etsy":
-      // khadinakbar/etsy-reviews-scraper：listing URL + maxReviewsPerListing
-      return { actorId, runInput: { productUrls: [targetUrl], maxReviewsPerListing: max }, keyword }
+      // sourabhbgp：仅指定 listing 的评论，不混入店铺其他商品
+      return { actorId, runInput: { mode: "reviews", reviewScope: "listing", reviewSources: [targetUrl], reviewSort: "recency", maxItems: max }, keyword }
     case "instagram":
       return { actorId, runInput: { directUrls: [targetUrl], resultsLimit: max }, keyword }
     case "tiktok":

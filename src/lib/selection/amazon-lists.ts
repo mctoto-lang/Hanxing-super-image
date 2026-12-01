@@ -59,6 +59,10 @@ export const AMAZON_LIST_TYPE_LABELS: Record<AmazonListType, string> = {
   "new-releases": "新品榜",
 }
 
+export function isAmazonListType(value: unknown): value is AmazonListType {
+  return value === "bestsellers" || value === "new-releases"
+}
+
 export type AmazonCategory =
   | "electronics"
   | "home-garden"
@@ -132,7 +136,7 @@ export function amazonListUrl(
   category: string,
 ): string | null {
   if (!isAmazonSite(site) || !AMAZON_LIST_SITES.includes(site)) return null
-  if (listType !== "bestsellers" && listType !== "new-releases") return null
+  if (!isAmazonListType(listType)) return null
   if (!amazonListSupported(site, category)) return null
   return `https://www.${AMAZON_SITE_DOMAINS[site]}/gp/${listType}/${category}`
 }

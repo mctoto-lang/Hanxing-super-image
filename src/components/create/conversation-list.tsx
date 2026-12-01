@@ -61,11 +61,24 @@ export interface ConversationListItem {
   updatedAt: Date
 }
 
+type ListResult = { ok: boolean; error?: string | null; pinned?: boolean }
+interface ConversationActions {
+  rename: (input: { id: string; title: string }) => Promise<ListResult>
+  pin: (id: string) => Promise<ListResult>
+  remove: (id: string) => Promise<ListResult>
+  deleteDescription?: string
+}
+const imageActions: ConversationActions = {
+  rename: renameConversationAction, pin: togglePinConversationAction, remove: deleteConversationAction,
+}
+
 export function ConversationList({
   conversations,
   selectedId,
+  actions = imageActions,
   onSelect,
 }: {
+  actions?: ConversationActions
   conversations: ConversationListItem[]
   selectedId: string | null
   onSelect: (id: string | null) => void
@@ -116,6 +129,8 @@ export function ConversationList({
             {pinned.map((c) => (
               <ConversationCard
                 key={c.id}
+                actions={actions}
+                onDeleted={() => { if (selectedId === c.id) onSelect(null) }}
                 conversation={c}
                 active={c.id === selectedId}
                 onSelect={() => onSelect(c.id)}
@@ -129,6 +144,8 @@ export function ConversationList({
             {recent.map((c) => (
               <ConversationCard
                 key={c.id}
+                actions={actions}
+                onDeleted={() => { if (selectedId === c.id) onSelect(null) }}
                 conversation={c}
                 active={c.id === selectedId}
                 onSelect={() => onSelect(c.id)}
@@ -145,9 +162,13 @@ export function ConversationList({
 function ConversationCard({
   conversation,
   active,
+  actions,
+  onDeleted,
   onSelect,
 }: {
   conversation: ConversationListItem
+  actions: ConversationActions
+  onDeleted: () => void
   active: boolean
   onSelect: () => void
 }) {
@@ -183,7 +204,7 @@ function ConversationCard({
       return
     }
     setSaving(true)
-    const res = await renameConversationAction({
+    const res = await actions.rename({
       id: conversation.id,
       title: trimmed,
     })
@@ -210,7 +231,7 @@ function ConversationCard({
   }
 
   async function handleTogglePin() {
-    const res = await togglePinConversationAction(conversation.id)
+    const res = await actions.pin(conversation.id)
     if (res.ok) {
       toast.success(res.pinned ? "已置顶" : "已取消置顶")
       router.refresh()
@@ -220,11 +241,11 @@ function ConversationCard({
   }
 
   async function handleDelete() {
-    const res = await deleteConversationAction(conversation.id)
+    const res = await actions.remove(conversation.id)
     setConfirmDelete(false)
     if (res.ok) {
       toast.success("已删除会话")
-      onSelect()
+      onDeleted()
       router.refresh()
     } else {
       toast.error(res.error ?? "删除失败")
@@ -355,7 +376,7 @@ function ConversationCard({
           <DialogHeader>
             <DialogTitle>删除会话「{conversation.title}」？</DialogTitle>
             <DialogDescription>
-              将永久删除该会话及其下所有生成记录。积分不退还。
+              {actions.deleteDescription ?? "将永久删除该会话及其下所有生成记录。积分不退还。"}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

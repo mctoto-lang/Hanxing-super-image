@@ -1,6 +1,7 @@
 "use server"
 
-import { and, count, eq, ilike, or } from "drizzle-orm"
+import { and, count, eq } from "drizzle-orm"
+import { memberListWhere } from "@/server/services/member-filters"
 import { db } from "@/db/client"
 import {
   permissionGroups,
@@ -333,6 +334,9 @@ export interface ListPageParams {
   page?: number
   pageSize?: number
   q?: string
+  role?: string
+  status?: string
+  groupId?: string
 }
 
 function normalizePage(opts: ListPageParams, defaultPageSize = 20) {
@@ -346,19 +350,7 @@ export async function listMembersAction(opts: ListPageParams = {}) {
   const ctx = await requireEnterpriseAdmin()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const { page, pageSize, offset } = normalizePage(opts)
-  const q = opts.q?.trim()
-
-  const scopeCond = eq(users.enterpriseId, enterpriseId)
-  const where = q
-    ? and(
-        scopeCond,
-        or(
-          ilike(users.username, `%${q}%`),
-          ilike(users.name, `%${q}%`),
-          ilike(users.email, `%${q}%`),
-        ),
-      )
-    : scopeCond
+  const where = memberListWhere(enterpriseId, opts)
 
   const [items, [{ total }]] = await Promise.all([
     db

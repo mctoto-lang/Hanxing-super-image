@@ -97,6 +97,8 @@ export async function GET(
   ctx: { params: Promise<{ path: string[] }> },
 ): Promise<Response> {
   const { path: segments } = await ctx.params
+  // Private video objects use the authenticated media route, including reference images.
+  if (segments[0]?.toLowerCase().startsWith(".video-")) return new Response(null, { status: 404 })
 
   // 入口即拒绝可疑段（防御纵深：getLocalPath 内部另有 resolve+困根校验，
   // 这里在拼路径之前就把 ..、盘符、反斜杠等越界形态挡掉）

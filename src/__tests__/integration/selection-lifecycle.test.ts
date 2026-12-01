@@ -1,6 +1,7 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest"
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest"
 import { and, eq } from "drizzle-orm"
 import { randomUUID } from "node:crypto"
+import * as config from "@/lib/storage/config"
 import { db } from "@/db/client"
 import {
   creditTransactions,
@@ -25,6 +26,12 @@ import {
  */
 
 const TEST_SLUG = "test-selection-lifecycle"
+const cloud = vi.hoisted(() => ({ put: vi.fn() }))
+vi.mock("cos-nodejs-sdk-v5", () => ({ default: class { putObject = cloud.put } }))
+vi.mock("@/lib/storage/config", async original => {
+  const actual = await original<typeof import("@/lib/storage/config")>()
+  return { ...actual, loadStorageConfig: vi.fn(async () => actual.DEFAULT_STORAGE) }
+})
 let testEnterpriseId: string
 let testUserId: string
 /** 入库幂等用例创建的任务 id（足额结算/级联删除复用，杜绝按 keyword 跨企业误取） */
@@ -259,5 +266,82 @@ describe("选品任务积分结算", () => {
       .from(selectionResults)
       .where(eq(selectionResults.taskId, lifecycleTaskId))
     expect(remain).toHaveLength(0)
+  })
+
+  it("只镜像首图，重复收割不重传，失败的封面保留源链接并照常结算", async () => {
+    vi.mocked(config.loadStorageConfig).mockResolvedValueOnce({
+      ...config.DEFAULT_STORAGE, provider: "cos", cosSecretId: "fixture", cosSecretKey: "fixture",
+      cosRegion: "region", cosBucket: "test-bucket", cosForceInternalEndpoint: true,
+    })
+    const task = await insertTask(8)
+    const first = "https://img.kwcdn.com/cover"
+    const second = "https://img.kwcdn.com/gallery.jpg"
+    const video = "https://goods-vod.kwcdn.com/sample.mp4"
+    const failed = first + "-unavailable"
+    const invalid = first + "-wrong-bytes"
+    const redirected = first + "-redirect"
+    const rows = [first, failed, invalid, redirected].map((url, i) => ({
+      ...temuRow(String(610000 + i)), images: [url, second], video_url: video,
+    }))
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+Pt0AAAAASUVORK5CYII=", "base64")
+    const download = vi.fn(async (url: URL) => {
+      if (url.href === first) return new Response(png, { headers: { "content-type": "image/png" } })
+      if (url.href === failed) return new Response(null, { status: 403 })
+      if (url.href === redirected) return new Response(null, { status: 302, headers: { Location: "https://untrusted.invalid/cover" } })
+      return new Response("invalid image payload", { headers: { "content-type": "image/jpeg" } })
+    })
+    vi.stubGlobal("fetch", download)
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+      expect(await ingestSelectionResults(task, rows)).toBe(4)
+      expect(await ingestSelectionResults(task, rows)).toBe(0)
+      expect(download.mock.calls.map(([url]) => url.href).sort()).toEqual([first, failed, invalid, redirected].sort())
+      expect(cloud.put).toHaveBeenCalledTimes(1)
+      const key = cloud.put.mock.calls[0]![0].Key as string
+      expect(key).toMatch(new RegExp("^selection-covers/" + testEnterpriseId + "/[a-f0-9]{64}\\.png$"))
+      expect(cloud.put).toHaveBeenCalledWith(expect.objectContaining({
+        ContentType: "image/png", Domain: "test-bucket.cos.region.tencentcos.cn",
+      }))
+      const saved = await db.select().from(selectionResults).where(eq(selectionResults.taskId, task.id)).orderBy(selectionResults.externalId)
+      expect(saved[0]!.images).toEqual(["https://test-bucket.cos.region.myqcloud.com/" + key, second])
+      expect(saved.slice(1).map(r => r.images?.[0])).toEqual([failed, invalid, redirected])
+      expect(saved.every(r => r.videos?.[0] === video)).toBe(true)
+      expect(saved[0]!.rawData).toMatchObject({ images: [first, second], video_url: video })
+      expect(warning).toHaveBeenCalledTimes(3)
+      await settleSelectionTask({ taskId: task.id, fetchedCount: await countTaskResults(task.id), finalStatus: "completed" })
+      const [settled] = await db.select().from(selectionTasks).where(eq(selectionTasks.id, task.id))
+      expect(settled).toMatchObject({ status: "completed", actualCredits: 8 })
+    } finally {
+      warning.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("COS 写入失败时保留原图、正常结算，日志不包含签名", async () => {
+    vi.mocked(config.loadStorageConfig).mockResolvedValueOnce({
+      ...config.DEFAULT_STORAGE, provider: "cos", cosSecretId: "fixture", cosSecretKey: "fixture",
+      cosRegion: "region", cosBucket: "test-bucket",
+    })
+    const task = await insertTask(2)
+    const cover = "https://img.temu.com/photo?signature=private-fixture"
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+Pt0AAAAASUVORK5CYII=", "base64")
+    cloud.put.mockRejectedValueOnce(new Error("COS failure: private-fixture"))
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(png, { headers: { "content-type": "image/png" } })))
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+      const fetchedCount = await ingestSelectionResults(task, [{ ...temuRow("620000"), image_url: cover }])
+      const [saved] = await db.select().from(selectionResults).where(eq(selectionResults.taskId, task.id))
+      expect(saved?.images?.[0]).toBe(cover)
+      const message = warning.mock.calls.flat().join(" ")
+      expect(message).toContain("COS 写入失败")
+      expect(message).toContain(task.id)
+      expect(message).not.toContain("private-fixture")
+      await settleSelectionTask({ taskId: task.id, fetchedCount, finalStatus: "completed" })
+      const [settled] = await db.select().from(selectionTasks).where(eq(selectionTasks.id, task.id))
+      expect(settled).toMatchObject({ status: "completed", actualCredits: 2 })
+    } finally {
+      warning.mockRestore()
+      vi.unstubAllGlobals()
+    }
   })
 })

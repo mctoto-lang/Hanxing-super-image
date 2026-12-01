@@ -13,6 +13,7 @@ import {
   type ResultKind,
 } from "./platforms"
 import { extractExtras, type ResultExtras, type TemuExtras } from "./extras"
+import type { AmazonListType } from "./amazon-lists"
 
 /** 结果侧重（卡片按 kind 自适应字段：商品/帖子/店铺/趋势） */
 export function resultKindFor(
@@ -112,7 +113,7 @@ function withLiveTemuDiscount(tags: string[] | null, temu: TemuExtras | undefine
  */
 export function rawPoolRowToItem(
   row: Record<string, unknown>,
-  opts?: { includeRaw?: boolean },
+  opts?: { includeRaw?: boolean; amazonListType?: AmazonListType },
 ): SelectionPoolItem {
   const item: SelectionPoolItem = {
     id: String(row.id),
@@ -155,6 +156,8 @@ export function rawPoolRowToItem(
       salesCount: item.salesCount,
       sellerName: item.sellerName,
       sourceUrl: item.sourceUrl,
+      taskType: item.taskType,
+      amazonListType: opts?.amazonListType,
     })
     if (item.platform === "temu") item.tags = withLiveTemuDiscount(item.tags, item.extras?.temu)
   }

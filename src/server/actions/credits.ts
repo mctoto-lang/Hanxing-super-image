@@ -3,15 +3,17 @@
 import { creditTxTypeEnum } from "@/db/schema"
 import {
   requireEnterpriseContext,
+  requireEnterpriseAdmin,
   getCurrentEnterpriseScope,
 } from "@/lib/auth/session"
 import { parseDayRange } from "@/lib/admin/table-filters"
 import { listTransactions } from "@/server/services/credits-service"
+import { z } from "zod"
 
 /**
  * 积分流水查询 Server Actions（手册 M2）
  *
- * 企业成员可查本企业流水（手册 D8：共享积分池）。
+ * 企业管理员查询企业流水；个人中心通过 listMyTransactionsAction 查询本人的流水。
  */
 
 type CreditTxType = (typeof creditTxTypeEnum)["enumValues"][number]
@@ -23,13 +25,14 @@ export async function listTransactionsAction(opts?: {
   type?: CreditTxType
   /** 用户关键词（username / 昵称模糊） */
   q?: string
+  userId?: string
   /** 模块：source 五枚举之一或 "chat" */
   module?: string
   /** 日期范围（YYYY-MM-DD，Asia/Shanghai 日界） */
   from?: string
   to?: string
 }) {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireEnterpriseAdmin()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const page = Math.max(1, Math.floor(opts?.page ?? 1))
   const pageSize = Math.min(50, Math.max(1, Math.floor(opts?.pageSize ?? 20)))
@@ -40,6 +43,7 @@ export async function listTransactionsAction(opts?: {
     offset: (page - 1) * pageSize,
     type: opts?.type,
     q: opts?.q?.trim() || undefined,
+    userId: opts?.userId ? z.uuid().parse(opts.userId) : undefined,
     module: opts?.module?.trim() || undefined,
     from,
     toEnd,

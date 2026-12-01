@@ -1,4 +1,4 @@
-import { requireEnterpriseContext } from "@/lib/auth/session"
+import { requireEnterpriseAdmin } from "@/lib/auth/session"
 import { listTransactionsAction } from "@/server/actions/credits"
 import {
   Card,
@@ -25,6 +25,11 @@ import { TableEmpty } from "@/components/shared/table-empty"
 import { StatCard } from "@/components/shared/stat-card"
 import { formatDateTime } from "@/lib/datetime"
 import { AdminListFilters } from "@/components/admin/admin-list-filters"
+import { VideoBillDetails } from "@/components/admin/video-bill-details"
+import Link from "next/link"
+import { notFound } from "next/navigation"
+import { z } from "zod"
+import { findUsageMembers } from "@/server/services/member-stats-service"
 import {
   CREDIT_MODULE_OPTIONS,
   MODULE_LABELS,
@@ -42,6 +47,10 @@ const TYPE_LABELS: Record<string, string> = {
   allocation_deduct: "个人消费",
   allocation_refund: "个人退还",
   plan_grant: "套餐发放",
+  selection_deduct: "选品预扣",
+  selection_refund: "选品退还",
+  video_deduct: "视频预扣",
+  video_refund: "视频退还",
 }
 
 const TYPE_VARIANTS: Record<string, "default" | "secondary" | "destructive" | "outline"> = {
@@ -67,27 +76,29 @@ export default async function AdminCreditsPage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>
 }) {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireEnterpriseAdmin()
   const sp = await searchParams
   const page = parsePageParam(sp)
   const q = parseQueryParam(sp, "q")
   const moduleFilter = parseQueryParam(sp, "module")
   const from = parseQueryParam(sp, "from")
   const to = parseQueryParam(sp, "to")
-  const { items: transactions, total, pageSize: actionPageSize } =
+  const userId = parseQueryParam(sp, "userId")
+  if (userId && !z.uuid().safeParse(userId).success) notFound()
+  const selectedMember = userId && ctx.enterprise
+    ? (await findUsageMembers(ctx.enterprise.id, { id: userId }))[0] : undefined
+  if (userId && !selectedMember) notFound()
+  const { items: transactions, total, netConsumption, pageSize: actionPageSize } =
     await listTransactionsAction({
       page,
       pageSize: 20,
       q,
+      userId,
       module: moduleFilter,
       from,
       to,
     })
 
-  // 统计：当前页 allocation_deduct 已消费累计（负数取绝对值作参考）
-  const consumedByUsers = transactions
-    .filter((t) => t.type === "allocation_deduct")
-    .reduce((sum, t) => sum + Math.abs(t.amount), 0)
 
   return (
     <div className="space-y-4">
@@ -98,14 +109,15 @@ export default async function AdminCreditsPage({
         <StatCard label="我的个人配额">
           {ctx.user.creditsBalance.toLocaleString("zh-CN")}
         </StatCard>
-        <StatCard label="本页成员消费合计">
-          {consumedByUsers.toLocaleString("zh-CN")}
+        <StatCard label="筛选范围净扣款（已减退款）">
+          {netConsumption.toLocaleString("zh-CN")}
         </StatCard>
       </div>
 
       <Card>
         <CardHeader>
           <CardTitle className="text-base">流水记录</CardTitle>
+          {selectedMember && <Link className="text-sm underline" href="/admin/credits">{selectedMember.username} · 查看全部成员</Link>}
           <CardAction>
             <AdminListFilters
               basePath="/admin/credits"
@@ -138,8 +150,9 @@ export default async function AdminCreditsPage({
                   <TableCell className="text-sm text-muted-foreground">
                     {moduleLabelOf(t)}
                   </TableCell>
-                  <TableCell className="max-w-[280px] truncate text-sm text-muted-foreground">
-                    {t.remark ?? "—"}
+                  <TableCell className="max-w-[280px] whitespace-normal text-sm text-muted-foreground">
+                    <p className="line-clamp-2">{t.remark ?? "—"}</p>
+                    {t.videoBill && <VideoBillDetails bill={t.videoBill} />}
                   </TableCell>
                   <TableCell>
                     <Badge variant={TYPE_VARIANTS[t.type] ?? "outline"}>
@@ -174,7 +187,7 @@ export default async function AdminCreditsPage({
           pageSize={actionPageSize}
           total={total}
           basePath="/admin/credits"
-          query={filterQuery({ q, module: moduleFilter, from, to })}
+          query={filterQuery({ q, module: moduleFilter, from, to, userId })}
         />
       </Card>
     </div>

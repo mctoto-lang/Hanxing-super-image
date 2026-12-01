@@ -1,13 +1,11 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest"
 import { and, eq, inArray, sql } from "drizzle-orm"
 import { randomUUID } from "node:crypto"
-import ExcelJS from "exceljs"
 import { db } from "@/db/client"
 import {
   creditTransactions,
   enterprises,
   permissionGroups,
-  selectionBookmarks,
   selectionMonitors,
   selectionResults,
   selectionTasks,
@@ -20,11 +18,12 @@ import {
 } from "@/lib/selection/provider-config"
 import { createMonitorRunTasks } from "@/server/services/selection-monitor-service"
 import {
-  exportSelectionBookmarksExcelAction,
+  getSelectionResultsPoolAction,
   getSelectionPoolMetaAction,
   retrySelectionTaskAction,
 } from "@/server/actions/selection"
 import {
+  addSelectionMonitorAction,
   removeSelectionMonitorAction,
   scrapeResultReviewsAction,
   updateSelectionMonitorAction,
@@ -38,7 +37,7 @@ import {
  * R-10-8 一次性抓评论并发：advisory 锁串行化，只建一个任务只扣一次费
  * R-15-1 monitor/review 失败任务不可一键重试，market 可重试
  * R-9-4  来源任务下拉只列会写入数据池的 discover/market 完成任务
- * R-9-7  收藏导出带筛选（按平台），不筛导出全部
+ * 数据池监控按平台和目标链接确认，区分同 ASIN 的不同站点
  * 登录态经 mock auth() 注入夹具用户；revalidatePath mock 为空操作。
  * 企业夹具按 TEST_SLUG 隔离，afterAll 级联清理。
  */
@@ -70,6 +69,7 @@ async function insertMonitor(overrides: Partial<typeof selectionMonitors.$inferI
       title: "测试监控目标",
       country: "US",
       intervalHours: 24,
+      scheduleMode: "interval",
       trackReviews: true,
       reviewMax: 50,
       status: "active",
@@ -121,13 +121,6 @@ async function insertResult(
     })
     .returning()
   return r!
-}
-
-/** 把 action 返回的 base64 工作簿读回来（ExcelJS 类型声明里的 Buffer 与当前 @types/node 不同源，经其自身签名收窄） */
-async function loadWorkbook(base64: string): Promise<ExcelJS.Workbook> {
-  const wb = new ExcelJS.Workbook()
-  await wb.xlsx.load(Buffer.from(base64, "base64") as unknown as Parameters<typeof wb.xlsx.load>[0])
-  return wb
 }
 
 /** 读成员个人配额余额（退款/预扣断言用） */
@@ -444,7 +437,7 @@ describe("一次性抓评论并发（R-10-8）", () => {
       const denied = a.ok ? b : a
       expect(denied.ok).toBe(false)
       if (!denied.ok) {
-        expect(denied.error).toContain("正在抓取中")
+        expect(denied.error).toContain("已有同类任务")
       }
       // 该目标只建了 1 个评论任务
       const created = await db
@@ -466,14 +459,14 @@ describe("一次性抓评论并发（R-10-8）", () => {
 
 describe("失败任务重试守卫（R-15-1）", () => {
   it(
-    "monitor/review 失败任务不可重试（文案+任务数+积分均不动），market 可重试",
+    "monitor/review 按原类型重试，market 仍可重试",
     { timeout: 30_000 },
     async () => {
       const monitorTask = await insertTask({
         taskType: "monitor",
         platform: "amazon",
         actorId: "junglee/amazon-asins-scraper",
-        searchParams: { targetUrl: "https://www.amazon.com/dp/B0RETRYTEST" },
+        searchParams: { targetUrl: "https://www.amazon.com/dp/B0RTY12345" },
         keyword: "监控重抓失败",
         estimatedCredits: 2,
         status: "failed",
@@ -483,7 +476,7 @@ describe("失败任务重试守卫（R-15-1）", () => {
         taskType: "review",
         platform: "amazon",
         actorId: "junglee/amazon-reviews-scraper",
-        searchParams: { targetUrl: "https://www.amazon.com/dp/B0RETRYTEST" },
+        searchParams: { targetUrl: "https://www.amazon.com/dp/B0RTY12345" },
         keyword: "评论抓取失败",
         estimatedCredits: 100,
         status: "failed",
@@ -499,22 +492,18 @@ describe("失败任务重试守卫（R-15-1）", () => {
 
       mockSession.userId = initUserId
       const rMon = await retrySelectionTaskAction(monitorTask.id)
-      expect(rMon.ok).toBe(false)
-      if (!rMon.ok) {
-        expect(rMon.error).toContain("监控任务不支持重试")
-      }
+      expect(rMon.ok).toBe(true)
+      if (rMon.ok) { const [created] = await db.select().from(selectionTasks).where(eq(selectionTasks.id, rMon.taskId)); expect(created!.taskType).toBe("monitor"); expect(created!.actorInput).not.toBeNull() }
       const rRev = await retrySelectionTaskAction(reviewTask.id)
-      expect(rRev.ok).toBe(false)
-      if (!rRev.ok) {
-        expect(rRev.error).toContain("评论任务不支持重试")
-      }
+      expect(rRev.ok).toBe(true)
+      if (rRev.ok) { const [created] = await db.select().from(selectionTasks).where(eq(selectionTasks.id, rRev.taskId)); expect(created!.taskType).toBe("review") }
       // 两次被拒：任务总数与发起人余额都不动
       const countAfter = await db
         .select({ id: selectionTasks.id })
         .from(selectionTasks)
         .where(eq(selectionTasks.enterpriseId, testEnterpriseId))
-      expect(countAfter).toHaveLength(countBefore.length)
-      expect(await balanceOf(initUserId)).toBe(before)
+      expect(countAfter).toHaveLength(countBefore.length + 2)
+      expect(await balanceOf(initUserId)).toBe(before - 4)
 
       // 对照：market 失败任务可重试，新任务建成并按原量重新预扣
       const rMkt = await retrySelectionTaskAction(marketTask.id)
@@ -530,12 +519,26 @@ describe("失败任务重试守卫（R-15-1）", () => {
         platform: "temu",
         estimatedCredits: 2,
       })
-      expect(await balanceOf(initUserId)).toBe(before - 2)
+      expect(await balanceOf(initUserId)).toBe(before - 6)
     },
   )
 })
 
-describe("数据池筛选与收藏导出（R-9-4 / R-9-7）", () => {
+describe("数据池任务筛选与监控目标匹配", () => {
+  it("Amazon 榜单结果可从来源任务补读榜单类型", async () => {
+    const task = await insertTask({
+      platform: "amazon", taskType: "discover", status: "completed", searchParams: { listType: "new-releases" },
+    })
+    await insertResult({ taskId: task.id, taskType: "discover", rawData: { position: 3 } })
+
+    mockSession.userId = initUserId
+    const result = await getSelectionResultsPoolAction({ platform: "amazon", taskId: task.id })
+    expect(result).toMatchObject({
+      ok: true,
+      items: [{ taskKeyword: task.keyword, extras: { amazon: { listType: "new-releases", listPosition: 3 } } }],
+    })
+  })
+
   it("来源任务下拉只含会写入数据池的 market 完成任务（R-9-4）", async () => {
     await insertTask({
       taskType: "review",
@@ -565,47 +568,61 @@ describe("数据池筛选与收藏导出（R-9-4 / R-9-7）", () => {
     expect(meta.tasks[0]!.taskType).toBe("market")
   })
 
-  it("收藏导出按平台筛选只含该平台收藏，不筛导出全部（R-9-7）", async () => {
-    const temuTask = await insertTask({ keyword: "导出夹具 TEMU" })
-    const amazonTask = await insertTask({
-      platform: "amazon",
-      actorId: "junglee/Amazon-crawler",
-      keyword: "导出夹具 Amazon",
+  it("按规范链接和站点识别监控，保留发起人和管理员的移除权限", async () => {
+    const asin = "B012345678"
+    const url = "https://www.amazon.com/dp/" + asin
+    const uk = "https://www.amazon.co.uk/dp/" + asin
+    const task = await insertTask({ platform: "amazon", taskType: "discover", status: "completed" })
+    const result = await insertResult({
+      taskId: task.id, taskType: "discover", externalId: asin, sourceUrl: url + "?tag=fixture",
     })
-    const temuA = await insertResult({
-      taskId: temuTask.id,
-      platform: "temu",
-      title: "TEMU 收藏A",
+    await insertResult({ taskId: task.id, taskType: "discover", externalId: asin, sourceUrl: uk })
+    const monitor = await insertMonitor({
+      targetUrl: "https://amazon.com/dp/" + asin + "?ref=fixture", externalId: asin,
     })
-    const temuB = await insertResult({
-      taskId: temuTask.id,
-      platform: "temu",
-      title: "TEMU 收藏B",
+    const filter = { platform: "amazon", category: "ecommerce", dedupe: false }
+
+    mockSession.userId = memberUserId
+    const member = await getSelectionResultsPoolAction(filter)
+    expect(member).toMatchObject({ ok: true, monitorTargets: { ["amazon:" + url]: { id: monitor.id, canRemove: false } } })
+    if (!member.ok) throw new Error(member.error)
+    expect(member.monitorTargets).not.toHaveProperty(["amazon:" + uk])
+    expect(await removeSelectionMonitorAction(monitor.id)).toMatchObject({ ok: false })
+    mockSession.userId = adminUserId
+    expect(await getSelectionResultsPoolAction(filter)).toMatchObject({
+      ok: true, monitorTargets: { ["amazon:" + url]: { id: monitor.id, canRemove: true } },
     })
-    const amzA = await insertResult({ taskId: amazonTask.id, title: "Amazon 收藏A" })
-    await db.insert(selectionBookmarks).values([
-      { userId: initUserId, resultId: temuA.id },
-      { userId: initUserId, resultId: temuB.id },
-      { userId: initUserId, resultId: amzA.id },
-    ])
+    expect(await removeSelectionMonitorAction(monitor.id)).toMatchObject({ ok: true })
 
     mockSession.userId = initUserId
-    // 按 temu 导出：只有 2 条 TEMU 收藏
-    const byPlatform = await exportSelectionBookmarksExcelAction({ platform: "temu" })
-    expect(byPlatform.ok).toBe(true)
-    if (!byPlatform.ok) return
-    const ws1 = (await loadWorkbook(byPlatform.base64)).worksheets[0]!
-    expect(ws1.rowCount - 1).toBe(2)
-    const platforms1 = Array.from({ length: 2 }, (_, i) => ws1.getRow(i + 2).getCell(1).value)
-    expect(platforms1).toEqual(["TEMU", "TEMU"])
+    const added = await addSelectionMonitorAction({ resultId: result.id })
+    expect(added).toMatchObject({ ok: true, canRemove: true })
+    if (!added.ok) throw new Error(added.error)
+    const [manual] = await db.select().from(selectionMonitors).where(eq(selectionMonitors.id, added.monitorId))
+    expect(manual).toMatchObject({ scheduleMode: "manual", targetUrl: url })
+    expect(await removeSelectionMonitorAction(added.monitorId)).toMatchObject({ ok: true })
+  })
 
-    // 不带筛选：全部 3 条收藏
-    const all = await exportSelectionBookmarksExcelAction()
-    expect(all.ok).toBe(true)
-    if (!all.ok) return
-    const ws2 = (await loadWorkbook(all.base64)).worksheets[0]!
-    expect(ws2.rowCount - 1).toBe(3)
-    const platforms2 = Array.from({ length: 3 }, (_, i) => ws2.getRow(i + 2).getCell(1).value)
-    expect(platforms2.sort()).toEqual(["Amazon", "TEMU", "TEMU"])
+  it("社媒数据池按同一目标记录加入和取消，保留采集结果", async () => {
+    const url = "https://www.tiktok.com/@fixture/video/7380087534711074094"
+    const task = await insertTask({ platform: "tiktok", taskType: "market", status: "completed" })
+    const result = await insertResult({ platform: "tiktok", taskId: task.id, sourceUrl: url, externalId: "7380087534711074094" })
+    const query = { platform: "tiktok", category: "social", taskId: task.id }
+
+    mockSession.userId = initUserId
+    const added = await addSelectionMonitorAction({ resultId: result.id })
+    expect(added).toMatchObject({ ok: true, canRemove: true })
+    if (!added.ok) throw new Error(added.error)
+    const repeated = await addSelectionMonitorAction({ resultId: result.id })
+    expect(repeated).toMatchObject({ ok: true, monitorId: added.monitorId })
+    expect(await getSelectionResultsPoolAction(query)).toMatchObject({
+      ok: true,
+      monitorTargets: { ["tiktok:" + url]: { id: added.monitorId, canRemove: true } },
+    })
+    expect(await removeSelectionMonitorAction(added.monitorId)).toMatchObject({ ok: true })
+    const refreshed = await getSelectionResultsPoolAction(query)
+    expect(refreshed).toMatchObject({ ok: true, items: [{ id: result.id }] })
+    if (!refreshed.ok) throw new Error(refreshed.error)
+    expect(refreshed.monitorTargets).toEqual({})
   })
 })

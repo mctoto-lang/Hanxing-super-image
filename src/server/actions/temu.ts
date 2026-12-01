@@ -25,6 +25,7 @@ import {
   temuStopReplenishLinks,
   temuSettings,
   inventoryProducts,
+  inventoryStocks,
   type TemuSyncStatus,
 } from "@/db/schema"
 import {
@@ -43,6 +44,7 @@ import {
 } from "@/server/schemas/temu"
 import { temuCached, invalidateTemuCache } from "@/server/services/temu-cache"
 import { ensureDemoStores } from "@/server/services/temu-demo"
+import { normalizeSn } from "@/server/services/inventory-core"
 import {
   getTemuCallContext,
   probeStoreTokenIdentity,
@@ -424,6 +426,10 @@ export interface TemuProductRow {
   lastSeenAt: Date
 }
 
+export interface TemuProductPageRow extends TemuProductRow {
+  warehouseStockQty?: number | null
+}
+
 /** 商品状态筛选项：on/off 官方 skcStatus 口径；hot=热销（salesv2 hotTag）；
  *  stagnant=滞销（企业级阈值：窗口天数日销量合计 ≤ 阈值件数，temu_settings 可配） */
 export type TemuSaleFilter = "on" | "off" | "hot" | "stagnant"
@@ -698,7 +704,7 @@ async function loadTemuProducts(
   return { rows, total: totalRows[0]?.c ?? 0 }
 }
 
-/** 商品信息页组合查询（无限滚动加载）：一页商品行 + 对应 SKC 的销量/库存/趋势序列 */
+/** 商品信息页组合查询（首屏及下滑翻页）。仓库库存单独读取，跟随库存数据页的实时数量。 */
 export async function getTemuProductsPageAction(
   storeId: string | undefined,
   q: string | undefined,
@@ -707,13 +713,75 @@ export async function getTemuProductsPageAction(
   sort?: string,
   qf?: string,
   appId?: string,
-): Promise<{ rows: TemuProductRow[]; salesInfo: TemuProductSalesInfo }> {
+): Promise<{ rows: TemuProductPageRow[]; salesInfo: TemuProductSalesInfo }> {
+  const ctx = await requireEnterpriseContext()
+  const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const { rows } = await getTemuProductsAction(storeId, q, page, sale, sort, qf, appId)
-  const salesInfo = await getTemuProductSalesInfoAction(
-    storeId,
-    rows.map((r) => r.productSkcId),
-  )
-  return { rows, salesInfo }
+  const canViewWarehouseStock = ctx.canAccess("temu_products") && ctx.canAccess("inventory")
+  const [salesInfo, warehouseStock] = await Promise.all([
+    getTemuProductSalesInfoAction(storeId, rows.map((r) => r.productSkcId)),
+    canViewWarehouseStock ? loadProductPageWarehouseStock(enterpriseId, rows) : null,
+  ])
+  return {
+    rows: warehouseStock ? rows.map((row) => ({ ...row, warehouseStockQty: warehouseStock.get(row.id) ?? null })) : rows,
+    salesInfo,
+  }
+}
+
+async function loadProductPageWarehouseStock(enterpriseId: string, rows: TemuProductRow[]) {
+  const stockByRow = new Map<string, number>()
+  const storeIds = [...new Set(rows.filter((row) => row.productSn?.trim()).map((row) => row.storeId))]
+  if (storeIds.length === 0) return stockByRow
+
+  const realStores = await db.select({ id: temuStores.id }).from(temuStores).where(and(
+    eq(temuStores.enterpriseId, enterpriseId),
+    eq(temuStores.isDemo, false),
+    inArray(temuStores.id, storeIds),
+  ))
+  if (realStores.length === 0) return stockByRow
+  const realStoreIds = new Set(realStores.map(({ id }) => id))
+
+  const pageCodes = [...new Set(rows.flatMap((row) =>
+    realStoreIds.has(row.storeId) && row.productSn?.trim() ? [normalizeSn(row.productSn)] : [],
+  ))]
+  if (pageCodes.length === 0) return stockByRow
+  // Mirror normalizeSn, including the JavaScript trim characters in imported product codes.
+  const trimChars = " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+  const normalizedCode = sql<string>`regexp_replace(btrim(${inventoryProducts.productCode}, ${trimChars}), '^([^0-9]*)0+([0-9])', '\\1\\2')`
+  const products = await db
+    .select({ id: inventoryProducts.id, code: inventoryProducts.productCode })
+    .from(inventoryProducts)
+    .where(and(eq(inventoryProducts.enterpriseId, enterpriseId), inArray(normalizedCode, pageCodes)))
+    .orderBy(asc(inventoryProducts.productCode))
+  const exactIds = new Map(products.map(({ id, code }) => [code, id]))
+  const normalizedIds = new Map<string, string>()
+  for (const { id, code } of products) {
+    const key = normalizeSn(code)
+    if (!normalizedIds.has(key)) normalizedIds.set(key, id)
+  }
+
+  const productIdsByRow = new Map<string, string>()
+  for (const row of rows) {
+    const code = row.productSn
+    if (!code?.trim() || !realStoreIds.has(row.storeId)) continue
+    const id = exactIds.get(code) ?? exactIds.get(code.trim()) ?? normalizedIds.get(normalizeSn(code))
+    if (id) productIdsByRow.set(row.id, id)
+  }
+  if (productIdsByRow.size === 0) return stockByRow
+
+  const totals = await db
+    .select({ id: inventoryStocks.productId, qty: sql`sum(${inventoryStocks.qty})`.mapWith(Number) })
+    .from(inventoryStocks)
+    .where(and(
+      eq(inventoryStocks.enterpriseId, enterpriseId),
+      inArray(inventoryStocks.productId, [...new Set(productIdsByRow.values())]),
+    ))
+    .groupBy(inventoryStocks.productId)
+  const quantityByProduct = new Map(totals.map(({ id, qty }) => [id, qty]))
+  for (const [rowId, productId] of productIdsByRow) {
+    stockByRow.set(rowId, quantityByProduct.get(productId) ?? 0)
+  }
+  return stockByRow
 }
 
 // ---------- 销售概览统计（类目占比 / TOP 榜 / 广告效果 / 转化漏斗） ----------

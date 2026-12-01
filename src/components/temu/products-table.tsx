@@ -76,6 +76,7 @@ import {
   getTemuSettingsAction,
   updateTemuStagnantSettingsAction,
   type TemuProductRow,
+  type TemuProductPageRow,
   type TemuProductSalesInfo,
   type TemuSkuDetailRow,
   type TemuInventoryInfo,
@@ -481,7 +482,7 @@ const PRODUCTS_PAGE_SIZE = 20
  * 预载 200px）自动调用组合 action 追加下一页；按 id 去重，销量/趋势信息浅合并；
  * 取回不足一页即"已全部加载"。表头 sticky 吸顶（滚动容器在页侧 CardContent）。
  */
-/** 库存数据单元格：主值 = 仓内库存（warehouseInventoryNum，卖家口径「可用库存」，
+/** 平台库存单元格：主值 = 仓内库存（warehouseInventoryNum，卖家口径「可用库存」，
  *  与申报备货视图同口径）；悬停按官方参数表顺序逐项展示九项官方 desc 文案 */
 function AvailableStockCell({ info }: { info: TemuInventoryInfo | null }) {
   if (!info) return <EmptyHint />
@@ -774,7 +775,7 @@ export function ProductsInfiniteTable({
   sort?: string
   /** 应用（主体）过滤（全部店铺视图按应用切分） */
   app?: string
-  initialRows: TemuProductRow[]
+  initialRows: TemuProductPageRow[]
   initialSalesInfo: TemuProductSalesInfo
 }) {
   const [rows, setRows] = React.useState(initialRows)
@@ -997,7 +998,8 @@ export function ProductsInfiniteTable({
             <TableHead>七日销量</TableHead>
             <TableHead>三十日销量</TableHead>
             <TableHead>可售天数</TableHead>
-            <TableHead>库存数据</TableHead>
+            <TableHead>平台库存</TableHead>
+            <TableHead>仓库库存</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -1145,10 +1147,13 @@ export function ProductsInfiniteTable({
                 <TableCell className="tabular-nums">
                   <AvailableStockCell info={sales?.extra.inventoryInfo ?? null} />
                 </TableCell>
+                <TableCell className="tabular-nums">
+                  {r.warehouseStockQty ?? <EmptyHint />}
+                </TableCell>
               </TableRow>
               {isOpen && (
                 <TableRow className="hover:bg-transparent">
-                  <TableCell colSpan={12} className="space-y-3 bg-muted/30 px-4 py-3">
+                  <TableCell colSpan={13} className="space-y-3 bg-muted/30 px-4 py-3">
                     <ProductDetailPanel
                       row={r}
                       extra={sales?.extra}
@@ -1175,7 +1180,7 @@ export function ProductsInfiniteTable({
           })}
           {rows.length === 0 && (
             <TableRow>
-              <TableCell colSpan={12} className="h-20 text-center text-muted-foreground">
+              <TableCell colSpan={13} className="h-20 text-center text-muted-foreground">
                 暂无数据：店铺完成一次官方 API 同步后自动出现
               </TableCell>
             </TableRow>

@@ -71,6 +71,7 @@ const ADMIN_NAV: { title: string; url: string }[] = [
   { title: "成员管理", url: "/admin/users" },
   { title: "生图模型", url: "/admin/models" },
   { title: "对话模型", url: "/admin/chat-models" },
+  { title: "视频模型", url: "/admin/video-models" },
   { title: "权限组", url: "/admin/groups" },
   { title: "积分流水", url: "/admin/credits" },
   { title: "操作日志", url: "/admin/logs" },
@@ -88,6 +89,7 @@ const PLATFORM_NAV: { title: string; url: string }[] = [
   { title: "平台日志", url: "/platform/logs" },
   { title: "生图模型", url: "/platform/models" },
   { title: "对话模型", url: "/platform/chat-models" },
+  { title: "视频模型", url: "/platform/video-models" },
   { title: "商品图片配置", url: "/platform/product-config" },
   { title: "穿戴图片管理", url: "/platform/weartry-config" },
   { title: "样机提示词", url: "/platform/mockup-config" },
@@ -164,17 +166,16 @@ export function buildNavMain(ctx: UserContext): NavItem[] {
     })
   }
 
-  // 视频生成：折叠分组（占位阶段，子页均为 coming soon；单权限 key 不分级）
+  // 视频工作台共享企业视频模块权限。
   if (accessible.has("video")) {
     groups.push({
       title: t("video"),
       url: MODULE_NAV.video.url,
       icon: MODULE_NAV.video.icon,
       items: [
-        { title: "视频创作", url: VIDEO_LANDING_URL },
+        { title: "视频生成", url: VIDEO_LANDING_URL },
         { title: "视频复刻", url: "/video/replicate" },
-        { title: "带货视频", url: "/video/commerce" },
-        { title: "批量生成", url: "/video/batch" },
+        { title: "营销工具", url: "/video/commerce" },
         { title: "我的作品", url: "/video/works" },
       ],
     })

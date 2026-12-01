@@ -1,14 +1,24 @@
 import Link from "next/link"
-import { Users, Shield, Coins, Cpu, ScrollText, MessageSquare, BarChart3 } from "lucide-react"
-import { requireEnterpriseAdmin } from "@/lib/auth/session"
+import { Users, Shield, Coins, Cpu, ScrollText, MessageSquare, BarChart3, Video } from "lucide-react"
+import { getCurrentEnterpriseScope, requireEnterpriseAdmin } from "@/lib/auth/session"
+import { getEnterpriseOperations } from "@/server/services/enterprise-operations"
+import { StatCard } from "@/components/shared/stat-card"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 
 export const dynamic = "force-dynamic"
 
 export default async function AdminPage() {
-  await requireEnterpriseAdmin()
+  const { enterpriseId } = getCurrentEnterpriseScope(await requireEnterpriseAdmin())
+  const ops = await getEnterpriseOperations(enterpriseId)
   return (
     <div className="space-y-6">
+      <h1 className="text-2xl font-bold">企业管理</h1>
+      <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+        <StatCard label="企业积分池">{ops.balance.toLocaleString("zh-CN")}</StatCard>
+        <StatCard label="成员剩余配额合计">{ops.memberBalance.toLocaleString("zh-CN")}</StatCard>
+        <StatCard label="近 30 天净消费">{ops.usage.toLocaleString("zh-CN")}</StatCard>
+        <StatCard label="视频任务进行中"><Link href="/admin/video-activity">{ops.running}<span className="ml-2 text-xs font-normal text-muted-foreground">待核对 {ops.uncertain} · 失败 {ops.failed}</span></Link></StatCard>
+      </div>
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         <Link href="/admin/stats">
           <Card className="cursor-pointer transition-colors hover:border-primary">
@@ -45,6 +55,10 @@ export default async function AdminPage() {
               模型 CRUD、API Key 加密、可见性/计费
             </CardContent>
           </Card>
+        </Link>
+        <Link href="/admin/video-models">
+          <Card className="h-full hover:border-primary"><CardHeader><CardTitle className="flex items-center gap-2 text-base"><Video className="size-4" />视频模型</CardTitle></CardHeader>
+            <CardContent className="text-sm text-muted-foreground">配置视频规格、分辨率与每秒积分</CardContent></Card>
         </Link>
         <Link href="/admin/chat-models">
           <Card className="cursor-pointer transition-colors hover:border-primary">

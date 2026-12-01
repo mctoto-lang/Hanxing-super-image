@@ -33,7 +33,7 @@ export function TaskToolbar({
   const push = (patch: Partial<TaskFilter>) => {
     startTransition(() => router.push(buildTaskQuery(status, filter, patch)))
   }
-  const hasFilter = Boolean(filter.platform || filter.taskType || filter.q)
+  const hasFilter = Boolean(filter.platform || filter.taskType || filter.q || filter.trigger)
 
   return (
     <div className={cn("flex flex-wrap items-center gap-2 transition-opacity", pending && "opacity-70")}>
@@ -56,10 +56,11 @@ export function TaskToolbar({
         items={[{ value: "", label: "全部类型" }, ...TASK_TYPE_OPTIONS]}
         width="w-32"
       />
+      <FilterSelect ariaLabel="触发方式" placeholder="全部触发" value={filter.trigger ?? ""} onChange={v => push({ trigger: v })} items={[{ value: "", label: "全部触发" }, { value: "manual", label: "手动提交" }, { value: "schedule", label: "定时采集" }]} />
       <input
         type="search"
-        aria-label="搜索任务关键词"
-        placeholder="搜索关键词"
+        aria-label="搜索任务对象或关键词"
+        placeholder="搜索对象 / 关键词 / 错误"
         value={keyword}
         maxLength={120}
         onChange={(e) => setKeyword(e.target.value)}
@@ -72,7 +73,7 @@ export function TaskToolbar({
         <button
           type="button"
           className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
-          onClick={() => push({ platform: "", taskType: "", q: "" })}
+          onClick={() => push({ platform: "", taskType: "", q: "", trigger: "" })}
         >
           <X className="size-3.5" />
           清除筛选

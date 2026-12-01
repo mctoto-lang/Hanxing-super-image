@@ -50,6 +50,17 @@ describe("/uploads 直连路由租户校验", () => {
     mockReadFile.mockClear()
   })
 
+  it("视频私有目录在旧 /uploads 入口始终返回 404", async () => {
+    mockSession.user = { enterpriseId: null, isSuperAdmin: true }
+    for (const directory of [".video-input", ".video-output", ".VIDEO-INPUT"]) {
+      for (const file of ["image.jpg", "video.mp4.bin", "video.mp4.bin.json"]) {
+        const { req, ctx } = await uploadsRequest(directory, ENT_A, "member", file)
+        expect((await GET(req, ctx)).status).toBe(404)
+      }
+    }
+    expect(mockReadFile).not.toHaveBeenCalled()
+  })
+
   it("企业 A 用户读他企业 uploads/<entB>/image/ → 403（不读文件）", async () => {
     mockSession.user = { enterpriseId: ENT_A, isSuperAdmin: false }
     const { req, ctx } = await uploadsRequest(

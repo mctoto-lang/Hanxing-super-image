@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, vi } from "vitest"
 import { GET } from "@/app/api/image/proxy/route"
+import { env } from "@/lib/env"
 import type { StorageConfig } from "@/lib/storage/config"
 
 /**
@@ -76,6 +77,21 @@ describe("图片代理租户绑定（inventory 前缀）", () => {
     const resp = await GET(proxyRequest(`/inventory/${ENT_A}/2026/11/x.png`))
     expect(resp.status).toBe(200)
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("选品封面遵循企业归属，私有视频素材只走视频读取入口", async () => {
+    mockSession.user = { enterpriseId: ENT_A }
+    const fetch = vi.fn(async () => new Response("cover"))
+    vi.stubGlobal("fetch", fetch)
+    expect((await GET(proxyRequest(`/selection-covers/${ENT_B}/photo.jpg`))).status).toBe(403)
+    expect((await GET(proxyRequest(`/video/${ENT_A}/member/input/photo.jpg`))).status).toBe(403)
+    const appMedia = new URL("/api/video/media/local/input.mp4", env.NEXT_PUBLIC_APP_URL)
+    appMedia.protocol = "https:"
+    const viaProxy = new URL("/api/image/proxy", appMedia)
+    viaProxy.searchParams.set("url", appMedia.href)
+    expect((await GET(new Request(viaProxy))).status).toBe(403)
+    expect(fetch).not.toHaveBeenCalled()
+    expect((await GET(proxyRequest(`/selection-covers/${ENT_A}/photo.jpg`))).status).toBe(200)
   })
 })
 

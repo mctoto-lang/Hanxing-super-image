@@ -52,6 +52,7 @@ export const enterprises = pgTable("enterprise", {
   maxConcurrent: integer("max_concurrent").default(5).notNull(),
   /** 对话企业级并发上限（/chat 流式在途流数，Redis 计数跨副本强制；≤0 = 不限） */
   chatMaxConcurrent: integer("chat_max_concurrent").default(5).notNull(),
+  videoMaxConcurrent: integer("video_max_concurrent").default(2).notNull(),
   allowCustomModels: boolean("allow_custom_models")
     .default(true)
     .notNull(), // 超管开关：是否允许企业自建私有模型
@@ -63,6 +64,7 @@ export const enterprises = pgTable("enterprise", {
     .$type<string[]>()
     .default([])
     .notNull(), // 平台预置对话模型 id 白名单（空 = 全部预置可见）
+  visiblePresetVideoModels: jsonb("visible_preset_video_models").$type<string[]>().default([]).notNull(),
   /** 测试企业开关（超管）：开启后侧边栏 TEMU 预设显示为「数据中心」（仅改名，无其他行为） */
   isTest: boolean("is_test").default(false).notNull(),
   /** 导航名称自定义映射（模块键 → 自定义名；空 = 默认名；显式映射优先于测试开关预设） */
@@ -102,6 +104,7 @@ export const permissionGroups = pgTable(
       .$type<string[]>()
       .default([])
       .notNull(), // 对话模型 id 白名单（空 = 企业全部已开通对话模型）
+    allowedVideoModels: jsonb("allowed_video_models").$type<string[]>().default([]).notNull(),
     allowedPages: jsonb("allowed_pages")
       .$type<ModuleName[]>()
       .default([])

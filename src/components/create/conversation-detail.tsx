@@ -1,5 +1,7 @@
 "use client"
 
+import { formatDayLabel } from "@/lib/datetime"
+
 import * as React from "react"
 import { useEffect, useRef, useState } from "react"
 import { useRouter } from "next/navigation"
@@ -31,19 +33,6 @@ import { usePolling } from "@/hooks/use-polling"
  * - 收纳触发阈值 = 展开态高度 + 24px + 24px：卡片按钮贴近输入框顶部时才收起。
  * - 有 pending task 时 4s 轮询任务状态签名，仅在变化时 router.refresh() 拉全量。
  */
-
-/** 日期分组标签：今天 / 昨天 / 前天 / 2026年8月19日 */
-function formatDayLabel(date: Date): string {
-  const startOfDay = (d: Date) =>
-    new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
-  const diffDays = Math.round(
-    (startOfDay(new Date()) - startOfDay(date)) / 86_400_000,
-  )
-  if (diffDays === 0) return "今天"
-  if (diffDays === 1) return "昨天"
-  if (diffDays === 2) return "前天"
-  return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`
-}
 
 export function ConversationDetail({
   conversationId,

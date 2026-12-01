@@ -29,6 +29,7 @@ RUN pnpm install --frozen-lockfile
 # ─── Stage 2: builder ───────────────────────────────────────────
 FROM ${NODE_IMAGE} AS builder
 ARG NPM_REGISTRY
+RUN apk add --no-cache ffmpeg
 ENV NPM_CONFIG_REGISTRY=${NPM_REGISTRY} COREPACK_NPM_REGISTRY=${NPM_REGISTRY}
 RUN corepack enable && corepack prepare pnpm@11.20.0 --activate
 
@@ -36,6 +37,9 @@ WORKDIR /app
 
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
+# The worker may initialize the shared volume before the non-root app.
+RUN mkdir -p /app/uploads/.video-input /app/uploads/.video-output && \
+    chown 1001:1001 /app/uploads /app/uploads/.video-input
 
 # 构建时需要的环境变量（Next.js 公共变量）
 ENV NEXT_TELEMETRY_DISABLED=1
@@ -50,6 +54,7 @@ RUN pnpm build
 # ─── Stage 3: runner ────────────────────────────────────────────
 FROM ${NODE_IMAGE} AS runner
 WORKDIR /app
+RUN apk add --no-cache ffmpeg
 
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
@@ -70,7 +75,8 @@ COPY --from=builder /app/public ./public
 COPY --from=builder /app/drizzle ./drizzle
 
 # 创建上传目录并赋权
-RUN mkdir -p /app/uploads && chown nextjs:nodejs /app/uploads
+RUN mkdir -p /app/uploads/.video-input /app/uploads/.video-output && \
+    chown nextjs:nodejs /app/uploads /app/uploads/.video-input
 
 # 复制启动脚本
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh

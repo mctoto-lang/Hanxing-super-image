@@ -132,7 +132,7 @@ export function ResultTable({
   columns,
   sort,
   bookmarkedIds,
-  monitoredIds,
+  isMonitored,
   onSort,
   onOpen,
   onToggleBookmark,
@@ -143,8 +143,7 @@ export function ResultTable({
   /** 当前排序键（URL） */
   sort: PoolSort
   bookmarkedIds: Set<string>
-  /** 已在监控中的平台原生 ID */
-  monitoredIds: Set<string>
+  isMonitored: (item: SelectionPoolItem) => boolean
   onSort: (sort: PoolSort) => void
   onOpen: (item: SelectionPoolItem) => void
   onToggleBookmark: (id: string) => void
@@ -205,9 +204,7 @@ export function ResultTable({
             <TableEmpty colSpan={columns.length} noun="数据" filtered />
           ) : (
             items.map((item) => {
-              const monitored =
-                (item.externalId != null && monitoredIds.has(item.externalId)) ||
-                (item.sourceUrl != null && monitoredIds.has(item.sourceUrl))
+              const monitored = isMonitored(item)
               return (
                 <TableRow
                   key={item.id}
@@ -227,7 +224,8 @@ export function ResultTable({
                                 "rounded-md p-1 transition-colors",
                                 monitored ? "text-sky-500" : "text-muted-foreground hover:text-foreground",
                               )}
-                              onClick={() => onAddMonitor(item)}
+                              aria-disabled={monitored}
+                              onClick={() => { if (!monitored) onAddMonitor(item) }}
                             >
                               <Crosshair className="size-3.5" />
                             </button>

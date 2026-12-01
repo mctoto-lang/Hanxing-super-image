@@ -1,12 +1,16 @@
-import { and, desc, eq, isNull, sql } from "drizzle-orm"
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm"
 import { db } from "@/db/client"
 import {
   selectionMonitors,
   selectionReviews,
   selectionResults,
   selectionTasks,
+  selectionObjects,
 } from "@/db/schema"
-import { refundUserCredits } from "@/server/services/credits-service"
+import { reviewIdentity } from "@/lib/selection/review-analysis"
+import { mirrorSelectionCovers } from "@/lib/selection/cover-storage"
+import { canonicalObjectUrl, ensureSelectionObject } from "@/server/services/selection-objects"
+import { refundUserCredits, type DbTx } from "@/server/services/credits-service"
 import {
   creditsPerResultFor,
   isSelectionPlatform,
@@ -88,12 +92,31 @@ export async function ingestSelectionResults(
   let inserted = 0
   for (let i = 0; i < values.length; i += INGEST_BATCH_SIZE) {
     const batch = values.slice(i, i + INGEST_BATCH_SIZE)
-    const rows = await db
-      .insert(selectionResults)
-      .values(batch)
-      .onConflictDoNothing({ target: [selectionResults.taskId, selectionResults.dedupeKey] })
-      .returning({ id: selectionResults.id })
-    inserted += rows.length
+    const existing = await db.select({ key: selectionResults.dedupeKey }).from(selectionResults)
+      .where(and(eq(selectionResults.taskId, task.id), inArray(selectionResults.dedupeKey, batch.map(r => r.dedupeKey))))
+    const seen = new Set(existing.map(row => row.key))
+    const fresh = batch.filter(row => {
+      if (seen.has(row.dedupeKey)) return false
+      seen.add(row.dedupeKey)
+      return true
+    })
+    if (!fresh.length) continue
+    await mirrorSelectionCovers(task, fresh)
+    inserted += await db.transaction(async tx => {
+      const rows = await tx.insert(selectionResults).values(fresh)
+        .onConflictDoNothing({ target: [selectionResults.taskId, selectionResults.dedupeKey] })
+        .returning({ id: selectionResults.id, sourceUrl: selectionResults.sourceUrl, title: selectionResults.title, images: selectionResults.images })
+      for (const row of rows) {
+        if (!row.sourceUrl) continue
+        let canonicalUrl: string
+        try { canonicalUrl = canonicalObjectUrl(row.sourceUrl) } catch { continue }
+        await tx.update(selectionObjects).set({
+          latestResultId: row.id, title: row.title ?? undefined, imageUrl: row.images?.[0], updatedAt: new Date(),
+        }).where(and(eq(selectionObjects.enterpriseId, task.enterpriseId),
+          eq(selectionObjects.platform, task.platform), eq(selectionObjects.canonicalUrl, canonicalUrl)))
+      }
+      return rows.length
+    })
   }
   return inserted
 }
@@ -126,20 +149,24 @@ export async function ingestSelectionReviews(
   items: Array<Record<string, unknown>>,
 ): Promise<number> {
   if (items.length === 0) return 0
+  let targetUrl = task.targetUrl ?? null
+  if (targetUrl) {
+    try { targetUrl = canonicalObjectUrl(targetUrl) } catch { /* Keep legacy source when it cannot be parsed. */ }
+    try { await ensureSelectionObject({ enterpriseId: task.enterpriseId, platform: task.platform, url: targetUrl, title: task.targetTitle, country: task.country }) } catch { /* No object can be created for a malformed legacy URL. */ }
+  }
   const values = items
     .filter((item) => !isActorErrorRow(item))
     .map((item) => {
       const n = normalizeReviewItem(item)
       return {
         taskId: task.id,
-        monitorId: task.monitorId ?? null,
         enterpriseId: task.enterpriseId,
         platform: task.platform,
         country: task.country ?? null,
         externalId: n.externalId,
-        dedupeKey: n.dedupeKey,
+        dedupeKey: reviewIdentity({ ...n, platform: task.platform, targetUrl }),
         targetTitle: task.targetTitle ?? null,
-        targetUrl: task.targetUrl ?? null,
+        targetUrl,
         authorName: n.authorName,
         rating: n.rating,
         content: n.content,
@@ -148,18 +175,26 @@ export async function ingestSelectionReviews(
         publishedAt: n.publishedAt,
         rawData: n.rawData,
       }
-    })
-  let inserted = 0
-  for (let i = 0; i < values.length; i += INGEST_BATCH_SIZE) {
-    const batch = values.slice(i, i + INGEST_BATCH_SIZE)
-    const rows = await db
-      .insert(selectionReviews)
-      .values(batch)
-      .onConflictDoNothing({ target: [selectionReviews.taskId, selectionReviews.dedupeKey] })
-      .returning({ id: selectionReviews.id })
-    inserted += rows.length
-  }
-  return inserted
+    }).filter(row => Boolean(row.content?.trim()))
+  if (values.length === 0) return 0
+  return db.transaction(async (tx) => {
+    // 数据集返回前监控可能已移除，评论仍按来源链接入库。
+    const [monitor] = task.monitorId ? await tx.select({ id: selectionMonitors.id })
+      .from(selectionMonitors)
+      .where(and(eq(selectionMonitors.id, task.monitorId), eq(selectionMonitors.enterpriseId, task.enterpriseId)))
+      .for("key share") : []
+    let inserted = 0
+    for (let i = 0; i < values.length; i += INGEST_BATCH_SIZE) {
+      const batch = values.slice(i, i + INGEST_BATCH_SIZE)
+      const rows = await tx
+        .insert(selectionReviews)
+        .values(batch.map((row) => ({ ...row, monitorId: monitor?.id ?? null })))
+        .onConflictDoNothing({ target: [selectionReviews.taskId, selectionReviews.dedupeKey] })
+        .returning({ id: selectionReviews.id })
+      inserted += rows.length
+    }
+    return inserted
+  })
 }
 
 /**
@@ -249,7 +284,7 @@ export async function refreshMonitorSnapshot(
         !monitor.title || /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(monitor.title)
           ? (hit.title ?? monitor.title)
           : monitor.title,
-      imageUrl: monitor.imageUrl ?? (hit.images?.[0] ?? null),
+      imageUrl: hit.images?.[0] ?? monitor.imageUrl,
       updatedAt: new Date(),
     })
     .where(eq(selectionMonitors.id, monitorId))
@@ -268,8 +303,8 @@ export async function settleSelectionTask(input: {
   finalStatus: "completed" | "failed" | "cancelled"
   fetchedCount: number
   errorMessage?: string | null
-}): Promise<void> {
-  await db.transaction(async (tx) => {
+}, transaction?: DbTx): Promise<void> {
+  const settle = async (tx: DbTx) => {
     const [task] = await tx
       .select()
       .from(selectionTasks)
@@ -331,5 +366,6 @@ export async function settleSelectionTask(input: {
           input.finalStatus === "cancelled" ? (task.cancelledAt ?? new Date()) : task.cancelledAt,
       })
       .where(eq(selectionTasks.id, task.id))
-  })
+  }
+  await (transaction ? settle(transaction) : db.transaction(settle))
 }

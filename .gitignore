@@ -29,6 +29,8 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
+/debug.log
+/.tmp/
 
 # env files (can opt-in for committing if needed)
 .env*
@@ -48,6 +50,8 @@ next-env.d.ts
 
 # ZCode 本地会话数据
 /.zcode
+/.zcode-tmp
+/chrome-zcode-profile/
 
 # 本地数据
 *.sqlite

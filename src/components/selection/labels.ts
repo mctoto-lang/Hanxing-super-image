@@ -1,3 +1,6 @@
+import { AMAZON_LIST_TYPE_LABELS, type AmazonListType } from "@/lib/selection/amazon-lists"
+import type { SelectionPoolItem } from "@/lib/selection/pool-types"
+
 /**
  * 选品工具展示口径（服务端/客户端共用，纯常量与纯函数）
  */
@@ -25,16 +28,24 @@ export const SELECTION_TASK_TYPE_LABELS: Record<string, string> = {
   review: "评论洞察",
 }
 
-export const SELECTION_PRIORITY_LABELS: Record<string, string> = {
-  high: "高",
-  medium: "中",
-  low: "低",
-}
-
 /** 各任务类型完成后的数据去处（「查看数据」按任务类型与平台类别跳转） */
 export const SELECTION_TASK_TYPE_TARGETS: Record<string, string> = {
   monitor: "/selection/competitor",
   review: "/selection/reviews",
+}
+
+export const AMAZON_BSR_LABEL = "销量排名"
+
+export function amazonListRankLabel(type: AmazonListType | null): string {
+  return type ? AMAZON_LIST_TYPE_LABELS[type] : "榜单排名"
+}
+
+export function amazonRankMetric({ extras, rank }: Pick<SelectionPoolItem, "extras" | "rank">) {
+  const amazon = extras?.amazon
+  if (amazon?.listPosition != null) return { label: amazonListRankLabel(amazon.listType), rank: amazon.listPosition }
+  if (amazon?.bsrRank != null) return { label: AMAZON_BSR_LABEL, rank: amazon.bsrRank }
+  if (amazon?.searchPosition != null) return { label: "搜索排名", rank: amazon.searchPosition }
+  return rank != null ? { label: "排名", rank } : null
 }
 
 export function platformLabel(p: string): string {

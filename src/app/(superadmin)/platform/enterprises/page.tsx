@@ -51,6 +51,7 @@ export default async function EnterprisesPage({
   const q = parseQueryParam(sp, "q")
   const status = parseQueryParam(sp, "status")
   const plan = parseQueryParam(sp, "plan")
+  const expiring = parseQueryParam(sp, "expiring") === "1"
   const sortParam = parseQueryParam(sp, "sort")
   const sort = (
     (SORT_VALUES as readonly string[]).includes(sortParam) ? sortParam : "createdAt_desc"
@@ -64,6 +65,7 @@ export default async function EnterprisesPage({
         q,
         status: status === "active" || status === "suspended" ? status : undefined,
         planId: plan || undefined,
+        expiring,
         sort,
       }),
       listSubscriptionPlansAction(), // 套餐筛选下拉（含停用套餐，便于筛查存量）
@@ -95,6 +97,7 @@ export default async function EnterprisesPage({
             status={status}
             plan={plan}
             sort={sort}
+            expiring={expiring}
             plans={plans.map((p) => ({ id: p.id, name: p.name }))}
           />
 
@@ -106,17 +109,18 @@ export default async function EnterprisesPage({
                 <TableHead>状态</TableHead>
                 <TableHead>订阅套餐</TableHead>
                 <TableHead>积分余额</TableHead>
-                <TableHead>成员</TableHead>
-                <TableHead>累计任务</TableHead>
+                <TableHead>成员 / 席位</TableHead>
+                <TableHead>近 30 天消费</TableHead>
+                <TableHead>累计生图 / 视频</TableHead>
                 <TableHead>操作</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {enterprises.length === 0 ? (
                 <TableEmpty
-                  colSpan={8}
+                  colSpan={9}
                   noun="企业"
-                  filtered={!!(q || status || plan)}
+                  filtered={!!(q || status || plan || expiring)}
                 />
               ) : null}
               {enterprises.map((e) => {
@@ -191,10 +195,11 @@ export default async function EnterprisesPage({
                       {e.creditsBalance.toLocaleString("zh-CN")}
                     </TableCell>
                     <TableCell className="tabular-nums">
-                      {e.memberCount}
+                      {e.memberCount} / {e.planMaxMembers ?? "不限"}
                     </TableCell>
+                    <TableCell className="tabular-nums">{e.usage30d.toLocaleString("zh-CN")}</TableCell>
                     <TableCell className="tabular-nums">
-                      {e.taskCount}
+                      {e.taskCount} / {e.videoCount}
                     </TableCell>
                     <TableCell>
                       <div className="flex flex-wrap gap-1">
@@ -251,7 +256,7 @@ export default async function EnterprisesPage({
           pageSize={pageSize}
           total={total}
           basePath="/platform/enterprises"
-          query={{ q, status, plan, sort }}
+          query={{ q, status, plan, sort, expiring: expiring ? "1" : undefined }}
         />
       </Card>
     </div>

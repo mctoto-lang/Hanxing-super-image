@@ -22,9 +22,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import {
   Select,
   SelectContent,
-  SelectGroup,
   SelectItem,
-  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
@@ -47,6 +45,7 @@ import {
   isSelectionPlatform,
   platformsForCategory,
   resultLimitsFor,
+  type PlatformCategory,
   type PlatformField,
   type SelectionPlatform,
 } from "@/lib/selection/platforms"
@@ -57,7 +56,7 @@ import { cn } from "@/lib/utils"
 /**
  * 新建抓取任务弹窗（数据任务页唯一抓取入口）
  *
- * 类型（发现 / 市场）+ 平台 → 注册表字段声明驱动动态表单 → 实时积分预估 →
+ * 平台类别和抓取方式独立选择，注册表驱动动态表单和实时积分预估。
  * 提交（预扣积分）→ 全局通知登记 + toast。表单走全站统一的 RHF + zod 口径：
  * 字段级内联校验（必填 / 数字范围 / 选项条件 showWhen），平台切换时字段与
  * 默认值整组重置。支持从其它页面带平台 / 类型预置并直接打开
@@ -65,6 +64,16 @@ import { cn } from "@/lib/utils"
  */
 
 type TaskType = "discover" | "market"
+
+const CATEGORY_DEFAULTS = {
+  ecommerce: { platform: "amazon", taskType: "discover" },
+  social: { platform: "instagram", taskType: "market" },
+} satisfies Record<PlatformCategory, { platform: SelectionPlatform; taskType: TaskType }>
+
+const MARKET_MODE_LABELS: Partial<Record<SelectionPlatform, string>> = {
+  instagram: "话题标签搜索",
+  shopify: "店铺商品抓取",
+}
 
 interface FormValues {
   taskType: TaskType
@@ -141,15 +150,17 @@ function validateTaskForm(platform: SelectionPlatform, taskType: TaskType, v: Fo
 }
 
 function defaultsFor(platform: SelectionPlatform, taskType: TaskType): FormValues {
+  const config = SELECTION_PLATFORM_CONFIGS[platform]
+  const mode = taskType === "discover" && !config.discover ? "market" : taskType
   const out: Record<string, string | number> = {}
-  for (const f of getFormFields(platform, taskType)) {
+  for (const f of getFormFields(platform, mode)) {
     if (f.defaultValue != null) out[f.key] = String(f.defaultValue)
   }
   return {
-    taskType,
+    taskType: mode,
     platform,
     params: out,
-    maxResults: resultLimitsFor(platform, taskType).default,
+    maxResults: resultLimitsFor(platform, mode).default,
   }
 }
 
@@ -173,8 +184,10 @@ export function TaskCreateDialog({
 }) {
   const router = useRouter()
   const startPlatform: SelectionPlatform =
-    initialPlatform && isSelectionPlatform(initialPlatform) ? initialPlatform : "amazon"
-  const startType: TaskType = initialTaskType === "discover" ? "discover" : "market"
+    initialPlatform && isSelectionPlatform(initialPlatform) ? initialPlatform : CATEGORY_DEFAULTS.ecommerce.platform
+  const startType = initialTaskType === "discover" || initialTaskType === "market"
+    ? initialTaskType
+    : CATEGORY_DEFAULTS[SELECTION_PLATFORM_CONFIGS[startPlatform].category].taskType
   const [open, setOpen] = React.useState(autoOpen)
   const [serverError, setServerError] = React.useState<string | null>(null)
 
@@ -195,15 +208,6 @@ export function TaskCreateDialog({
   const params = useWatch({ control: form.control, name: "params" })
   const maxResults = useWatch({ control: form.control, name: "maxResults" })
 
-  React.useEffect(() => {
-    if (open) {
-      form.reset(defaultsFor(startPlatform, startType))
-      setServerError(null)
-    }
-    // 仅在打开时复位（startPlatform / startType 由页面传入，变化即重新打开）
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, form])
-
   const curPlatform: SelectionPlatform = platform && isSelectionPlatform(platform) ? platform : startPlatform
   const curType: TaskType = taskType === "discover" ? "discover" : "market"
   const fields = getFormFields(curPlatform, curType)
@@ -213,18 +217,29 @@ export function TaskCreateDialog({
   const insufficient = userCredits < estimate
   const remaining = Math.max(0, SELECTION_DAILY_TASK_LIMIT - todayUsed)
   const cfg = SELECTION_PLATFORM_CONFIGS[curPlatform]
+  const category = cfg.category
+  const availablePlatforms = platformsForCategory(category)
+  const modes: Array<{ value: TaskType; label: string }> = [
+    { value: "market", label: MARKET_MODE_LABELS[curPlatform] ?? "关键词搜索" },
+  ]
+  if (cfg.discover) {
+    const discoverMode = { value: "discover" as const, label: cfg.discover.label }
+    if (category === "ecommerce") modes.unshift(discoverMode)
+    else modes.push(discoverMode)
+  }
   const discoverMeta = curType === "discover" ? cfg.discover : undefined
   const curParams = params ?? {}
 
   /** 切换平台 / 类型：字段与默认值整组重置（不同平台字段集不同，旧值无意义） */
   const reconfigure = (nextPlatform: SelectionPlatform, nextType: TaskType) => {
-    const keep = { ...defaultsFor(nextPlatform, nextType) }
+    const next = defaultsFor(nextPlatform, nextType)
     // 关键词在平台间通用：用户已输入则保留
     const kw = (curParams.keyword ?? "").toString()
-    if (kw && getFormFields(nextPlatform, nextType).some((f) => f.key === "keyword")) {
-      keep.params.keyword = kw
+    if (kw && getFormFields(next.platform, next.taskType).some((f) => f.key === "keyword")) {
+      next.params.keyword = kw
     }
-    form.reset(keep)
+    form.reset(next)
+    setServerError(null)
   }
 
   /** 关闭弹窗：带预置参数（?new=1）进入时同步清掉 URL，否则刷新会再次自动弹出 */
@@ -236,8 +251,9 @@ export function TaskCreateDialog({
   const onSubmit = async (v: FormValues) => {
     setServerError(null)
     // 只提交当前字段集内的键（服务端同样按字段声明清洗，越权键丢弃）
+    const submittedFields = getFormFields(v.platform, v.taskType)
     const cleanParams: Record<string, string | number> = {}
-    for (const f of fields) {
+    for (const f of submittedFields) {
       const raw = v.params[f.key]
       if (raw == null || raw === "") continue
       cleanParams[f.key] = raw
@@ -247,7 +263,7 @@ export function TaskCreateDialog({
       res = await createSelectionTaskAction({
         platform: v.platform,
         taskType: v.taskType,
-        maxResults: safeMax,
+        maxResults: v.maxResults,
         params: cleanParams,
       })
     } catch (err) {
@@ -260,7 +276,9 @@ export function TaskCreateDialog({
       setServerError(res.error)
       return
     }
-    const label = `${cfg.label}${discoverMeta ? `·${discoverMeta.label}` : ""}「${primaryLabel(v.params, fields)}」`
+    const submittedConfig = SELECTION_PLATFORM_CONFIGS[v.platform]
+    const submittedMode = v.taskType === "discover" ? submittedConfig.discover : undefined
+    const label = `${submittedConfig.label}${submittedMode ? `·${submittedMode.label}` : ""}「${primaryLabel(v.params, submittedFields)}」`
     trackSelectionTask({ taskId: res.taskId, label })
     toast.success(`任务已提交（预扣 ${res.estimatedCredits} 积分），抓取完成后将通知你`, {
       duration: 8000,
@@ -273,15 +291,15 @@ export function TaskCreateDialog({
     router.refresh()
   }
 
-  const ecommerce = platformsForCategory("ecommerce")
-  const social = platformsForCategory("social")
-
   return (
     <Dialog
       open={open}
       onOpenChange={(o) => {
-        if (o) setOpen(true)
-        else closeDialog()
+        if (o) {
+          form.reset(defaultsFor(startPlatform, startType))
+          setServerError(null)
+          setOpen(true)
+        } else closeDialog()
       }}
     >
       {/* 凭证未配置时按钮禁用：Trigger 挂 span（Button disabled 带
@@ -329,60 +347,80 @@ export function TaskCreateDialog({
                   </div>
                 ) : (
                   <>
-                    {/* 任务类型 + 平台 */}
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Tabs
-                        value={curType}
-                        onValueChange={(v) => reconfigure(curPlatform, v === "discover" ? "discover" : "market")}
-                      >
-                        <TabsList>
-                          <TabsTrigger value="market">市场分析</TabsTrigger>
-                          <TabsTrigger value="discover">选品发现</TabsTrigger>
-                        </TabsList>
-                      </Tabs>
+                    <Tabs
+                      value={category}
+                      onValueChange={(value: unknown) => {
+                        if ((value !== "ecommerce" && value !== "social") || value === category) return
+                        const defaults = CATEGORY_DEFAULTS[value]
+                        reconfigure(defaults.platform, defaults.taskType)
+                      }}
+                    >
+                      <TabsList>
+                        <TabsTrigger value="ecommerce" disabled={pending}>选品发现</TabsTrigger>
+                        <TabsTrigger value="social" disabled={pending}>市场分析</TabsTrigger>
+                      </TabsList>
+                    </Tabs>
+                    <div className="grid grid-cols-2 gap-3">
                       <FormField
                         control={form.control}
                         name="platform"
-                        render={({ field }) => (
+                        render={() => (
                           <FormItem className="min-w-0">
+                            <FormLabel>平台</FormLabel>
                             <Select
-                              items={[...ecommerce, ...social].map((p) => ({
+                              key={category}
+                              items={availablePlatforms.map((p) => ({
                                 value: p,
                                 label: SELECTION_PLATFORM_CONFIGS[p].label,
                               }))}
-                              value={field.value}
+                              value={curPlatform}
+                              disabled={pending}
                               onValueChange={(v) => {
-                                if (v != null && isSelectionPlatform(v)) {
-                                  field.onChange(v)
-                                  reconfigure(v, curType)
-                                }
+                                if (v != null && availablePlatforms.includes(v) && v !== curPlatform) reconfigure(v, curType)
                               }}
                             >
                               <FormControl>
-                                <SelectTrigger size="sm" aria-label="平台" className="w-44 text-xs">
-                                  <PlatformLogo platform={field.value} size={14} />
+                                <SelectTrigger className="w-full min-w-0">
+                                  <PlatformLogo platform={curPlatform} size={14} />
                                   <SelectValue />
                                 </SelectTrigger>
                               </FormControl>
                               <SelectContent>
-                                <SelectGroup>
-                                  <SelectLabel>电商平台</SelectLabel>
-                                  {ecommerce.map((p) => (
-                                    <SelectItem key={p} value={p}>
-                                      <PlatformLogo platform={p} size={14} />
-                                      {SELECTION_PLATFORM_CONFIGS[p].label}
-                                    </SelectItem>
-                                  ))}
-                                </SelectGroup>
-                                <SelectGroup>
-                                  <SelectLabel>社媒平台</SelectLabel>
-                                  {social.map((p) => (
-                                    <SelectItem key={p} value={p}>
-                                      <PlatformLogo platform={p} size={14} />
-                                      {SELECTION_PLATFORM_CONFIGS[p].label}
-                                    </SelectItem>
-                                  ))}
-                                </SelectGroup>
+                                {availablePlatforms.map((p) => (
+                                  <SelectItem key={p} value={p}>
+                                    <PlatformLogo platform={p} size={14} />
+                                    {SELECTION_PLATFORM_CONFIGS[p].label}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={form.control}
+                        name="taskType"
+                        render={() => (
+                          <FormItem className="min-w-0">
+                            <FormLabel>抓取方式</FormLabel>
+                            <Select
+                              key={curPlatform}
+                              items={modes}
+                              value={curType}
+                              disabled={pending}
+                              onValueChange={(v) => {
+                                if (v != null && v !== curType && modes.some((mode) => mode.value === v)) reconfigure(curPlatform, v)
+                              }}
+                            >
+                              <FormControl>
+                                <SelectTrigger className="w-full min-w-0">
+                                  <SelectValue />
+                                </SelectTrigger>
+                              </FormControl>
+                              <SelectContent>
+                                {modes.map((mode) => (
+                                  <SelectItem key={mode.value} value={mode.value}>{mode.label}</SelectItem>
+                                ))}
                               </SelectContent>
                             </Select>
                           </FormItem>
@@ -393,8 +431,7 @@ export function TaskCreateDialog({
                     {/* 模式说明（发现模式） */}
                     {discoverMeta ? (
                       <div className="rounded-lg bg-muted/50 px-3 py-2 text-xs">
-                        <span className="font-medium">{discoverMeta.label}</span>
-                        <span className="ml-2 text-muted-foreground">{discoverMeta.description}</span>
+                        <span className="text-muted-foreground">{discoverMeta.description}</span>
                       </div>
                     ) : null}
 

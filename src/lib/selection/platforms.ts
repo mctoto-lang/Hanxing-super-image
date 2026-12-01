@@ -12,7 +12,7 @@
  *   - TikTok clockworks 平台侧最低单 run 计费上限 $0.5（MCP 试抓限制，生产 HTTP 不受影响）
  *
  * 监控/评论 Actor 选型（2026-11-21 Apify Store 按总使用人数择优，均带 URL
- * 直抓入口）：amazon 评论 junglee 官方 18k、etsy 评论 khadinakbar（listing URL）、
+ * 直抓入口）：amazon 评论 junglee 官方 18k、etsy 评论 sourabhbgp（2026-11-30 三个 listing 试抓通过）、
  * IG apify/instagram-scraper 49.5 万 + 官方 comment 75k、TikTok clockworks 39.8 万
  * + comments 56k、FB apify 官方 posts 14.5 万 + comments 74k、X xquik 10k
  * （startUrls/replyTweetIds 双模式）、Reddit 复用 automation-lab（urls+
@@ -278,9 +278,9 @@ export const SELECTION_PLATFORM_CONFIGS: Record<
     monitor: {
       // devcake 搜索型无商品页直抓入口 → 无指标重抓，仅评论追踪
       metricsActorId: null,
-      reviewActorId: "khadinakbar/etsy-reviews-scraper",
+      reviewActorId: "sourabhbgp/etsy-scraper",
       reviewCreditsPerResult: 3,
-      reviewMaxPerTask: 100,
+      reviewMaxPerTask: 200,
     },
   },
   temu: {
@@ -607,7 +607,7 @@ export const SELECTION_DAILY_TASK_LIMIT = 30
  * 详情弹窗「抓取评论」的默认条数：评论类 actor 多有每次运行最低消费
  * （Amazon 免费版 $0.50/次），条数太少不划算，默认取 50 条。
  */
-export const SELECTION_REVIEW_SCRAPE_DEFAULT_MAX = 50
+export const SELECTION_REVIEW_SCRAPE_DEFAULT_MAX = 200
 
 /**
  * 组装完整表单字段（含主输入）：市场模式统一关键词开头（Shopify 例外=店铺

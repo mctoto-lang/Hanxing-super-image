@@ -1,8 +1,8 @@
 "use server"
 
-import { and, desc, eq, gte, inArray, isNotNull, sql, type SQL } from "drizzle-orm"
+import { and, desc, eq, exists, gte, ilike, inArray, isNotNull, or, sql, type SQL } from "drizzle-orm"
 import { z } from "zod"
-import ExcelJS from "exceljs"
+import { revalidatePath } from "next/cache"
 import { db } from "@/db/client"
 import {
   selectionBookmarks,
@@ -16,6 +16,7 @@ import {
   type UserContext,
 } from "@/lib/auth/session"
 import { settleSelectionTask } from "@/server/services/selection-service"
+import { createObjectCollection } from "@/server/services/selection-collection"
 import { createSelectionTask } from "@/server/services/selection-task-service"
 import {
   SELECTION_DAILY_TASK_LIMIT,
@@ -26,6 +27,7 @@ import {
   type SelectionPlatform,
 } from "@/lib/selection/platforms"
 import { platformView } from "@/lib/selection/platform-views"
+import { isAmazonListType } from "@/lib/selection/amazon-lists"
 import {
   isPoolSort,
   rawPoolRowToItem,
@@ -35,12 +37,14 @@ import {
 } from "@/lib/selection/pool-types"
 import { parseUuid, parseUuidList } from "@/lib/selection/ids"
 import { isCalendarDate } from "@/lib/selection/pool-url"
+import { monitorUrlForPlatform, resolveMonitorTarget } from "@/lib/selection/monitor-target"
+import { canManageSelectionMonitor, type PoolMonitorTarget } from "@/lib/selection/monitor-types"
 
 /**
  * 选品工具 Server Actions（0104）
  *
  * 权限：模块级单 key selection（canAccess 校验）；任务与结果企业共享，
- * 全部查询带 enterpriseId 隔离；收藏按用户隔离。
+ * 全部查询带 enterpriseId 隔离；收藏默认仅收藏者可见，可逐条公开给同企业成员。
  * 计费：提交时单事务（insert 任务 + deductUserCredits 预扣），结算/退款
  * 全部走 selection-service（worker 收割或取消路径），action 不直接退款。
  */
@@ -101,17 +105,9 @@ export async function retrySelectionTaskAction(taskId: string) {
   if (task.status !== "failed" && task.status !== "cancelled") {
     return { ok: false as const, error: "仅失败/已取消的任务可重新提交" }
   }
-  // 监控/评论任务不支持一键重试：原任务参数按市场字段集清洗后会变成「用监控标题
-  // 当关键词的市场分析任务」并立即预扣积分——监控失败由周期调度自然重抓，一次性
-  // 评论回详情弹窗重新发起（有 1 小时冷却）
   if (task.taskType === "monitor" || task.taskType === "review") {
-    return {
-      ok: false as const,
-      error:
-        task.taskType === "monitor"
-          ? "监控任务不支持重试：监控由周期调度自动重抓，可在竞品监控页点「立即抓取」"
-          : "评论任务不支持重试：请在数据池详情弹窗重新发起「抓取评论」",
-    }
+    if (typeof task.searchParams.targetUrl !== "string") return { ok: false as const, error: "原任务缺少对象链接" }
+    return createObjectCollection({ enterpriseId: ctx.user.enterpriseId!, userId: ctx.user.id, platform: task.platform, taskType: task.taskType, url: task.searchParams.targetUrl, title: task.keyword, country: task.country, externalId: typeof task.searchParams.externalId === "string" ? task.searchParams.externalId : null, maxReviews: task.maxResults, monitorId: task.monitorId })
   }
   if (!isSelectionPlatform(task.platform)) {
     return { ok: false as const, error: "任务平台已下线" }
@@ -199,7 +195,8 @@ export async function cancelSelectionTaskAction(taskId: string) {
 }
 
 const taskListSchema = z.object({
-  status: z.enum(["active", "completed", "failed", "cancelled", "all"]).optional(),
+  trigger: z.enum(["manual", "schedule"]).optional(),
+  status: z.enum(["active", "attention", "completed", "failed", "cancelled", "all"]).optional(),
   platform: z.string().optional(),
   taskType: z.enum(["discover", "market", "monitor", "review"]).optional(),
   q: z.string().max(120).optional(),
@@ -216,11 +213,16 @@ function taskListConds(
   const conds: SQL[] = [eq(selectionTasks.enterpriseId, enterpriseId)]
   if ("onlyMine" in opts && opts.onlyMine) conds.push(eq(selectionTasks.userId, userId))
   const status = "status" in opts ? (opts.status ?? "all") : "all"
-  if (status === "active") {
-    conds.push(sql`${selectionTasks.status} in ('queued', 'processing')`)
+  if (status === "attention") {
+    conds.push(sql`(${selectionTasks.status}::text in ('failed','cancelled') or exists (select 1 from selection_analysis_job j where j.source_task_id = ${selectionTasks.id} and j.status in ('failed','partial')))` )
+  } else if (status === "active") {
+    conds.push(sql`(${selectionTasks.status}::text in ('queued', 'processing') or exists (select 1 from selection_analysis_job j where j.source_task_id = ${selectionTasks.id} and j.status in ('queued','running')))` )
+  } else if (status === "completed") {
+    conds.push(sql`${selectionTasks.status}::text = 'completed' and not exists (select 1 from selection_analysis_job j where j.source_task_id = ${selectionTasks.id} and j.status <> 'ready')`)
   } else if (status !== "all") {
     conds.push(sql`${selectionTasks.status}::text = ${status}`)
   }
+  if ("trigger" in opts && opts.trigger) conds.push(eq(selectionTasks.trigger, opts.trigger))
   const platform = "platform" in opts ? opts.platform : undefined
   if (platform && isSelectionPlatform(platform)) {
     conds.push(eq(selectionTasks.platform, platform))
@@ -259,6 +261,7 @@ export async function getSelectionTasksAction(input?: unknown) {
         task: selectionTasks,
         creatorName: users.name,
         creatorUsername: users.username,
+        analysisStatus: sql<string | null>`(select j.status from selection_analysis_job j where j.source_task_id = ${selectionTasks.id} limit 1)`,
       })
       .from(selectionTasks)
       .leftJoin(users, eq(selectionTasks.userId, users.id))
@@ -276,6 +279,7 @@ export async function getSelectionTasksAction(input?: unknown) {
     ok: true as const,
     items: rows.map((r) => ({
       ...r.task,
+      analysisStatus: r.analysisStatus,
       creatorName: r.creatorName || r.creatorUsername || null,
     })),
     total: count,
@@ -295,17 +299,15 @@ export async function getSelectionTaskOverviewAction() {
   const dayStart = new Date()
   dayStart.setHours(0, 0, 0, 0)
 
-  const [statusRows, [{ todayUsed }]] = await Promise.all([
-    db
-      .select({
-        status: sql<string>`case when ${selectionTasks.status}::text in ('queued','processing') then 'active' else ${selectionTasks.status}::text end`,
-        count: sql<number>`count(*)::int`,
-      })
-      .from(selectionTasks)
-      .where(eq(selectionTasks.enterpriseId, enterpriseId))
-      .groupBy(
-        sql`case when ${selectionTasks.status}::text in ('queued','processing') then 'active' else ${selectionTasks.status}::text end`,
-      ),
+  const [countRows, [{ todayUsed }]] = await Promise.all([
+    db.execute<Record<string, number>>(sql`select
+      count(*)::int as all,
+      count(*) filter (where t.status::text in ('queued','processing') or exists (select 1 from selection_analysis_job j where j.source_task_id = t.id and j.status in ('queued','running')))::int as active,
+      count(*) filter (where t.status::text in ('failed','cancelled') or exists (select 1 from selection_analysis_job j where j.source_task_id = t.id and j.status in ('failed','partial')))::int as attention,
+      count(*) filter (where t.status::text = 'completed' and not exists (select 1 from selection_analysis_job j where j.source_task_id = t.id and j.status <> 'ready'))::int as completed,
+      count(*) filter (where t.status::text = 'failed')::int as failed,
+      count(*) filter (where t.status::text = 'cancelled')::int as cancelled
+      from selection_task t where t.enterprise_id = ${enterpriseId}`),
     db
       .select({ todayUsed: sql<number>`count(*)::int` })
       .from(selectionTasks)
@@ -319,11 +321,7 @@ export async function getSelectionTaskOverviewAction() {
         ),
       ),
   ])
-  const counts: Record<string, number> = { active: 0, completed: 0, failed: 0, cancelled: 0, all: 0 }
-  for (const r of statusRows) {
-    counts[r.status] = r.count
-    counts.all += r.count
-  }
+  const counts = countRows[0]!
   return {
     ok: true as const,
     counts,
@@ -381,7 +379,10 @@ export async function toggleSelectionBookmarkAction(resultId: string) {
     .values({ userId: ctx.user.id, resultId })
     .onConflictDoNothing({ target: [selectionBookmarks.userId, selectionBookmarks.resultId] })
     .returning({ id: selectionBookmarks.id })
-  if (inserted.length > 0) return { ok: true as const, bookmarked: true }
+  if (inserted.length > 0) {
+    revalidatePath("/selection/mine")
+    return { ok: true as const, bookmarked: true }
+  }
 
   await db
     .delete(selectionBookmarks)
@@ -391,291 +392,114 @@ export async function toggleSelectionBookmarkAction(resultId: string) {
         eq(selectionBookmarks.resultId, resultId),
       ),
     )
+  revalidatePath("/selection/mine")
   return { ok: true as const, bookmarked: false }
 }
 
-const bookmarkPatchSchema = z.object({
-  resultId: z.string().uuid(),
-  notes: z.string().max(2000).nullable().optional(),
-  customTags: z.array(z.string().trim().min(1).max(30)).max(10).nullable().optional(),
-  collectionName: z.string().trim().max(100).nullable().optional(),
-  priority: z.enum(["high", "medium", "low"]).nullable().optional(),
+const bookmarkVisibilitySchema = z.object({
+  id: z.string().uuid(),
+  shared: z.boolean(),
 })
 
-/** 编辑收藏（笔记/标签/集合/优先级） */
-export async function updateSelectionBookmarkAction(input: unknown) {
-  const ctx = await requireEnterpriseContext()
-  await requireSelection(ctx)
-  const q = bookmarkPatchSchema.safeParse(input)
-  if (!q.success) {
-    return { ok: false as const, error: q.error.issues[0]?.message ?? "参数错误" }
-  }
-  const { resultId, ...patch } = q.data
-  const updated = await db
-    .update(selectionBookmarks)
-    .set({ ...patch, updatedAt: new Date() })
-    .where(
-      and(
-        eq(selectionBookmarks.userId, ctx.user.id),
-        eq(selectionBookmarks.resultId, resultId),
-      ),
-    )
-    .returning({ id: selectionBookmarks.id })
-  if (updated.length === 0) return { ok: false as const, error: "收藏不存在" }
-  return { ok: true as const }
+function ownedBookmark(id: string, ctx: UserContext) {
+  return and(
+    eq(selectionBookmarks.id, id),
+    eq(selectionBookmarks.userId, ctx.user.id),
+    exists(
+      db.select({ id: selectionResults.id }).from(selectionResults).where(and(
+        eq(selectionResults.id, selectionBookmarks.resultId),
+        eq(selectionResults.enterpriseId, ctx.user.enterpriseId!),
+      )),
+    ),
+  )
 }
 
-/** 批量移除收藏 */
-export async function removeSelectionBookmarksAction(resultIds: string[]) {
-  const ctx = await requireEnterpriseContext()
-  await requireSelection(ctx)
-  // 过滤非法 uuid 后删除，全非法视同未选择
-  const validIds = parseUuidList(resultIds)
-  if (validIds.length === 0) {
-    return { ok: false as const, error: "未选择收藏项" }
-  }
-  await db
-    .delete(selectionBookmarks)
-    .where(
-      and(
-        eq(selectionBookmarks.userId, ctx.user.id),
-        inArray(selectionBookmarks.resultId, validIds.slice(0, 200)),
-      ),
-    )
+export async function setSelectionBookmarkVisibilityAction(input: unknown) {
+  const ctx = requireSelection(await requireEnterpriseContext())
+  const q = bookmarkVisibilitySchema.safeParse(input)
+  if (!q.success) return { ok: false as const, error: "公开设置无效" }
+
+  const [row] = await db.update(selectionBookmarks)
+    .set({
+      sharedAt: q.data.shared ? sql`coalesce(${selectionBookmarks.sharedAt}, now())` : null,
+      updatedAt: new Date(),
+    })
+    .where(ownedBookmark(q.data.id, ctx))
+    .returning({ sharedAt: selectionBookmarks.sharedAt })
+  if (!row) return { ok: false as const, error: "收藏不存在" }
+
+  revalidatePath("/selection/mine")
+  return { ok: true as const, sharedAt: row.sharedAt }
+}
+
+export async function removeSelectionBookmarkAction(id: string) {
+  const ctx = requireSelection(await requireEnterpriseContext())
+  if (!parseUuid(id)) return { ok: false as const, error: "收藏编号无效" }
+
+  const [row] = await db.delete(selectionBookmarks).where(ownedBookmark(id, ctx))
+    .returning({ id: selectionBookmarks.id })
+  if (!row) return { ok: false as const, error: "收藏不存在" }
+
+  revalidatePath("/selection/mine")
   return { ok: true as const }
 }
 
 const bookmarkListSchema = z.object({
-  /** 集合名；空串 = 未分组；缺省 = 全部 */
-  collectionName: z.string().optional(),
+  shared: z.boolean().default(false),
   platform: z.string().optional(),
-  priority: z.enum(["high", "medium", "low"]).optional(),
-  q: z.string().max(120).optional(),
-  sort: z.enum(["newest", "price_asc", "price_desc", "sales_desc", "likes_desc"]).optional(),
-  page: z.number().int().min(1).optional(),
-  pageSize: z.number().int().min(1).max(100).optional(),
+  q: z.string().trim().max(120).optional(),
+  page: z.number().int().min(1).default(1),
+  pageSize: z.number().int().min(1).max(100).default(24),
 })
 
-/** 收藏列表筛选条件（列表 / 计数共用；按用户隔离） */
-function bookmarkConds(userId: string, enterpriseId: string, q: z.infer<typeof bookmarkListSchema>) {
-  const conds: SQL[] = [
-    eq(selectionBookmarks.userId, userId),
-    eq(selectionResults.enterpriseId, enterpriseId),
-  ]
-  if (q.collectionName != null && q.collectionName !== "") {
-    conds.push(eq(selectionBookmarks.collectionName, q.collectionName))
-  } else if (q.collectionName === "") {
-    // 空字符串 = 未分组集合
-    conds.push(sql`${selectionBookmarks.collectionName} is null`)
-  }
-  if (q.platform && isSelectionPlatform(q.platform)) {
-    conds.push(eq(selectionResults.platform, q.platform))
-  }
-  if (q.priority) {
-    conds.push(eq(selectionBookmarks.priority, q.priority))
-  }
-  if (q.q && q.q.trim()) {
-    const like = `%${q.q.trim()}%`
-    conds.push(
-      sql`(${selectionResults.title} ilike ${like} or ${selectionResults.content} ilike ${like} or ${selectionBookmarks.notes} ilike ${like})`,
-    )
-  }
-  return and(...conds)
-}
-
-function bookmarkOrder(q: z.infer<typeof bookmarkListSchema>) {
-  switch (q.sort) {
-    case "price_asc":
-      return sql`${selectionResults.price} asc nulls last, ${selectionBookmarks.createdAt} desc`
-    case "price_desc":
-      return sql`${selectionResults.price} desc nulls last, ${selectionBookmarks.createdAt} desc`
-    case "sales_desc":
-      return sql`coalesce(${selectionResults.salesCount}, 0) desc, ${selectionBookmarks.createdAt} desc`
-    case "likes_desc":
-      return sql`coalesce(${selectionResults.likesCount}, 0) desc, ${selectionBookmarks.createdAt} desc`
-    default:
-      return desc(selectionBookmarks.createdAt)
-  }
-}
-
-/** 我的收藏列表（join 结果行；URL 驱动筛选 + 分页，结果投影 extras 不带 rawData） */
-export async function listSelectionBookmarksAction(input?: unknown) {
-  const ctx = await requireEnterpriseContext()
-  await requireSelection(ctx)
-  const parsed = bookmarkListSchema.safeParse(input ?? {})
-  if (!parsed.success) return { ok: false as const, error: "参数错误" }
-  const q = parsed.data
+export async function listSelectionBookmarksAction(input: unknown = {}) {
+  const ctx = requireSelection(await requireEnterpriseContext())
+  const parsed = bookmarkListSchema.safeParse(input)
+  if (!parsed.success) return { ok: false as const, error: "收藏筛选条件无效" }
+  const { shared, platform, q, page, pageSize } = parsed.data
   const enterpriseId = ctx.user.enterpriseId!
-  const page = Math.max(1, Math.floor(q.page ?? 1))
-  const pageSize = Math.min(100, Math.max(1, Math.floor(q.pageSize ?? 24)))
-  const where = bookmarkConds(ctx.user.id, enterpriseId, q)
+  const like = q ? `%${q}%` : undefined
+  const where = and(
+    eq(selectionResults.enterpriseId, enterpriseId),
+    eq(users.enterpriseId, enterpriseId),
+    shared ? isNotNull(selectionBookmarks.sharedAt) : eq(selectionBookmarks.userId, ctx.user.id),
+    platform && isSelectionPlatform(platform) ? eq(selectionResults.platform, platform) : undefined,
+    like ? or(ilike(selectionResults.title, like), ilike(selectionResults.content, like)) : undefined,
+  )
 
-  const rowsQuery = (targetPage: number) =>
-    db
-      .select({ bookmark: selectionBookmarks, result: selectionResults })
-      .from(selectionBookmarks)
-      .innerJoin(selectionResults, eq(selectionBookmarks.resultId, selectionResults.id))
-      .where(where)
-      .orderBy(bookmarkOrder(q))
-      .limit(pageSize)
-      .offset((targetPage - 1) * pageSize)
-
-  const [rows, [{ count }]] = await Promise.all([
-    rowsQuery(page),
-    db
-      .select({ count: sql<number>`count(*)::int` })
-      .from(selectionBookmarks)
-      .innerJoin(selectionResults, eq(selectionBookmarks.resultId, selectionResults.id))
-      .where(where),
-  ])
-
-  // 批量移除删光末页等场景：page 超出总页数时回落到实际末页（返回实际页码，
-  // 客户端用它同步 state），仅在超界时补一次查询
-  const totalPages = Math.max(1, Math.ceil(count / pageSize))
-  const actualPage = Math.min(page, totalPages)
-  const finalRows = actualPage === page ? rows : await rowsQuery(actualPage)
-
-  return {
-    ok: true as const,
-    items: finalRows.map((r) => ({
-      id: r.bookmark.id,
-      resultId: r.bookmark.resultId,
-      notes: r.bookmark.notes,
-      customTags: r.bookmark.customTags,
-      collectionName: r.bookmark.collectionName,
-      priority: r.bookmark.priority,
-      createdAt: r.bookmark.createdAt,
-      updatedAt: r.bookmark.updatedAt,
-      result: resultRowToItem(r.result),
-    })),
-    total: count,
-    page: actualPage,
-    pageSize,
-  }
-}
-
-const batchBookmarkSchema = z.object({
-  resultIds: z.array(z.string()).min(1).max(200),
-  /** 归入集合（空串 = 移出分组）；缺省不改 */
-  collectionName: z.string().max(100).optional(),
-  /** 设优先级；缺省不改 */
-  priority: z.enum(["high", "medium", "low"]).nullable().optional(),
-})
-
-/** 批量整理收藏：归入集合 / 设优先级（我的选品批量条） */
-export async function batchUpdateSelectionBookmarksAction(input: unknown) {
-  const ctx = await requireEnterpriseContext()
-  await requireSelection(ctx)
-  const q = batchBookmarkSchema.safeParse(input)
-  if (!q.success) {
-    return { ok: false as const, error: q.error.issues[0]?.message ?? "参数错误" }
-  }
-  const validIds = parseUuidList(q.data.resultIds)
-  if (validIds.length === 0) return { ok: false as const, error: "未选择收藏项" }
-  const set: { updatedAt: Date; collectionName?: string | null; priority?: "high" | "medium" | "low" | null } = {
-    updatedAt: new Date(),
-  }
-  if (q.data.collectionName != null) {
-    set.collectionName = q.data.collectionName.trim() || null
-  }
-  if (q.data.priority !== undefined) set.priority = q.data.priority
-  const updated = await db
-    .update(selectionBookmarks)
-    .set(set)
-    .where(
-      and(
-        eq(selectionBookmarks.userId, ctx.user.id),
-        inArray(selectionBookmarks.resultId, validIds),
-      ),
-    )
-    .returning({ id: selectionBookmarks.id })
-  return { ok: true as const, updated: updated.length }
-}
-
-/** 集合清单（名称 + 计数） */
-export async function listSelectionCollectionsAction() {
-  const ctx = await requireEnterpriseContext()
-  await requireSelection(ctx)
-  const rows = await db
-    .select({
-      name: selectionBookmarks.collectionName,
-      count: sql<number>`count(*)::int`,
-    })
-    .from(selectionBookmarks)
-    .where(eq(selectionBookmarks.userId, ctx.user.id))
-    .groupBy(selectionBookmarks.collectionName)
-  return { ok: true as const, items: rows }
-}
-
-/** 收藏导出（ExcelJS base64，对齐库存导出形态）；入参与列表筛选同构（见 bookmarkListSchema） */
-export async function exportSelectionBookmarksExcelAction(opts?: {
-  collectionName?: string
-  platform?: string
-  priority?: "high" | "medium" | "low"
-  q?: string
-  sort?: "newest" | "price_asc" | "price_desc" | "sales_desc" | "likes_desc"
-}): Promise<
-  { ok: true; base64: string; filename: string } | { ok: false; error: string }
-> {
-  const ctx = await requireEnterpriseContext()
-  await requireSelection(ctx)
-  // 复用列表的筛选与排序口径：此前只认集合名，按平台/优先级/关键词筛完导出的
-  // 是全部收藏，与「导出」按钮的禁用态（按筛选后条数）相矛盾
-  const parsed = bookmarkListSchema.safeParse(opts ?? {})
-  if (!parsed.success) return { ok: false, error: "参数错误" }
-  const q = parsed.data
-
-  const rows = await db
-    .select({ bookmark: selectionBookmarks, result: selectionResults })
+  const [count] = await db.select({ total: sql<number>`count(*)::int` })
     .from(selectionBookmarks)
     .innerJoin(selectionResults, eq(selectionBookmarks.resultId, selectionResults.id))
-    .where(bookmarkConds(ctx.user.id, ctx.user.enterpriseId!, q))
-    .orderBy(bookmarkOrder(q))
-    .limit(5000)
+    .innerJoin(users, eq(selectionBookmarks.userId, users.id))
+    .where(where)
+  const total = count?.total ?? 0
+  const actualPage = Math.min(page, Math.max(1, Math.ceil(total / pageSize)))
 
-  const platformLabel = (p: string) =>
-    isSelectionPlatform(p) ? SELECTION_PLATFORM_CONFIGS[p].label : p
+  const rows = await db.select({
+    id: selectionBookmarks.id,
+    sharedAt: selectionBookmarks.sharedAt,
+    publisherName: users.name,
+    result: selectionResults,
+  })
+    .from(selectionBookmarks)
+    .innerJoin(selectionResults, eq(selectionBookmarks.resultId, selectionResults.id))
+    .innerJoin(users, eq(selectionBookmarks.userId, users.id))
+    .where(where)
+    .orderBy(desc(shared ? selectionBookmarks.sharedAt : selectionBookmarks.createdAt), desc(selectionBookmarks.id))
+    .limit(pageSize)
+    .offset((actualPage - 1) * pageSize)
 
-  const wb = new ExcelJS.Workbook()
-  const ws = wb.addWorksheet("我的选品")
-  ws.columns = [
-    { header: "平台", key: "platform", width: 14 },
-    { header: "标题/内容", key: "title", width: 50 },
-    { header: "价格", key: "price", width: 10 },
-    { header: "币种", key: "currency", width: 8 },
-    { header: "评分", key: "rating", width: 8 },
-    { header: "评论数", key: "reviewCount", width: 10 },
-    { header: "销量", key: "salesCount", width: 10 },
-    { header: "点赞", key: "likesCount", width: 10 },
-    { header: "链接", key: "url", width: 46 },
-    { header: "集合", key: "collection", width: 16 },
-    { header: "优先级", key: "priority", width: 10 },
-    { header: "笔记", key: "notes", width: 40 },
-    { header: "收藏时间", key: "createdAt", width: 20 },
-  ]
-  for (const r of rows) {
-    ws.addRow({
-      platform: platformLabel(r.result.platform),
-      title: (r.result.title ?? r.result.content ?? "").slice(0, 300),
-      price: r.result.price != null ? Number(r.result.price) : null,
-      currency: r.result.currency,
-      rating: r.result.rating != null ? Number(r.result.rating) : null,
-      reviewCount: r.result.reviewCount,
-      salesCount: r.result.salesCount,
-      likesCount: r.result.likesCount,
-      url: r.result.sourceUrl,
-      collection: r.bookmark.collectionName,
-      priority: r.bookmark.priority,
-      notes: r.bookmark.notes,
-      createdAt: r.bookmark.createdAt.toISOString().slice(0, 19).replace("T", " "),
-    })
-  }
-
-  const buf = await wb.xlsx.writeBuffer()
   return {
     ok: true as const,
-    base64: Buffer.from(buf).toString("base64"),
-    filename: `我的选品_${new Date().toISOString().slice(0, 10)}.xlsx`,
+    items: rows.map(({ id, sharedAt, publisherName, result }) => ({
+      id,
+      sharedAt,
+      publisherName: shared ? publisherName?.trim() || "企业成员" : null,
+      result: resultRowToItem(result),
+    })),
+    total,
+    page: actualPage,
+    pageSize,
   }
 }
 
@@ -852,15 +676,19 @@ export async function getSelectionResultsPoolAction(input: unknown) {
   )) as unknown as Array<{ count: number }>
   const total = Number(countRes[0]?.count ?? 0)
 
-  const items = rowsRaw.map((row) => rawPoolRowToItem(row))
-
-  // 来源任务关键词（详情弹窗「来源任务」展示）+ 当前页收藏态
-  const resultIds = items.map((i) => i.id)
-  const taskIds = [...new Set(items.map((i) => i.taskId))]
-  const [keywordRows, bookmarkRows] = await Promise.all([
+  // 批量补挂来源任务关键词、Amazon 榜单类型和当前页收藏态。
+  const resultIds = rowsRaw.map((row) => String(row.id))
+  const taskIds = [...new Set(rowsRaw.map((row) => String(row.task_id)))]
+  const [taskRows, bookmarkRows] = await Promise.all([
     taskIds.length
       ? db
-          .select({ id: selectionTasks.id, keyword: selectionTasks.keyword })
+          .select({
+            id: selectionTasks.id,
+            keyword: selectionTasks.keyword,
+            amazonListType: sql<string | null>`case
+              when ${selectionTasks.platform} = 'amazon' and ${selectionTasks.taskType} = 'discover'
+              then ${selectionTasks.searchParams}->>'listType' end`,
+          })
           .from(selectionTasks)
           .where(
             and(
@@ -868,7 +696,7 @@ export async function getSelectionResultsPoolAction(input: unknown) {
               inArray(selectionTasks.id, taskIds),
             ),
           )
-      : Promise.resolve([] as Array<{ id: string; keyword: string | null }>),
+      : Promise.resolve([]),
     resultIds.length
       ? db
           .select({ resultId: selectionBookmarks.resultId })
@@ -881,16 +709,56 @@ export async function getSelectionResultsPoolAction(input: unknown) {
           )
       : Promise.resolve([] as Array<{ resultId: string }>),
   ])
-  const keywordMap = new Map(keywordRows.map((r) => [r.id, r.keyword]))
-  for (const item of items) item.taskKeyword = keywordMap.get(item.taskId) ?? null
+  const taskById = new Map(taskRows.map((task) => [task.id, task]))
+  const items = rowsRaw.map((row) => {
+    const source = taskById.get(String(row.task_id))
+    const listType = source?.amazonListType
+    const item = rawPoolRowToItem(row, {
+      amazonListType: isAmazonListType(listType) ? listType : undefined,
+    })
+    item.taskKeyword = source?.keyword ?? null
+    return item
+  })
   const bookmarkedIds = new Set(bookmarkRows.map((r) => r.resultId))
 
-  // 企业内已监控目标（卡片「竞品监控」按钮态）：按平台原生 ID 匹配
-  const monitorRows = await db
-    .select({ externalId: selectionMonitors.externalId, targetUrl: selectionMonitors.targetUrl })
+  // ASIN 等原生 ID 仅用于查候选链接；最终按当前平台的规范链接确认目标。
+  const urls = new Set<string>()
+  const nativeIds = new Set<string>()
+  for (const item of items) {
+    if (!item.sourceUrl) continue
+    urls.add(item.sourceUrl)
+    const target = resolveMonitorTarget(item.sourceUrl)
+    if (target.ok && target.target.platform === platform) {
+      urls.add(target.target.url)
+      if (target.target.externalId) nativeIds.add(target.target.externalId)
+    }
+    if (item.externalId) nativeIds.add(item.externalId)
+  }
+  const monitorRows = urls.size ? await db
+    .select({ id: selectionMonitors.id, userId: selectionMonitors.userId, url: selectionMonitors.targetUrl })
     .from(selectionMonitors)
-    .where(eq(selectionMonitors.enterpriseId, enterpriseId))
-    .limit(1000)
+    .where(and(
+      eq(selectionMonitors.enterpriseId, enterpriseId),
+      eq(selectionMonitors.platform, platform),
+      or(
+        inArray(selectionMonitors.targetUrl, [...urls]),
+        nativeIds.size ? inArray(selectionMonitors.externalId, [...nativeIds]) : undefined,
+      ),
+    ))
+    .orderBy(desc(selectionMonitors.createdAt), selectionMonitors.id) : []
+
+  const monitorTargets: Record<string, PoolMonitorTarget> = {}
+  for (const monitor of monitorRows) {
+    const url = monitorUrlForPlatform(platform, monitor.url)
+    if (!urls.has(url)) continue
+    const key = platform + ":" + url
+    if (!monitorTargets[key] || monitor.url === url) {
+      monitorTargets[key] = {
+        id: monitor.id,
+        canRemove: canManageSelectionMonitor(ctx.user.id, ctx.user.enterpriseRole, monitor.userId),
+      }
+    }
+  }
 
   return {
     ok: true as const,
@@ -900,8 +768,7 @@ export async function getSelectionResultsPoolAction(input: unknown) {
     pageSize,
     sort,
     bookmarkedIds: [...bookmarkedIds],
-    monitoredUrls: monitorRows.map((r) => r.targetUrl),
-    monitoredIds: monitorRows.map((r) => r.externalId).filter((v): v is string => v != null),
+    monitorTargets,
     dedupe: dedupeOn,
   }
 }

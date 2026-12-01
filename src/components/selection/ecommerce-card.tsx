@@ -5,7 +5,7 @@ import { motion } from "motion/react"
 import { Play } from "lucide-react"
 import { SmartImage } from "@/components/ui/smart-image"
 import { CountryFlag } from "@/components/selection/platform-badges"
-import { compactNumber, formatDuration, moneyPrefix } from "@/components/selection/labels"
+import { AMAZON_BSR_LABEL, amazonRankMetric, compactNumber, formatDuration, moneyPrefix } from "@/components/selection/labels"
 import { CardActions, useCardOpen, type ResultCardProps } from "@/components/selection/result-card"
 import { resolveVideo } from "@/lib/selection/extras"
 import { isTemuDiscountTag, resultKindFor, type SelectionPoolItem } from "@/lib/selection/pool-types"
@@ -15,18 +15,21 @@ import { cn } from "@/lib/utils"
  * 电商情报浮层卡（选品发现各平台标签共用）
  *
  * 图满格 + 底部渐变遮罩：标题 / 价格 / 评分常显，hover 展开第二行平台指标。
- * 平台标签视图里不再重复显示平台名，左上角改为「国家 + 该平台的头牌指标」
- * （Amazon 榜单名次 / BSR、TEMU 销量或降幅、Etsy 收藏）。
+ * 左上角显示国家和平台指标，如 Amazon 榜单名次、TEMU 销量和 Etsy 店铺评价。
  */
 
-/** 平台头牌指标（左上角常显徽标） */
-function headlineOf(item: SelectionPoolItem): { text: string; tone?: "amber" } | null {
+function etsyFavoritesText(item: SelectionPoolItem): string | null {
+  const count = item.extras?.etsy?.favorites ?? item.likesCount
+  return count != null && count > 0 ? `收藏 ${compactNumber(count)}` : null
+}
+
+/** 左上角常显指标 */
+function headlineOf(item: SelectionPoolItem): { text: string; tone?: "amber"; includesReviewCount?: boolean } | null {
   const ex = item.extras ?? {}
   switch (item.platform) {
     case "amazon": {
-      if (ex.amazon?.listPosition != null) return { text: `榜 #${ex.amazon.listPosition}`, tone: "amber" }
-      if (ex.amazon?.bsrRank != null) return { text: `BSR #${ex.amazon.bsrRank}`, tone: "amber" }
-      if (item.rank != null) return { text: `#${item.rank}`, tone: "amber" }
+      const rank = amazonRankMetric(item)
+      if (rank) return { text: `${rank.label}#${rank.rank}`, tone: "amber" }
       if (item.salesCount != null) return { text: `月购 ${compactNumber(item.salesCount)}` }
       return null
     }
@@ -34,16 +37,26 @@ function headlineOf(item: SelectionPoolItem): { text: string; tone?: "amber" } |
       if (item.salesCount != null) return { text: `销量 ${compactNumber(item.salesCount)}`, tone: "amber" }
       if (ex.temu?.discountPct != null) return { text: `降${ex.temu.discountPct}%` }
       return null
-    case "etsy":
-      if (item.likesCount != null) return { text: `收藏 ${compactNumber(item.likesCount)}`, tone: "amber" }
-      return null
+    case "etsy": {
+      if (ex.etsy?.favoritesPerDay != null && ex.etsy.favoritesPerDay > 0) {
+        return { text: `日均收藏 ${compactNumber(ex.etsy.favoritesPerDay)}`, tone: "amber" }
+      }
+      if (ex.etsy?.trendingScore != null && ex.etsy.trendingScore > 0) {
+        return { text: `热度 ${compactNumber(ex.etsy.trendingScore)}`, tone: "amber" }
+      }
+      if (item.reviewCount != null && item.reviewCount > 0) {
+        return { text: `店铺评价 ${compactNumber(item.reviewCount)}`, tone: "amber", includesReviewCount: true }
+      }
+      const text = etsyFavoritesText(item) ?? item.tags?.find((tag) => tag === "畅销")
+      return text ? { text, tone: "amber" } : null
+    }
     default:
       return null
   }
 }
 
 /** hover 展开的第二行：各平台自己有意义的指标 */
-function detailChips(item: SelectionPoolItem): React.ReactNode {
+function detailChips(item: SelectionPoolItem, headlineText?: string): React.ReactNode {
   const ex = item.extras ?? {}
   const chip = (key: string, node: React.ReactNode, tone: "plain" | "green" = "plain") => (
     <span
@@ -64,7 +77,7 @@ function detailChips(item: SelectionPoolItem): React.ReactNode {
             ? chip("buy", `月购买 ${compactNumber(item.salesCount)}`, "green")
             : null}
           {ex.amazon?.listPosition != null && ex.amazon.bsrRank != null
-            ? chip("bsr", `BSR #${ex.amazon.bsrRank}`)
+            ? chip("bsr", `${AMAZON_BSR_LABEL}#${ex.amazon.bsrRank}`)
             : null}
           {ex.amazon?.isChoice ? chip("choice", "Amazon's Choice", "green") : null}
           {ex.amazon?.isBestSeller ? chip("best", "Best Seller", "green") : null}
@@ -84,13 +97,18 @@ function detailChips(item: SelectionPoolItem): React.ReactNode {
             .map((t) => chip(t, t))}
         </>
       )
-    case "etsy":
+    case "etsy": {
+      const favorites = etsyFavoritesText(item)
       return (
         <>
-          {item.likesCount != null ? chip("fav", `收藏 ${compactNumber(item.likesCount)}`, "green") : null}
-          {item.tags?.slice(0, 2).map((t) => chip(t, t, t === "广告" ? "plain" : "green"))}
+          {favorites && favorites !== headlineText ? chip("fav", favorites, "green") : null}
+          {item.tags
+            ?.filter((t) => t !== headlineText && t !== "热度 0" && t !== "日均收藏 0")
+            .slice(0, 2)
+            .map((t) => chip(t, t, t === "广告" ? "plain" : "green"))}
         </>
       )
+    }
     case "shopify":
       return (
         <>
@@ -111,7 +129,7 @@ export function EcommerceCard({
   const { open, onKeyDown } = useCardOpen(onOpen, item)
   const price = item.price != null ? Number(item.price) : null
   const originalPrice = item.originalPrice != null ? Number(item.originalPrice) : null
-  const rating = item.rating != null ? Number(item.rating) : null
+  const rating = item.rating != null ? Number(item.rating) : item.extras?.etsy?.shopRating ?? null
   const kind = resultKindFor(item.platform, item.taskType)
   const video = resolveVideo(item.platform, item)
   const headline = headlineOf(item)
@@ -148,27 +166,29 @@ export function EcommerceCard({
             </p>
           </div>
         )}
-        <div className="absolute left-2 top-2 flex flex-wrap gap-1">
-          {item.country ? (
-            <span className="flex items-center gap-1 rounded-sm bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm">
-              <CountryFlag code={item.country} size={10} />
-              {item.country}
-            </span>
-          ) : null}
-          {headline ? (
-            <span
-              className={cn(
-                "rounded-sm px-1.5 py-0.5 text-[10px] font-semibold tabular-nums backdrop-blur-sm",
-                headline.tone === "amber"
-                  ? "bg-amber-400/90 text-amber-950"
-                  : "bg-black/70 text-white",
-              )}
-            >
-              {headline.text}
-            </span>
-          ) : null}
+        <div className="absolute inset-x-2 top-2 z-10 flex items-start gap-1">
+          <div className="flex min-w-0 flex-1 flex-wrap gap-1">
+            {item.country ? (
+              <span className="flex items-center gap-1 rounded-sm bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm">
+                <CountryFlag code={item.country} size={10} />
+                {item.country}
+              </span>
+            ) : null}
+            {headline ? (
+              <span
+                className={cn(
+                  "max-w-full rounded-sm px-1.5 py-0.5 text-[10px] font-semibold tabular-nums backdrop-blur-sm [overflow-wrap:anywhere]",
+                  headline.tone === "amber"
+                    ? "bg-amber-400/90 text-amber-950"
+                    : "bg-black/70 text-white",
+                )}
+              >
+                {headline.text}
+              </span>
+            ) : null}
+          </div>
+          <CardActions item={item} {...rest} />
         </div>
-        <CardActions item={item} {...rest} />
         {/* 底部渐变情报浮层：标题 + 价格/评分常显，hover 展开平台指标行 */}
         <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-2.5 pb-2 pt-10">
           <p className="truncate text-[11px] leading-4 font-medium text-white/90">
@@ -192,7 +212,7 @@ export function EcommerceCard({
               <span className="ml-auto inline-flex items-center gap-0.5 text-[11px] font-medium text-white">
                 <span className="text-amber-400">★</span>
                 {rating.toFixed(1)}
-                {item.reviewCount != null ? (
+                {item.reviewCount != null && !headline?.includesReviewCount ? (
                   <span className="text-white/65">({compactNumber(item.reviewCount)})</span>
                 ) : null}
               </span>
@@ -207,7 +227,7 @@ export function EcommerceCard({
           <div className="grid grid-rows-[0fr] overflow-hidden transition-all duration-300 group-hover:grid-rows-[1fr]">
             <div className="min-h-0">
               <div className="flex flex-wrap items-center gap-1.5 pt-1.5 text-[10px] text-white/85">
-                {detailChips(item)}
+                {detailChips(item, headline?.text)}
                 {item.sellerName ? (
                   <span className="ml-auto max-w-24 truncate text-white/60">{item.sellerName}</span>
                 ) : null}

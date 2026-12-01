@@ -43,11 +43,13 @@ export function EnterpriseConcurrencyDialog({
   enterpriseName,
   maxConcurrent,
   chatMaxConcurrent,
+  videoMaxConcurrent,
 }: {
   enterpriseId: string
   enterpriseName: string
   maxConcurrent: number
   chatMaxConcurrent: number
+  videoMaxConcurrent: number
 }) {
   const [open, setOpen] = React.useState(false)
   const [serverError, setServerError] = React.useState<string | null>(null)
@@ -55,16 +57,16 @@ export function EnterpriseConcurrencyDialog({
 
   const form = useForm<ConcurrencyFormValues>({
     resolver: standardSchemaResolver(enterpriseConcurrencyFormSchema),
-    defaultValues: { maxConcurrent, chatMaxConcurrent },
+    defaultValues: { maxConcurrent, chatMaxConcurrent, videoMaxConcurrent },
   })
   const pending = form.formState.isSubmitting
 
   React.useEffect(() => {
     if (open) {
-      form.reset({ maxConcurrent, chatMaxConcurrent })
+      form.reset({ maxConcurrent, chatMaxConcurrent, videoMaxConcurrent })
       setServerError(null)
     }
-  }, [open, form, maxConcurrent, chatMaxConcurrent])
+  }, [open, form, maxConcurrent, chatMaxConcurrent, videoMaxConcurrent])
 
   async function onSubmit(values: ConcurrencyFormValues) {
     setServerError(null)
@@ -72,6 +74,7 @@ export function EnterpriseConcurrencyDialog({
       enterpriseId,
       maxConcurrent: values.maxConcurrent,
       chatMaxConcurrent: values.chatMaxConcurrent,
+      videoMaxConcurrent: values.videoMaxConcurrent,
     })
     if (res.ok) {
       toast.success("并发配置已更新")
@@ -149,6 +152,12 @@ export function EnterpriseConcurrencyDialog({
                 )}
               />
             </div>
+            <FormField control={form.control} name="videoMaxConcurrent" render={({ field }) => (
+              <FormItem><FormLabel>视频并发上限</FormLabel>
+                <FormControl><Input type="number" min={1} max={9999} {...field} onChange={(e) => field.onChange(Number(e.target.value))} /></FormControl>
+                <FormMessage />
+              </FormItem>
+            )} />
             {serverError ? (
               <p className="text-sm text-destructive">{serverError}</p>
             ) : null}

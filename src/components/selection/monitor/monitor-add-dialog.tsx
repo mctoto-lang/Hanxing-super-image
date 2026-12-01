@@ -50,14 +50,15 @@ import { addSelectionMonitorByUrlAction } from "@/server/actions/selection-monit
 
 /**
  * 添加监控（粘贴链接）：不必先在数据池里找到——粘贴 Amazon / Etsy / TEMU 商品链接或
- * 社媒帖子链接，实时解析出平台与国家，提交后立即发起首轮抓取。
- * 表单走全站统一的 RHF + zod 口径；首轮费用 = 指标重抓（按平台费率）+ 评论抓取。
+ * 社媒帖子链接，实时解析出平台与国家，默认只保存为手动监控。
+ * 表单走全站统一的 RHF + zod 口径；展示后续每轮采集费用，保存不扣费。
  */
 
 const addMonitorSchema = z.object({
   url: z.string().trim().min(1, "请输入商品 / 帖子链接"),
   intervalHours: z.number().int(),
   trackReviews: z.boolean(),
+  scheduleMode: z.enum(["manual", "interval"]),
 })
 type AddMonitorValues = z.input<typeof addMonitorSchema>
 
@@ -75,16 +76,17 @@ export function MonitorAddDialog() {
 
   const form = useForm<AddMonitorValues>({
     resolver: standardSchemaResolver(addMonitorSchema),
-    defaultValues: { url: "", intervalHours: 24, trackReviews: true },
+    defaultValues: { url: "", intervalHours: 24, trackReviews: true, scheduleMode: "manual" },
   })
   const pending = form.formState.isSubmitting
   // useWatch 而非内联 form.watch（react-compiler 兼容，见 react-hooks/incompatible-library）
   const url = useWatch({ control: form.control, name: "url" })
   const trackReviews = useWatch({ control: form.control, name: "trackReviews" })
+  const scheduleMode = useWatch({ control: form.control, name: "scheduleMode" })
 
   React.useEffect(() => {
     if (open) {
-      form.reset({ url: "", intervalHours: 24, trackReviews: true })
+      form.reset({ url: "", intervalHours: 24, trackReviews: true, scheduleMode: "manual" })
       setServerError(null)
     }
   }, [open, form])
@@ -92,24 +94,34 @@ export function MonitorAddDialog() {
   // 实时解析：识别出平台后展示平台 / 国家与首轮费用
   const parsed = url?.trim() ? resolveMonitorTarget(url) : null
   const target = parsed?.ok ? parsed.target : null
-  const cfg = target && isSelectionPlatform(target.platform) ? SELECTION_PLATFORM_CONFIGS[target.platform] : null
+  const cfg =
+    target && isSelectionPlatform(target.platform)
+      ? SELECTION_PLATFORM_CONFIGS[target.platform]
+      : null
   const canReviews = Boolean(cfg?.monitor?.reviewActorId)
   /** 有指标重抓任务（Etsy 无：仅评论追踪，服务端只建 review 任务） */
   const hasMetrics = Boolean(cfg?.monitor?.metricsActorId)
   /** 评论随指标任务一并带回（reddit）：不建独立评论任务、不单独计评论费 */
   const inlineReviews = target ? hasInlineReviews(target.platform) : false
   const creditsFor = (taskType: "monitor" | "review") =>
-    target ? estimateCredits(target.platform, taskType, taskType === "review" ? cfg!.monitor!.reviewMaxPerTask : 1) : 0
+    target
+      ? estimateCredits(
+          target.platform,
+          taskType,
+          taskType === "review" ? Math.min(200, cfg!.monitor!.reviewMaxPerTask) : 1,
+        )
+      : 0
 
   const onSubmit = async (v: AddMonitorValues) => {
     setServerError(null)
     const res = await addSelectionMonitorByUrlAction({
       url: v.url,
+      scheduleMode: v.scheduleMode,
       intervalHours: v.intervalHours,
       trackReviews: canReviews && v.trackReviews,
     })
     if (res.ok) {
-      toast.success("已添加监控，首轮抓取已发起（数据任务页可跟踪进度）")
+      toast.success("已保存监控；可在详情中按需采集")
       setOpen(false)
       router.refresh()
       return
@@ -132,7 +144,7 @@ export function MonitorAddDialog() {
           <DialogHeader>
             <DialogTitle>添加监控目标</DialogTitle>
             <DialogDescription>
-              粘贴商品或帖子链接即可加入竞品监控，按设定周期自动重抓；费用从你的个人配额扣除，积分不足会自动暂停。
+              默认手动更新，保存不触发抓取、不扣费。选择定时更新后，每轮从创建者个人积分扣除。
             </DialogDescription>
           </DialogHeader>
           <Form {...form}>
@@ -170,7 +182,9 @@ export function MonitorAddDialog() {
                           <TooltipTrigger render={<span className="max-w-full truncate" />}>
                             {target.url}
                           </TooltipTrigger>
-                          <TooltipContent className="max-w-md break-all">{target.url}</TooltipContent>
+                          <TooltipContent className="max-w-md break-all">
+                            {target.url}
+                          </TooltipContent>
                         </Tooltip>
                       </p>
                     ) : null}
@@ -179,34 +193,63 @@ export function MonitorAddDialog() {
                 )}
               />
 
+              <FormField
+                control={form.control}
+                name="scheduleMode"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>更新方式</FormLabel>
+                    <Select
+                      items={[
+                        { value: "manual", label: "手动更新（默认）" },
+                        { value: "interval", label: "定时更新" },
+                      ]}
+                      value={field.value}
+                      onValueChange={field.onChange}
+                    >
+                      <FormControl>
+                        <SelectTrigger className="w-full">
+                          <SelectValue />
+                        </SelectTrigger>
+                      </FormControl>
+                      <SelectContent>
+                        <SelectItem value="manual">手动更新（默认）</SelectItem>
+                        <SelectItem value="interval">定时更新</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </FormItem>
+                )}
+              />
               <div className="grid gap-4 sm:grid-cols-2">
-                <FormField
-                  control={form.control}
-                  name="intervalHours"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>重抓周期</FormLabel>
-                      <Select
-                        items={INTERVAL_OPTIONS}
-                        value={String(field.value)}
-                        onValueChange={(v) => field.onChange(Number(v))}
-                      >
-                        <FormControl>
-                          <SelectTrigger className="w-full">
-                            <SelectValue />
-                          </SelectTrigger>
-                        </FormControl>
-                        <SelectContent>
-                          {INTERVAL_OPTIONS.map((o) => (
-                            <SelectItem key={o.value} value={o.value}>
-                              {o.label}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </FormItem>
-                  )}
-                />
+                {scheduleMode === "interval" && (
+                  <FormField
+                    control={form.control}
+                    name="intervalHours"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>重抓周期</FormLabel>
+                        <Select
+                          items={INTERVAL_OPTIONS}
+                          value={String(field.value)}
+                          onValueChange={(v) => field.onChange(Number(v))}
+                        >
+                          <FormControl>
+                            <SelectTrigger className="w-full">
+                              <SelectValue />
+                            </SelectTrigger>
+                          </FormControl>
+                          <SelectContent>
+                            {INTERVAL_OPTIONS.map((o) => (
+                              <SelectItem key={o.value} value={o.value}>
+                                {o.label}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </FormItem>
+                    )}
+                  />
+                )}
                 {canReviews && hasMetrics ? (
                   <FormField
                     control={form.control}
@@ -215,7 +258,10 @@ export function MonitorAddDialog() {
                       <FormItem className="space-y-2">
                         <FormLabel>评论追踪</FormLabel>
                         <label className="flex h-8 cursor-pointer items-center gap-2 text-xs text-muted-foreground">
-                          <Switch checked={field.value} onCheckedChange={(v) => field.onChange(v)} />
+                          <Switch
+                            checked={field.value}
+                            onCheckedChange={(v) => field.onChange(v)}
+                          />
                           随重抓一起抓评论并生成 AI 洞察
                         </label>
                       </FormItem>
@@ -229,11 +275,13 @@ export function MonitorAddDialog() {
               {target && cfg ? (
                 <div className="space-y-1 rounded-lg border px-3 py-2 text-xs">
                   <p className="text-muted-foreground">
-                    首轮预扣：
+                    每轮抓取预估（保存时不扣费）：
                     {/* 按平台能力与「评论追踪」开关给出与服务端建任务口径一致的预估：
                         无指标重抓（如 Etsy）只计评论费；评论随指标任务带回的平台
                         （reddit）不另计评论费 */}
-                    {hasMetrics ? `指标重抓 ${creditsFor("monitor")} 积分` : `评论抓取 ${creditsFor("review")} 积分`}
+                    {hasMetrics
+                      ? `指标重抓 ${creditsFor("monitor")} 积分`
+                      : `评论抓取 ${creditsFor("review")} 积分`}
                     {hasMetrics && canReviews && trackReviews
                       ? inlineReviews
                         ? "（评论随指标重抓一并带回，不另计评论费）"
@@ -241,7 +289,9 @@ export function MonitorAddDialog() {
                       : ""}
                     <span className="ml-1">（按实际抓到的条数结算，多退少不补）</span>
                   </p>
-                  {cfg.monitor?.metricsNote ? <p className="text-muted-foreground">{cfg.monitor.metricsNote}</p> : null}
+                  {cfg.monitor?.metricsNote ? (
+                    <p className="text-muted-foreground">{cfg.monitor.metricsNote}</p>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -252,7 +302,7 @@ export function MonitorAddDialog() {
                 </Button>
                 <Button type="submit" disabled={pending || !target}>
                   {pending ? <DashRing className="size-4" /> : <Crosshair className="size-4" />}
-                  添加并抓取
+                  保存监控
                 </Button>
               </DialogFooter>
             </form>

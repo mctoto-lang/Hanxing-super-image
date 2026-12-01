@@ -3,28 +3,19 @@
 import * as React from "react"
 import {
   AlertCircle,
-  ChevronLeft,
-  ChevronRight,
   Copy,
   Download,
   RotateCcw,
   RotateCw,
-  X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react"
 import { DashRing } from "@/components/ui/dash-ring"
 import { toast } from "sonner"
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogTitle,
-} from "@/components/ui/dialog"
+import { MediaViewerDialog } from "@/components/ui/media-viewer-dialog"
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 import { SmartImage } from "@/components/ui/smart-image"
@@ -40,10 +31,7 @@ const DBLCLICK_SCALE = 2.5
 
 const clampScale = (s: number) => Math.min(MAX_SCALE, Math.max(MIN_SCALE, s))
 
-/** 循环序号（-1 → 末张，n → 首张） */
-function wrapIndex(i: number, n: number): number {
-  return ((i % n) + n) % n
-}
+
 
 /** 生成时间：2026-08-20 14:30 */
 function formatViewerTime(date: Date | string): string {
@@ -254,20 +242,6 @@ export function ImageViewer({
     return () => stageEl.removeEventListener("wheel", onWheel)
   }, [open, stageEl])
 
-  // 键盘 ←/→ 循环切换（Esc 关闭由 base-ui Dialog 自带处理）
-  React.useEffect(() => {
-    if (!open || images.length <= 1) return
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "ArrowLeft") {
-        onIndexChange?.(wrapIndex(safeIndex - 1, images.length))
-      } else if (e.key === "ArrowRight") {
-        onIndexChange?.(wrapIndex(safeIndex + 1, images.length))
-      }
-    }
-    window.addEventListener("keydown", onKeyDown)
-    return () => window.removeEventListener("keydown", onKeyDown)
-  }, [open, safeIndex, images.length, onIndexChange])
-
   /** 工具栏按钮缩放（以图片中心为锚点） */
   function zoomBy(dir: 1 | -1) {
     setTf((prev) => zoomAtAnchor(prev, clampScale(prev.scale + dir * SCALE_STEP)))
@@ -349,18 +323,8 @@ export function ImageViewer({
   if (!current) return null
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        showCloseButton={false}
-        showOverlay={false}
-        className="inset-0 flex h-full max-h-none w-full max-w-none translate-x-0 translate-y-0 flex-col rounded-none bg-neutral-500/40 p-0 ring-0 duration-200 sm:max-w-none"
-      >
-        <DialogTitle className="sr-only">图片预览</DialogTitle>
-        <DialogDescription className="sr-only">
-          使用底部工具栏旋转、缩放、下载图片或查看详细信息
-        </DialogDescription>
-
-        <TooltipProvider>
+    <MediaViewerDialog open={open} onOpenChange={onOpenChange} count={images.length} index={safeIndex}
+      onIndexChange={onIndexChange} kind="image" title="图片预览" description="使用底部工具栏旋转、缩放、下载图片或查看详细信息">
 
         {/* 图片舞台：滚轮缩放锚点与拖拽均在坐标系内计算；
             磨砂遮罩为弹层自身背景，点击图片外空白区域关闭（点到图片不关闭） */}
@@ -397,70 +361,6 @@ export function ImageViewer({
             onDoubleClick={handleDoubleClick}
           />
         </div>
-
-        {/* 左上角计数（多图时） */}
-        {images.length > 1 && (
-          <div className="absolute left-4 top-4 z-10 rounded-full bg-black/50 px-2.5 py-1 text-xs tabular-nums text-white/90 backdrop-blur">
-            {safeIndex + 1} / {images.length}
-          </div>
-        )}
-
-        {/* 关闭：右上角 X（Esc / 点击空白区域 / Tooltip 提示） */}
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <button
-                type="button"
-                onClick={() => onOpenChange(false)}
-                className="absolute right-4 top-4 z-10 flex size-9 items-center justify-center rounded-full bg-black/50 text-white backdrop-blur transition-colors hover:bg-black/70"
-              />
-            }
-          >
-            <X className="size-5" />
-            <span className="sr-only">关闭</span>
-          </TooltipTrigger>
-          <TooltipContent side="left">关闭</TooltipContent>
-        </Tooltip>
-
-        {/* 左右箭头：循环切换（仅多图时显示） */}
-        {images.length > 1 && (
-          <>
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label="上一张"
-                    onClick={() =>
-                      onIndexChange?.(wrapIndex(safeIndex - 1, images.length))
-                    }
-                    className="absolute left-4 top-1/2 z-10 flex size-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/50 text-white backdrop-blur transition-colors hover:bg-black/70"
-                  />
-                }
-              >
-                <ChevronLeft className="size-5" />
-              </TooltipTrigger>
-              <TooltipContent side="right">上一张</TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label="下一张"
-                    onClick={() =>
-                      onIndexChange?.(wrapIndex(safeIndex + 1, images.length))
-                    }
-                    className="absolute right-4 top-1/2 z-10 flex size-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/50 text-white backdrop-blur transition-colors hover:bg-black/70"
-                  />
-                }
-              >
-                <ChevronRight className="size-5" />
-              </TooltipTrigger>
-              <TooltipContent side="left">下一张</TooltipContent>
-            </Tooltip>
-          </>
-        )}
 
         {/* 底部工具栏：旋转 | 缩放 | 下载 + 详细信息 */}
         <div className="absolute bottom-6 left-1/2 z-10 flex -translate-x-1/2 items-center gap-0.5 rounded-full bg-black/60 px-2.5 py-1.5 text-white shadow-lg backdrop-blur">
@@ -638,8 +538,6 @@ export function ImageViewer({
           )}
         </div>
 
-        </TooltipProvider>
-      </DialogContent>
-    </Dialog>
+    </MediaViewerDialog>
   )
 }

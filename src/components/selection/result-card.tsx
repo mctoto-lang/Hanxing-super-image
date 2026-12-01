@@ -21,20 +21,26 @@ import { cn } from "@/lib/utils"
  * 点击卡片主体打开详情弹窗（父级持有弹窗状态）。
  */
 
-export interface ResultCardProps {
+export const resultMonitorLabels = {
+  add: { label: "加入竞品监控", hint: "保存为手动监控（不立即抓取或扣费）" },
+  remove: { label: "取消监控", hint: "停止更新并保留已采集数据" },
+  managed: { label: "已在竞品监控中", hint: "可在竞品监控页查看" },
+}
+
+export type ResultMonitorState = keyof typeof resultMonitorLabels
+
+export interface ResultMonitorProps {
+  monitorState?: ResultMonitorState
+  monitorPending?: boolean
+  onToggleMonitor?: (item: SelectionPoolItem) => void
+}
+
+export interface ResultCardProps extends ResultMonitorProps {
   item: SelectionPoolItem
-  bookmarked: boolean
-  /** 该目标已在竞品监控中（按钮常显高亮） */
-  monitored?: boolean
-  onToggleBookmark: (id: string) => void
-  /** 加入竞品监控（平台不支持 / 缺链接时按钮隐藏） */
-  onAddMonitor?: (item: SelectionPoolItem) => void
+  bookmarked?: boolean
+  onToggleBookmark?: (id: string) => void
   onOpen: (item: SelectionPoolItem) => void
-  /** 多选模式（我的选品批量操作） */
-  selectable?: boolean
-  selected?: boolean
-  onToggleSelect?: (id: string) => void
-  /** 卡片下方的附加信息（收藏的集合 / 优先级 / 笔记） */
+  /** 卡片下方的收藏可见性或公开信息 */
   footnote?: React.ReactNode
   /** 外层容器（我的选品需要 footnote 时由调用方包裹） */
   className?: string
@@ -56,65 +62,44 @@ export function canMonitorItem(item: SelectionPoolItem): boolean {
   )
 }
 
-/** 卡片右上角操作：加入监控（准星）+ 收藏（星标）；多选模式左上角叠加勾选框 */
+/** 卡片右上角提供监控和收藏快捷操作。 */
 export function CardActions({
   item,
   bookmarked,
-  monitored,
-  selectable,
-  selected,
   onToggleBookmark,
-  onAddMonitor,
-  onToggleSelect,
-}: Pick<
-  ResultCardProps,
-  "item" | "bookmarked" | "monitored" | "selectable" | "selected" | "onToggleBookmark" | "onAddMonitor" | "onToggleSelect"
->) {
-  const monitorable = onAddMonitor != null && canMonitorItem(item)
+  monitorState,
+  monitorPending,
+  onToggleMonitor,
+}: Pick<ResultCardProps, "item" | "bookmarked" | "onToggleBookmark"> & ResultMonitorProps) {
+  const monitorable = monitorState && onToggleMonitor
+  if (!monitorable && !onToggleBookmark) return null
+  const monitored = monitorState !== "add"
+  const monitorDisabled = monitorPending || monitorState === "managed"
   return (
-    <>
-      {selectable ? (
+    <div className="flex shrink-0 items-center gap-1">
+      {monitorState && onToggleMonitor ? (
         <button
           type="button"
-          role="checkbox"
-          aria-checked={Boolean(selected)}
-          aria-label={selected ? "取消选择" : "选择"}
-          onClick={(e) => {
-            e.stopPropagation()
-            onToggleSelect?.(item.id)
-          }}
+          aria-label={resultMonitorLabels[monitorState].label}
+          title={monitorState === "add" ? resultMonitorLabels.add.hint : resultMonitorLabels[monitorState].label}
+          aria-disabled={monitorDisabled}
+          aria-busy={monitorPending}
           className={cn(
-            "absolute left-2 top-2 z-10 flex size-5 items-center justify-center rounded-[4px] border-2 backdrop-blur-md transition-colors",
-            selected
-              ? "border-primary bg-primary text-primary-foreground"
-              : "border-white/90 bg-black/40 text-transparent hover:bg-black/60",
+            "rounded-md p-1.5 backdrop-blur-md transition-all",
+            monitored
+              ? "bg-sky-500/85 text-white"
+              : "bg-black/40 text-white opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100",
+            monitorPending && "cursor-wait",
           )}
+          onClick={(event) => {
+            event.stopPropagation()
+            if (!monitorDisabled) onToggleMonitor(item)
+          }}
         >
-          <svg viewBox="0 0 12 12" className="size-3" aria-hidden>
-            <path d="M2.5 6.5 5 9l4.5-6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
+          <Crosshair className="size-3.5" />
         </button>
       ) : null}
-      <div className="absolute right-2 top-2 flex items-center gap-1">
-        {monitorable ? (
-          <button
-            type="button"
-            aria-label={monitored ? "已在竞品监控中" : "加入竞品监控"}
-            title={monitored ? "已在竞品监控中（到监控页管理）" : "加入竞品监控（周期重抓+评论追踪）"}
-            className={cn(
-              "rounded-md p-1.5 backdrop-blur-md transition-all",
-              monitored
-                ? "bg-sky-500/85 text-white"
-                : "bg-black/40 text-white opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
-            )}
-            onClick={(e) => {
-              e.stopPropagation()
-              onAddMonitor!(item)
-            }}
-          >
-            <Crosshair className="size-3.5" />
-          </button>
-        ) : null}
+      {onToggleBookmark ? (
         <button
           type="button"
           aria-label={bookmarked ? "取消收藏" : "收藏"}
@@ -122,17 +107,17 @@ export function CardActions({
             "rounded-md p-1.5 backdrop-blur-md transition-all",
             bookmarked
               ? "bg-amber-500/85 text-white"
-              : "bg-black/40 text-white opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
+              : "bg-black/40 text-white opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100",
           )}
-          onClick={(e) => {
-            e.stopPropagation()
+          onClick={(event) => {
+            event.stopPropagation()
             onToggleBookmark(item.id)
           }}
         >
           <Star className={cn("size-3.5", bookmarked && "fill-current")} />
         </button>
-      </div>
-    </>
+      ) : null}
+    </div>
   )
 }
 
@@ -141,7 +126,7 @@ export function useCardOpen(onOpen: (item: SelectionPoolItem) => void, item: Sel
   const open = React.useCallback(() => onOpen(item), [onOpen, item])
   const onKeyDown = React.useCallback(
     (e: React.KeyboardEvent) => {
-      // 焦点在内嵌按钮（收藏星 / 监控准星 / 多选勾选框）上时不拦截：preventDefault
+      // 焦点在内嵌按钮上时不拦截：preventDefault
       // 会取消按钮的 Enter/Space 默认激活，键盘将无法操作这些按钮（按钮 onClick
       // 里的 stopPropagation 已阻止冒泡开弹窗）
       if (e.target !== e.currentTarget) return

@@ -61,7 +61,7 @@ const localAdapter: StorageAdapter = {
 }
 
 /** COS 是否配齐（凭证 + 桶名） */
-function isCosConfigured(cfg: StorageConfig): boolean {
+export function isCosConfigured(cfg: StorageConfig): boolean {
   return Boolean(
     cfg.cosSecretId && cfg.cosSecretKey && cfg.cosRegion && cfg.cosBucket,
   )

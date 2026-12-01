@@ -1,6 +1,7 @@
 "use client"
 
 import * as React from "react"
+import { useMasonryColumns } from "@/hooks/use-masonry-columns"
 import { Check, CheckSquare, Download, Heart, Search } from "lucide-react"
 import type { DateRange } from "react-day-picker"
 import { Badge } from "@/components/ui/badge"
@@ -46,13 +47,6 @@ const PIN_PENDING = "__pending__"
 /** 光环动画时长（与 globals.css 中 assets-heart-ring 保持一致） */
 const RING_DURATION_MS = 600
 
-/** 容器宽度 → 瀑布流列数（对齐 Tailwind sm/md/lg 断点） */
-function columnsForWidth(width: number): number {
-  if (width >= 1024) return 5
-  if (width >= 768) return 4
-  if (width >= 640) return 3
-  return 2
-}
 
 /** 瀑布流卡片图片：加载前按持久化尺寸（缺省方形）骨架占位，加载完成按自然比例淡入 */
 function CardImage({
@@ -296,32 +290,7 @@ export function ImageGallery({
     return () => io.disconnect()
   }, [hasMoreCards, serverHasMore, loadMoreCards, loadMoreTasks])
 
-  // 瀑布流列数跟随容器宽度（SSR 先按 2 列，挂载后立即修正）。
-  // 容器随空状态条件卸载/重挂载，effect 必须跟着 hasCards 重跑，
-  // 否则重挂载的新节点无人测量、旧 observer 盯着已移除节点，列数卡死
-  const hasCards = flatCards.length > 0
-  const masonryRef = React.useRef<HTMLDivElement | null>(null)
-  const [columnCount, setColumnCount] = React.useState(2)
-  React.useEffect(() => {
-    if (!hasCards) return
-    const el = masonryRef.current
-    if (!el) return
-    const compute = () => {
-      const width = el.clientWidth
-      if (width > 0) setColumnCount(columnsForWidth(width))
-    }
-    compute()
-    const ro = new ResizeObserver(compute)
-    ro.observe(el)
-    return () => ro.disconnect()
-  }, [hasCards])
-
-  // 按索引轮询分列：卡片保持时间倒序，最新的横向排在第一行（只分已露出的卡片）
-  const columnLists = React.useMemo(() => {
-    const cols: GalleryCard[][] = Array.from({ length: columnCount }, () => [])
-    visibleFlatCards.forEach((card, i) => cols[i % columnCount]!.push(card))
-    return cols
-  }, [visibleFlatCards, columnCount])
+  const { masonryRef, columnLists } = useMasonryColumns(visibleFlatCards, flatCards.length > 0)
 
   // 放大查看器翻页序列：排除 PSD（浏览器无法渲染，卡片点击直接下载）
   const previewableCards = React.useMemo(

@@ -2,6 +2,7 @@ import { and, desc, eq, isNull } from "drizzle-orm"
 import { db } from "@/db/client"
 import { systemSettings, type SystemSettingValue } from "@/db/schema"
 import { decrypt, encrypt } from "@/lib/crypto"
+import { SELECTION_COVER_PREFIX } from "@/lib/selection/cover-key"
 
 /**
  * 存储配置与图片分类（单桶 + 文件夹前缀，手册 §10.5）
@@ -27,7 +28,7 @@ export type StorageProvider = "local" | "cos"
  * - temu：TEMU 长存素材（temu/，不过期；商品主图转存 + 发品素材源
  *   ——压缩衍生图/说明书 PDF，模板长期引用，勿配过期规则）
  */
-export type ImageCategory = "reference" | "config" | "generate" | "thumb" | "temu" | "inventory"
+export type ImageCategory = "reference" | "config" | "generate" | "thumb" | "temu" | "inventory" | "selection-cover"
 
 export interface StorageConfig {
   provider: StorageProvider
@@ -256,6 +257,8 @@ export function resolveCosTarget(
       return { bucket, baseUrl, prefix: cfg.temuPrefix }
     case "inventory":
       return { bucket, baseUrl, prefix: cfg.inventoryPrefix }
+    case "selection-cover":
+      return { bucket, baseUrl, prefix: SELECTION_COVER_PREFIX }
   }
 }
 
@@ -409,6 +412,8 @@ export function contentTypeFromExt(ext: string): string {
       return "image/webp"
     case "gif":
       return "image/gif"
+    case "avif":
+      return "image/avif"
     case "svg":
       return "image/svg+xml"
     default:

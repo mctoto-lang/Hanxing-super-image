@@ -53,6 +53,7 @@ type ModelConfigFormValues = {
   allowCustomModels: boolean
   imageModels: string[]
   chatModels: string[]
+  videoModels: string[]
 }
 
 /** 数组元素增删（勾选 toggle） */
@@ -82,6 +83,8 @@ export function EnterpriseModelConfigDialog({
   presetModels,
   visiblePresetChatModels,
   presetChatModels,
+  visiblePresetVideoModels,
+  presetVideoModels,
 }: {
   enterpriseId: string
   enterpriseName: string
@@ -90,6 +93,8 @@ export function EnterpriseModelConfigDialog({
   presetModels: PresetModelRow[]
   visiblePresetChatModels: string[]
   presetChatModels: PresetChatModelRow[]
+  visiblePresetVideoModels: string[]
+  presetVideoModels: Array<{ id: string; name: string; displayName: string }>
 }) {
   const [open, setOpen] = React.useState(false)
   const [serverError, setServerError] = React.useState<string | null>(null)
@@ -117,6 +122,7 @@ export function EnterpriseModelConfigDialog({
       allowCustomModels,
       imageModels: initialImageModels,
       chatModels: initialChatModels,
+      videoModels: visiblePresetVideoModels,
     },
   })
   const pending = form.formState.isSubmitting
@@ -133,10 +139,11 @@ export function EnterpriseModelConfigDialog({
         allowCustomModels,
         imageModels: initialImageModels,
         chatModels: initialChatModels,
+        videoModels: visiblePresetVideoModels,
       })
       setServerError(null)
     }
-  }, [open, form, allowCustomModels, initialImageModels, initialChatModels])
+  }, [open, form, allowCustomModels, initialImageModels, initialChatModels, visiblePresetVideoModels])
 
   async function onSubmit(values: ModelConfigFormValues) {
     setServerError(null)
@@ -145,6 +152,7 @@ export function EnterpriseModelConfigDialog({
       allowCustomModels: values.allowCustomModels,
       visiblePresetModels: values.imageModels,
       visiblePresetChatModels: values.chatModels,
+      visiblePresetVideoModels: values.videoModels,
     })
     if (res.ok) {
       toast.success("模型配置已更新")
@@ -166,11 +174,11 @@ export function EnterpriseModelConfigDialog({
           </Button>
         }
       />
-      <DialogContent className="sm:max-w-[520px]">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-[520px]">
         <DialogHeader>
           <DialogTitle>企业模型配置</DialogTitle>
           <DialogDescription>
-            「{enterpriseName}」 · 自定义模型开关与可见平台生图模型
+            「{enterpriseName}」的私有模型管理权限与平台模型可见范围
           </DialogDescription>
         </DialogHeader>
         <Form {...form}>
@@ -186,7 +194,7 @@ export function EnterpriseModelConfigDialog({
                       允许企业自建私有模型
                     </FormLabel>
                     <div className="text-xs text-muted-foreground">
-                      关闭后，企业管理员只能使用平台生图模型，无法新建/编辑私有模型
+                      关闭后，已有私有模型仍可按授权使用，企业管理员只能查看配置。
                     </div>
                   </div>
                   <FormControl>
@@ -328,6 +336,20 @@ export function EnterpriseModelConfigDialog({
               )}
             />
 
+            <FormField control={form.control} name="videoModels" render={({ field }) => (
+              <FormItem className="space-y-2 rounded-md border p-3">
+                <FormLabel>可见的平台预置视频模型</FormLabel>
+                <p className="text-xs text-muted-foreground">不勾选时，全部预置视频模型可见。</p>
+                {presetVideoModels.length === 0 && <p className="text-xs text-muted-foreground">暂无平台预置视频模型</p>}
+                <div className="max-h-40 space-y-2 overflow-y-auto">
+                  {presetVideoModels.map((m) => <label key={m.id} className="flex items-center gap-2 text-sm">
+                    <Checkbox checked={field.value.includes(m.id)} onCheckedChange={(checked) => field.onChange(toggleValue(field.value, m.id, checked === true))} />
+                    {m.displayName}<span className="text-xs text-muted-foreground">{m.name}</span>
+                  </label>)}
+                </div>
+                <FormMessage />
+              </FormItem>
+            )} />
             {serverError ? (
               <p className="text-sm text-destructive">{serverError}</p>
             ) : null}

@@ -4,7 +4,7 @@ import * as React from "react"
 import { ExternalLink, Layers, MessageSquareQuote, Package, Star, Tags, Truck } from "lucide-react"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { Chips, Kv, Section } from "@/components/selection/detail/detail-shared"
-import { compactNumber } from "@/components/selection/labels"
+import { AMAZON_BSR_LABEL, amazonListRankLabel, compactNumber } from "@/components/selection/labels"
 import type { SelectionPoolItem } from "@/lib/selection/pool-types"
 import { cn } from "@/lib/utils"
 
@@ -52,18 +52,18 @@ function AmazonSections({ item }: { item: SelectionPoolItem }) {
           <div className="space-y-1 text-xs">
             {ex.listPosition != null ? (
               <p>
-                <span className="font-medium text-amber-600 dark:text-amber-400">榜单第 {ex.listPosition} 名</span>
+                <span className="font-medium text-amber-600 dark:text-amber-400">{amazonListRankLabel(ex.listType)}#{ex.listPosition}</span>
                 {ex.listCategory ? <span className="text-muted-foreground"> · {ex.listCategory}</span> : null}
               </p>
             ) : null}
             {ex.bsrRanks.map((r) => (
               <p key={r.category}>
-                <span className="font-medium">BSR #{r.rank}</span>
+                <span className="font-medium">{AMAZON_BSR_LABEL}#{r.rank}</span>
                 <span className="text-muted-foreground"> · {r.category}</span>
               </p>
             ))}
             {ex.searchPosition != null ? (
-              <p className="text-muted-foreground">关键词搜索结果第 {ex.searchPosition} 位</p>
+              <p className="text-muted-foreground">搜索排名#{ex.searchPosition}</p>
             ) : null}
           </div>
         </Section>

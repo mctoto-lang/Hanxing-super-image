@@ -34,6 +34,7 @@ export function EnterpriseFilterBar({
   plan,
   sort,
   plans,
+  expiring,
 }: {
   q: string
   status: string
@@ -41,6 +42,7 @@ export function EnterpriseFilterBar({
   sort: string
   /** 全部套餐（下拉数据源） */
   plans: Array<{ id: string; name: string }>
+  expiring: boolean
 }) {
   const formRef = React.useRef<HTMLFormElement>(null)
   const [statusValue, setStatusValue] = React.useState(status)
@@ -150,6 +152,7 @@ export function EnterpriseFilterBar({
           ))}
         </SelectContent>
       </Select>
+      <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="expiring" value="1" defaultChecked={expiring} onChange={autoSubmit} />7 天内到期</label>
       <Button type="submit" variant="outline">
         <Search className="size-3.5" />
         筛选

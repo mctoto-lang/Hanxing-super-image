@@ -111,15 +111,15 @@ export async function processSelectionStartOnce(): Promise<LoopResult> {
     if (!cred) {
       throw new Error("企业未配置选品抓取凭证（请联系超管在平台管理配置 Apify Token）")
     }
-    const built = buildActorInput({
+    const built = task.actorInput && task.actorOptions ? { actorId: task.actorId, runInput: task.actorInput, ...task.actorOptions } : buildActorInput({
       platform: task.platform,
       taskType: task.taskType,
       params: task.searchParams ?? {},
       maxResults: task.maxResults,
     })
     run = await startActorRun({
-      actorId: built.actorId,
-      runInput: built.runInput,
+      actorId: task.actorId,
+      runInput: task.actorInput ?? (task.actorId === "khadinakbar/etsy-reviews-scraper" ? { productUrls: [task.searchParams.targetUrl], maxReviewsPerListing: task.maxResults } : built.runInput),
       maxResults: task.maxResults,
       // 慢 actor（Amazon 榜单带详情）由注册表放宽，缺省 600s
       timeoutSecs: built.timeoutSecs,
@@ -436,7 +436,7 @@ export async function harvestOne(taskId: string): Promise<HarvestOutcome> {
         )
       }
     }
-    if (task.monitorId || task.taskType !== "monitor") {
+    if (task.taskType === "market" || task.taskType === "discover") {
       void triggerSelectionAiHooks({
         taskId: task.id,
         monitorId: task.monitorId,

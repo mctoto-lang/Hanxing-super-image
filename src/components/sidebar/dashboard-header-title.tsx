@@ -31,11 +31,10 @@ const ROUTE_TITLES: { prefix: string; title: string }[] = [
   { prefix: "/inventory/production", title: "生产规划" },
   { prefix: "/inventory/stock", title: "库存数据" },
   { prefix: "/inventory", title: "库存管理" },
-  // 视频生成（占位）
-  { prefix: "/video/create", title: "视频创作" },
+  // 视频生成
+  { prefix: "/video/create", title: "视频生成" },
   { prefix: "/video/replicate", title: "视频复刻" },
-  { prefix: "/video/commerce", title: "带货视频" },
-  { prefix: "/video/batch", title: "批量生成" },
+  { prefix: "/video/commerce", title: "营销工具" },
   { prefix: "/video/works", title: "我的作品" },
   { prefix: "/video", title: "视频生成" },
   // 选品工具（占位）
@@ -57,6 +56,7 @@ const ROUTE_TITLES: { prefix: string; title: string }[] = [
   { prefix: "/admin/users", title: "成员管理" },
   { prefix: "/admin/models", title: "生图模型" },
   { prefix: "/admin/chat-models", title: "对话模型" },
+  { prefix: "/admin/video-models", title: "视频模型" },
   { prefix: "/admin/groups", title: "权限组" },
   { prefix: "/admin/credits", title: "积分流水" },
   { prefix: "/admin/logs", title: "操作日志" },
@@ -67,6 +67,7 @@ const ROUTE_TITLES: { prefix: string; title: string }[] = [
   { prefix: "/platform/users", title: "平台用户" },
   { prefix: "/platform/models", title: "生图模型" },
   { prefix: "/platform/chat-models", title: "对话模型" },
+  { prefix: "/platform/video-models", title: "视频模型" },
   { prefix: "/platform/product-config", title: "商品图片配置" },
   // 旧路由已并入商品图片配置中心，保留映射避免重定向前标题回退
   { prefix: "/platform/product-directions", title: "商品图片配置" },

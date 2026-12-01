@@ -3,6 +3,15 @@
  */
 
 /** 一次指标快照（监控目标最新值或上一次值；price / rating 为 numeric 字符串） */
+export interface PoolMonitorTarget {
+  id: string
+  canRemove: boolean
+}
+
+export function canManageSelectionMonitor(userId: string, role: string | null, ownerId: string) {
+  return userId === ownerId || role === "owner" || role === "admin"
+}
+
 export interface MonitorSnapshot {
   price: string | null
   rating: string | null
@@ -26,6 +35,8 @@ export interface MonitorListItem extends MonitorSnapshot {
   country: string | null
   lastCurrency: string | null
   lastMetricsAt: Date | null
+  scheduleMode?: "manual" | "interval"
+  changeThreshold?: number
   intervalHours: number
   trackReviews: boolean
   reviewMax: number
@@ -42,4 +53,5 @@ export interface MonitorListItem extends MonitorSnapshot {
   canScrapeReviews: boolean
   /** 该平台重抓不提供的指标说明 */
   metricsNote: string | null
+  history?: Array<MonitorSnapshot & { currency: string | null } >
 }

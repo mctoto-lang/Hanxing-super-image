@@ -1,11 +1,14 @@
-import { and, eq, gte, inArray, lt, sql } from "drizzle-orm"
+import { and, asc, eq, gte, ilike, inArray, isNull, lt, or, sql } from "drizzle-orm"
+import { z } from "zod"
 import { db } from "@/db/client"
 import {
   chatApiConfigs,
   chatMessages,
   generationTasks,
   models,
+  selectionTasks,
   users,
+  videoTasks,
 } from "@/db/schema"
 
 /**
@@ -32,6 +35,9 @@ const MODULE_DEFS = [
   { key: "product", label: "商品图片" },
   { key: "weartry", label: "穿戴图片" },
   { key: "mockup", label: "样机渲染" },
+  { key: "agent", label: "AI Agent" },
+  { key: "video", label: "视频生成" },
+  { key: "selection", label: "选品工具" },
 ] as const
 
 export interface ModuleStat {
@@ -43,11 +49,11 @@ export interface ModuleStat {
   topUsers: Array<{ name: string; credits: number }>
 }
 
-/** 模型消耗（生图模型与对话模型统一展示，两类模型表命名空间独立） */
+/** 生图、对话与视频模型分别按模型类型和 ID 归集。 */
 export interface ModelStat {
-  /** `image:${modelId}` / `chat:${modelId}` / `image:unknown` / `chat:unknown` */
+  /** 不同类型的同名模型使用独立键。 */
   key: string
-  /** 模型 displayName（缺省 name；无 modelId 的归入“已弃用模型”） */
+  /** 模型显示名。无法归属模型的任务只进入模块统计。 */
   label: string
   /** 模型累计消耗（积分） */
   credits: number
@@ -69,11 +75,26 @@ export interface UsageBreakdown {
   topUsers: UserUsageStat[]
 }
 
+export async function findUsageMembers(enterpriseId: string, options: { q?: string; id?: string }) {
+  const q = options.q?.trim().slice(0, 100)
+  return db.select({ id: users.id, name: users.name, username: users.username, status: users.status })
+    .from(users)
+    .where(and(
+      eq(users.enterpriseId, enterpriseId),
+      options.id ? eq(users.id, options.id) : undefined,
+      q ? or(ilike(users.name, `%${q}%`), ilike(users.username, `%${q}%`)) : undefined,
+    ))
+    .orderBy(asc(users.username))
+    .limit(40)
+}
+
+export type UsageMember = Awaited<ReturnType<typeof findUsageMembers>>[number]
+
 /** 单个统计周期（自然月）的 KPI 汇总 */
 export interface KpiPeriodStats {
   /** 生图任务数（全部状态，含排队 / 处理中） */
   imageCount: number
-  /** 积分消耗（生图 + AI 对话） */
+  /** 模块积分消耗合计。 */
   credits: number
   /** 已结束生图数（completed + failed） */
   imageTotal: number
@@ -96,7 +117,7 @@ export interface MemberUsageStats {
   /** 上月 KPI（环比徽章用） */
   prevMonthKpi: KpiPeriodStats
   /** 近 90 天按日消耗趋势 */
-  trend: Array<{ day: string; imageCredits: number; chatCredits: number }>
+  trend: Array<{ day: string; imageCredits: number; chatCredits: number; videoCredits: number; selectionCredits: number }>
   /** 明细面板（模块 / 模型 / 成员，初始窗口为近 30 天） */
   breakdown: UsageBreakdown
 }
@@ -146,15 +167,15 @@ export function normalizeBreakdownRange(
   fromRaw: string,
   toRaw: string,
 ): { from: string; to: string } {
-  const DAY_KEY = /^\d{4}-\d{2}-\d{2}$/
-  if (!DAY_KEY.test(fromRaw) || !DAY_KEY.test(toRaw)) {
+  if (!z.iso.date().safeParse(fromRaw).success || !z.iso.date().safeParse(toRaw).success) {
     throw new Error("无效的日期范围格式（应为 YYYY-MM-DD）")
   }
   let [from, to] = fromRaw <= toRaw ? [fromRaw, toRaw] : [toRaw, fromRaw]
   const today = dayKeyInTz(new Date())
   if (to > today) to = today
+  if (from > to) from = to
   const minFrom = dayKeyInTz(
-    new Date(zonedMidnightUtc(to).getTime() - 365 * 86400_000),
+    new Date(zonedMidnightUtc(to).getTime() - 364 * 86400_000),
   )
   if (from < minFrom) from = minFrom
   return { from, to }
@@ -174,40 +195,36 @@ export async function getUsageBreakdown(
   fromDay: string,
   /** 结束日（含），YYYY-MM-DD */
   toDay: string,
+  userId?: string,
 ): Promise<UsageBreakdown> {
   const from = zonedMidnightUtc(fromDay)
   const toEnd = new Date(zonedMidnightUtc(toDay).getTime() + 86400_000)
   const imageCond = and(
     eq(generationTasks.enterpriseId, enterpriseId),
+    userId ? eq(generationTasks.userId, userId) : undefined,
     gte(generationTasks.createdAt, from),
     lt(generationTasks.createdAt, toEnd),
   )
   const chatCond = and(
     eq(chatMessages.enterpriseId, enterpriseId),
+    userId ? eq(chatMessages.userId, userId) : undefined,
     gte(chatMessages.createdAt, from),
     lt(chatMessages.createdAt, toEnd),
   )
 
   const [
-    imageBySource,
     imageBySourceUser,
     imageByModel,
     chatByUser,
     chatByModel,
+    videoByModelUser,
+    selectionByUser,
   ] = await Promise.all([
     db
       .select({
         source: generationTasks.source,
-        credits: sql<number>`coalesce(sum(${generationTasks.creditsCharged}), 0)::int`,
-      })
-      .from(generationTasks)
-      .where(imageCond)
-      .groupBy(generationTasks.source),
-    db
-      .select({
-        source: generationTasks.source,
         userId: generationTasks.userId,
-        credits: sql<number>`coalesce(sum(${generationTasks.creditsCharged}), 0)::int`,
+        credits: sql<number>`coalesce(sum(${generationTasks.creditsCharged}), 0)`.mapWith(Number),
         calls: sql<number>`count(*)::int`,
       })
       .from(generationTasks)
@@ -216,7 +233,7 @@ export async function getUsageBreakdown(
     db
       .select({
         modelId: generationTasks.modelId,
-        credits: sql<number>`coalesce(sum(${generationTasks.creditsCharged}), 0)::int`,
+        credits: sql<number>`coalesce(sum(${generationTasks.creditsCharged}), 0)`.mapWith(Number),
         calls: sql<number>`count(*)::int`,
       })
       .from(generationTasks)
@@ -225,7 +242,7 @@ export async function getUsageBreakdown(
     db
       .select({
         userId: chatMessages.userId,
-        centi: sql<number>`coalesce(sum(${chatMessages.costCenticredits}), 0)::int`,
+        centi: sql<number>`coalesce(sum(${chatMessages.costCenticredits}), 0)`.mapWith(Number),
         calls: sql<number>`count(*) filter (where ${chatMessages.role} = 'assistant')::int`,
       })
       .from(chatMessages)
@@ -234,19 +251,39 @@ export async function getUsageBreakdown(
     db
       .select({
         modelId: chatMessages.modelId,
-        centi: sql<number>`coalesce(sum(${chatMessages.costCenticredits}), 0)::int`,
+        centi: sql<number>`coalesce(sum(${chatMessages.costCenticredits}), 0)`.mapWith(Number),
         calls: sql<number>`count(*) filter (where ${chatMessages.role} = 'assistant')::int`,
       })
       .from(chatMessages)
       // 只统计 assistant 消息（user 消息无 modelId，会污染“已弃用模型”桶）
       .where(and(chatCond, eq(chatMessages.role, "assistant")))
       .groupBy(chatMessages.modelId),
+    db.select({
+      userId: videoTasks.userId,
+      modelId: videoTasks.modelId,
+      label: sql<string>`min(${videoTasks.modelName})`,
+      credits: sql<number>`coalesce(sum(${videoTasks.actualCredits}),0)`.mapWith(Number),
+      calls: sql<number>`count(*)::int`,
+    }).from(videoTasks).where(and(eq(videoTasks.enterpriseId, enterpriseId),
+      userId ? eq(videoTasks.userId, userId) : undefined,
+      gte(videoTasks.createdAt, from), lt(videoTasks.createdAt, toEnd)))
+      .groupBy(videoTasks.userId, videoTasks.modelId),
+    db.select({
+      userId: selectionTasks.userId,
+      credits: sql<number>`coalesce(sum(${selectionTasks.actualCredits}),0)`.mapWith(Number),
+      calls: sql<number>`count(*)::int`,
+    }).from(selectionTasks).where(and(eq(selectionTasks.enterpriseId, enterpriseId),
+      userId ? eq(selectionTasks.userId, userId) : undefined,
+      gte(selectionTasks.createdAt, from), lt(selectionTasks.createdAt, toEnd)))
+      .groupBy(selectionTasks.userId),
   ])
 
   // ── 名称映射（成员 / 生图模型 / 对话模型，一次性取齐） ──
   const involvedUserIds = new Set<string>([
     ...imageBySourceUser.map((r) => r.userId),
     ...chatByUser.map((r) => r.userId),
+    ...videoByModelUser.map((r) => r.userId),
+    ...selectionByUser.map((r) => r.userId),
   ])
   const imageModelIds = [
     ...new Set(imageByModel.map((r) => r.modelId).filter((v): v is string => !!v)),
@@ -259,13 +296,13 @@ export async function getUsageBreakdown(
       ? db
           .select({ id: users.id, username: users.username, name: users.name })
           .from(users)
-          .where(inArray(users.id, [...involvedUserIds]))
+          .where(and(eq(users.enterpriseId, enterpriseId), inArray(users.id, [...involvedUserIds])))
       : Promise.resolve([]),
     imageModelIds.length > 0
       ? db
           .select({ id: models.id, name: models.name, displayName: models.displayName })
           .from(models)
-          .where(inArray(models.id, imageModelIds))
+          .where(and(inArray(models.id, imageModelIds), or(isNull(models.enterpriseId), eq(models.enterpriseId, enterpriseId))))
       : Promise.resolve([]),
     chatModelIds.length > 0
       ? db
@@ -275,7 +312,7 @@ export async function getUsageBreakdown(
             displayName: chatApiConfigs.displayName,
           })
           .from(chatApiConfigs)
-          .where(inArray(chatApiConfigs.id, chatModelIds))
+          .where(and(inArray(chatApiConfigs.id, chatModelIds), or(isNull(chatApiConfigs.enterpriseId), eq(chatApiConfigs.enterpriseId, enterpriseId))))
       : Promise.resolve([]),
   ])
   const displayName = (id: string) => {
@@ -300,22 +337,21 @@ export async function getUsageBreakdown(
   for (const r of chatByUser) {
     moduleUserCredits.get("chat")?.set(r.userId, centiToCredits(r.centi))
   }
+  const videoTotals = moduleUserCredits.get("video")!
+  for (const row of videoByModelUser) {
+    videoTotals.set(row.userId, (videoTotals.get(row.userId) ?? 0) + row.credits)
+  }
+  for (const row of selectionByUser) moduleUserCredits.get("selection")!.set(row.userId, row.credits)
   const topOf = (key: string, limit: number) =>
     [...(moduleUserCredits.get(key) ?? new Map<string, number>())]
       .sort((a, b) => b[1] - a[1])
       .slice(0, limit)
       .map(([userId, credits]) => ({ name: displayName(userId), credits }))
 
-  const imageSourceCredits = new Map(
-    imageBySource.map((r) => [r.source, r.credits] as const),
-  )
   const modules: ModuleStat[] = MODULE_DEFS.map((def) => ({
     key: def.key,
     label: def.label,
-    credits:
-      def.key === "chat"
-        ? centiToCredits(chatByUser.reduce((sum, r) => sum + r.centi, 0))
-        : (imageSourceCredits.get(def.key) ?? 0),
+    credits: [...moduleUserCredits.get(def.key)!.values()].reduce((total, value) => total + value, 0),
     topUsers: topOf(def.key, 5),
   }))
 
@@ -333,20 +369,25 @@ export async function getUsageBreakdown(
     modelAgg.set(key, cur)
   }
   for (const r of imageByModel) {
+    if (!r.modelId) continue
     addModel(
-      `image:${r.modelId ?? "unknown"}`,
-      r.modelId ? (imageModelNames.get(r.modelId) ?? "已弃用模型") : "已弃用模型",
+      `image:${r.modelId}`,
+      imageModelNames.get(r.modelId) ?? "已弃用模型",
       r.credits,
       r.calls,
     )
   }
   for (const r of chatByModel) {
+    if (!r.modelId) continue
     addModel(
-      `chat:${r.modelId ?? "unknown"}`,
-      r.modelId ? (chatModelNames.get(r.modelId) ?? "已弃用模型") : "已弃用模型",
+      `chat:${r.modelId}`,
+      chatModelNames.get(r.modelId) ?? "已弃用模型",
       centiToCredits(r.centi),
       r.calls,
     )
+  }
+  for (const r of videoByModelUser) {
+    addModel(`video:${r.modelId}`, r.label, r.credits, r.calls)
   }
   const modelList = [...modelAgg.values()].sort((a, b) => b.credits - a.credits)
   // displayName 去重（同名模型追加序号，保证饼图 label 唯一）
@@ -359,7 +400,7 @@ export async function getUsageBreakdown(
 
   // ── 成员消耗排行（积分 + 调用次数，生图 + 对话合并） ──
   const userAgg = new Map<string, { credits: number; calls: number }>()
-  for (const r of imageBySourceUser) {
+  for (const r of [...imageBySourceUser, ...videoByModelUser, ...selectionByUser]) {
     const cur = userAgg.get(r.userId) ?? { credits: 0, calls: 0 }
     cur.credits += r.credits
     cur.calls += r.calls
@@ -413,7 +454,7 @@ export async function getMemberUsageStats(
         count: sql<number>`count(*)::int`,
         finished: sql<number>`count(*) filter (where ${generationTasks.status} in ('completed', 'failed'))::int`,
         completed: sql<number>`count(*) filter (where ${generationTasks.status} = 'completed')::int`,
-        credits: sql<number>`coalesce(sum(${generationTasks.creditsCharged}), 0)::int`,
+        credits: sql<number>`coalesce(sum(${generationTasks.creditsCharged}), 0)`.mapWith(Number),
       })
       .from(generationTasks)
       .where(
@@ -434,7 +475,7 @@ export async function getMemberUsageStats(
       .select({
         finished: sql<number>`count(*) filter (where ${chatMessages.role} = 'assistant' and ${chatMessages.status} <> 'streaming')::int`,
         completed: sql<number>`count(*) filter (where ${chatMessages.role} = 'assistant' and ${chatMessages.status} = 'completed')::int`,
-        centi: sql<number>`coalesce(sum(${chatMessages.costCenticredits}), 0)::int`,
+        centi: sql<number>`coalesce(sum(${chatMessages.costCenticredits}), 0)`.mapWith(Number),
       })
       .from(chatMessages)
       .where(
@@ -454,6 +495,8 @@ export async function getMemberUsageStats(
   // 中的表达式因参数编号不同而不被 PG 视为同一表达式，报 42803）
   const imageDayBucket = sql`date_trunc('day', ${generationTasks.createdAt} AT TIME ZONE 'Asia/Shanghai')`
   const chatDayBucket = sql`date_trunc('day', ${chatMessages.createdAt} AT TIME ZONE 'Asia/Shanghai')`
+  const videoDay = sql`to_char(${videoTasks.createdAt} AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD')`
+  const selectionDay = sql`to_char(${selectionTasks.createdAt} AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD')`
 
   const [
     membersByStatus,
@@ -465,6 +508,8 @@ export async function getMemberUsageStats(
     chatMonthKpiRow,
     chatPrevKpiRow,
     breakdown,
+    videoDays,
+    selectionDays,
   ] = await Promise.all([
     db
       .select({
@@ -486,7 +531,7 @@ export async function getMemberUsageStats(
     db
       .select({
         day: sql<string>`to_char(${imageDayBucket}, 'YYYY-MM-DD')`,
-        credits: sql<number>`coalesce(sum(${generationTasks.creditsCharged}), 0)::int`,
+        credits: sql<number>`coalesce(sum(${generationTasks.creditsCharged}), 0)`.mapWith(Number),
       })
       .from(generationTasks)
       .where(imageTrendCond)
@@ -494,7 +539,7 @@ export async function getMemberUsageStats(
     db
       .select({
         day: sql<string>`to_char(${chatDayBucket}, 'YYYY-MM-DD')`,
-        centi: sql<number>`coalesce(sum(${chatMessages.costCenticredits}), 0)::int`,
+        centi: sql<number>`coalesce(sum(${chatMessages.costCenticredits}), 0)`.mapWith(Number),
       })
       .from(chatMessages)
       .where(chatTrendCond)
@@ -506,6 +551,12 @@ export async function getMemberUsageStats(
     chatKpiBetween(prevMonthStart, monthStart),
     // 明细（模块 / 模型 / 成员），面板初始窗口为近 30 天
     getUsageBreakdown(enterpriseId, dayKeyInTz(since30d), todayKey),
+    db.select({ day: sql<string>`${videoDay}`, credits: sql<number>`coalesce(sum(${videoTasks.actualCredits}),0)`.mapWith(Number) })
+      .from(videoTasks).where(and(eq(videoTasks.enterpriseId, enterpriseId), gte(videoTasks.createdAt, since90d)))
+      .groupBy(videoDay),
+    db.select({ day: sql<string>`${selectionDay}`, credits: sql<number>`coalesce(sum(${selectionTasks.actualCredits}),0)`.mapWith(Number) })
+      .from(selectionTasks).where(and(eq(selectionTasks.enterpriseId, enterpriseId), gte(selectionTasks.createdAt, since90d)))
+      .groupBy(selectionDay),
   ])
 
   // ── KPI ──
@@ -533,18 +584,28 @@ export async function getMemberUsageStats(
     chatPrevKpiRow[0] ?? { finished: 0, completed: 0, centi: 0 },
   )
   const newMembersThisMonth = newMembersRow[0]?.count ?? 0
+  const currentMonth = todayKey.slice(0, 7)
+  const previousMonth = prevMonthKey(currentMonth)
+  for (const row of [...videoDays, ...selectionDays]) {
+    if (row.day.startsWith(currentMonth)) monthKpi.credits += row.credits
+    if (row.day.startsWith(previousMonth)) prevMonthKpi.credits += row.credits
+  }
 
   // ── 趋势（补齐无数据日期为 0） ──
   const imageByDay = new Map(imageTrend.map((r) => [r.day, r.credits]))
   const chatByDay = new Map(
     chatTrend.map((r) => [r.day, centiToCredits(r.centi)]),
   )
+  const videoByDay = new Map(videoDays.map((r) => [r.day, r.credits]))
+  const selectionByDay = new Map(selectionDays.map((r) => [r.day, r.credits]))
   const trend = Array.from({ length: 90 }, (_, i) => {
     const day = dayKeyInTz(new Date(todayStart.getTime() - (89 - i) * 86400_000))
     return {
       day,
       imageCredits: imageByDay.get(day) ?? 0,
       chatCredits: chatByDay.get(day) ?? 0,
+      videoCredits: videoByDay.get(day) ?? 0,
+      selectionCredits: selectionByDay.get(day) ?? 0,
     }
   })
 

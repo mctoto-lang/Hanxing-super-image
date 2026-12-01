@@ -41,6 +41,7 @@ const FORM_DEFAULTS: EnterpriseCreateValues = {
   initialCredits: 0,
   maxConcurrent: 5,
   chatMaxConcurrent: 5,
+  videoMaxConcurrent: 2,
   ownerUsername: undefined,
   ownerPassword: undefined,
   ownerName: undefined,
@@ -104,6 +105,7 @@ export function EnterpriseCreateDialog() {
       enabledModules,
       maxConcurrent: values.maxConcurrent,
       chatMaxConcurrent: values.chatMaxConcurrent,
+      videoMaxConcurrent: values.videoMaxConcurrent,
       initialCredits: values.initialCredits,
       owner: ownerUsername
         ? {
@@ -240,6 +242,12 @@ export function EnterpriseCreateDialog() {
                 )}
               />
             </div>
+            <FormField control={form.control} name="videoMaxConcurrent" render={({ field }) => (
+              <FormItem><FormLabel>视频并发上限</FormLabel>
+                <FormControl><Input type="number" min={1} max={9999} {...field} onChange={(e) => field.onChange(Number(e.target.value))} /></FormControl>
+                <FormMessage />
+              </FormItem>
+            )} />
             <div className="grid gap-2">
               <Label>开通模块</Label>
               <div className="grid grid-cols-2 gap-2">

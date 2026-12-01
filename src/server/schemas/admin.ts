@@ -62,6 +62,7 @@ export const permissionGroupSchema = z.object({
   description: z.string().max(500).optional(),
   allowedModels: z.array(z.string().uuid()).default([]),
   allowedChatModels: z.array(z.string().uuid()).default([]),
+  allowedVideoModels: z.array(z.string().uuid()).default([]),
   allowedPages: z.array(z.enum(MODULE_NAMES)).default([]),
   maxConcurrent: z.number().int().min(1).max(9999).default(2),
   priority: z.number().int().min(0).max(100).default(0),

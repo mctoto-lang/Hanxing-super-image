@@ -5,6 +5,7 @@ import { db } from "@/db/client"
 import {
   chatApiConfigs,
   models,
+  videoModels,
   permissionGroups,
   users,
   type ModuleName,
@@ -16,6 +17,7 @@ import {
 import { permissionGroupSchema } from "@/server/schemas/admin"
 import { moveGroupMembersSchema } from "@/server/schemas/admin"
 import { revalidatePath } from "next/cache"
+import { enterpriseVideoModelCondition } from "@/server/services/video-models"
 
 /**
  * 权限组管理 Server Actions（手册 M2、D21）
@@ -47,6 +49,7 @@ export async function listGroupsAction(opts: ListPageParams = {}) {
         description: permissionGroups.description,
         allowedModels: permissionGroups.allowedModels,
         allowedChatModels: permissionGroups.allowedChatModels,
+        allowedVideoModels: permissionGroups.allowedVideoModels,
         allowedPages: permissionGroups.allowedPages,
         maxConcurrent: permissionGroups.maxConcurrent,
         priority: permissionGroups.priority,
@@ -156,6 +159,7 @@ async function pruneGroupScope(
   input: {
     allowedModels?: string[]
     allowedChatModels?: string[]
+    allowedVideoModels?: string[]
     allowedPages?: ModuleName[]
   },
 ) {
@@ -164,12 +168,17 @@ async function pruneGroupScope(
     ...(ctx.enterprise?.enabledModules ?? []),
     "settings", // 平台侧强制保留 settings，防御旧数据缺失
   ])
-  const [visibleModelIds, visibleChatIds] = await Promise.all([
+  const [visibleModelIds, visibleChatIds, videoRows] = await Promise.all([
     loadVisibleModelIds(enterpriseId, ctx.enterprise?.visiblePresetModels ?? []),
     loadVisibleChatModelIds(
       enterpriseId,
       ctx.enterprise?.visiblePresetChatModels ?? [],
     ),
+    input.allowedVideoModels?.length
+      ? db.select({ id: videoModels.id }).from(videoModels).where(enterpriseVideoModelCondition(
+        enterpriseId, ctx.enterprise?.visiblePresetVideoModels ?? [],
+      ))
+      : Promise.resolve([]),
   ])
   // 所选全部越权判定：任一白名单有勾选，但全部勾选项均不在企业开通范围
   // （三白名单裁后全空）——此时不走 pruneToScope 的「保留原值」兜底，
@@ -183,15 +192,14 @@ async function pruneGroupScope(
   const validChatModels = (input.allowedChatModels ?? []).filter((id) =>
     visibleChatIds.has(id),
   )
-  const allOutOfScope =
-    (input.allowedPages?.length ?? 0) +
-      (input.allowedModels?.length ?? 0) +
-      (input.allowedChatModels?.length ?? 0) >
-      0 &&
-    validPages.length === 0 &&
-    validModels.length === 0 &&
-    validChatModels.length === 0
+  const visibleVideoIds = new Set(videoRows.map((row) => row.id))
+  const validVideos = input.allowedVideoModels?.filter((id) => visibleVideoIds.has(id))
+  const hasInvalidVideoSelection = !!input.allowedVideoModels?.length && !validVideos?.length
+  const hasSelections = [input.allowedPages, input.allowedModels, input.allowedChatModels].some((ids) => ids?.length)
+  const allOutOfScope = hasInvalidVideoSelection || (hasSelections &&
+    !validPages.length && !validModels.length && !validChatModels.length && !validVideos?.length)
   return {
+    ...(validVideos ? { allowedVideoModels: validVideos } : {}),
     ...(input.allowedModels
       ? { allowedModels: pruneToScope(input.allowedModels, visibleModelIds) }
       : {}),
@@ -216,6 +224,7 @@ export async function createGroupAction(input: {
   description?: string
   allowedModels?: string[]
   allowedChatModels?: string[]
+  allowedVideoModels?: string[]
   allowedPages?: string[]
   maxConcurrent?: number
   priority?: number
@@ -245,6 +254,7 @@ export async function createGroupAction(input: {
       description: d.description ?? null,
       allowedModels: scoped.allowedModels ?? [],
       allowedChatModels: scoped.allowedChatModels ?? [],
+      allowedVideoModels: scoped.allowedVideoModels ?? [],
       allowedPages: scoped.allowedPages ?? [],
       maxConcurrent: d.maxConcurrent,
       priority: d.priority,
@@ -264,6 +274,7 @@ export async function updateGroupAction(
     description?: string
     allowedModels?: string[]
     allowedChatModels?: string[]
+    allowedVideoModels?: string[]
     allowedPages?: string[]
     maxConcurrent?: number
     priority?: number
@@ -315,6 +326,7 @@ export async function updateGroupAction(
       ...(parsed.data.allowedChatModels
         ? { allowedChatModels: scoped.allowedChatModels ?? parsed.data.allowedChatModels }
         : {}),
+      ...(scoped.allowedVideoModels ? { allowedVideoModels: scoped.allowedVideoModels } : {}),
       ...(parsed.data.allowedPages
         ? { allowedPages: scoped.allowedPages ?? parsed.data.allowedPages }
         : {}),

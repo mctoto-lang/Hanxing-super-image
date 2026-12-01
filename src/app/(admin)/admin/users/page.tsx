@@ -16,12 +16,13 @@ import {
 import {
   TablePagination,
   parsePageParam,
-  parseQueryParam,
 } from "@/components/shared/table-pagination"
 import { TableEmpty } from "@/components/shared/table-empty"
 import { formatDateTime } from "@/lib/datetime"
 import { MemberCreateDialog } from "@/components/admin/member-create-dialog"
-import { MemberSearchInput } from "@/components/admin/member-search-input"
+import Link from "next/link"
+import { MemberFilters } from "@/components/admin/member-filters"
+import { parseMemberFilters } from "@/lib/admin/member-filters"
 import { MemberEditDialog } from "@/components/admin/member-edit-dialog"
 import { RemoveMemberDialog } from "@/components/admin/remove-member-dialog"
 import { AllocateCreditsDialog } from "@/components/admin/allocate-credits-dialog"
@@ -39,17 +40,17 @@ export default async function AdminUsersPage({
   const ctx = await requireEnterpriseAdmin()
   const sp = await searchParams
   const page = parsePageParam(sp)
-  const q = parseQueryParam(sp, "q")
+  const filters = parseMemberFilters(sp)
 
   const [{ items: members, total, pageSize }, groups] = await Promise.all([
-    listMembersAction({ page, pageSize: 20, q }),
+    listMembersAction({ page, pageSize: 20, ...filters }),
     listAllGroups(), // 权限组下拉全量取（分组本身有分页页面；>50 组时翻页拉全量）
   ])
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-end gap-2">
-        <MemberSearchInput defaultValue={q} />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <MemberFilters filters={filters} groups={groups} path="/admin/users" />
         <MemberCreateDialog
           groups={groups.map((g) => ({
             id: g.id,
@@ -75,7 +76,7 @@ export default async function AdminUsersPage({
             </TableHeader>
             <TableBody>
               {members.length === 0 ? (
-                <TableEmpty colSpan={7} noun="成员" filtered={!!q} />
+                <TableEmpty colSpan={7} noun="成员" filtered={Object.values(filters).some(Boolean)} />
               ) : (
                 members.map((m) => {
                   const initials = (m.name || m.username).slice(0, 1).toUpperCase()
@@ -129,6 +130,8 @@ export default async function AdminUsersPage({
                     </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap gap-1">
+                          <Link className="text-xs underline" href={`/admin/stats?userId=${m.id}`}>用量</Link>
+                          <Link className="text-xs underline" href={`/admin/credits?userId=${m.id}`}>流水</Link>
                           <MemberEditDialog
                             member={{
                               id: m.id,
@@ -190,7 +193,7 @@ export default async function AdminUsersPage({
           pageSize={pageSize}
           total={total}
           basePath="/admin/users"
-          query={{ q }}
+          query={filters}
         />
       </Card>
     </div>

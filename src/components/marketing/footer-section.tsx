@@ -1,6 +1,7 @@
 "use client"
 
 import { useEffect, useRef, useState, type ComponentType, type MouseEvent } from "react"
+import { FileBadge } from "lucide-react"
 import Link from "next/link"
 import { cn } from "@/lib/utils"
 
@@ -141,13 +142,24 @@ export default function FooterSection({ logoUrl, onAnchorClick }: FooterSectionP
           <a
             href="#home"
             onClick={onAnchorClick}
-            aria-label="返回首页"
-            className="inline-flex h-[32px] w-[80px] items-center justify-center rounded bg-center bg-cover opacity-90"
+            aria-label="StarChart 瀚星星图首页"
+            className="inline-flex h-8 w-30 rounded bg-contain bg-left bg-no-repeat opacity-90"
             style={{ backgroundImage: `url(${logoUrl})` }}
           />
-          <p className="mt-8 text-sm text-white/60 md:mt-0">
-            © {new Date().getFullYear()} StarChart 瀚星星图. 保留所有权利。
-          </p>
+          <div className="mt-8 space-y-1 md:mt-0">
+            <p className="text-sm text-white/60">
+              © {new Date().getFullYear()} StarChart 瀚星星图. 保留所有权利。
+            </p>
+            <a
+              href="https://beian.miit.gov.cn/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 text-sm text-white/60 transition-colors duration-300 hover:text-white focus-visible:text-white"
+            >
+              <FileBadge aria-hidden="true" className="size-3.5 shrink-0" />
+              网站备案号：粤ICP备2026184482号
+            </a>
+          </div>
         </div>
 
         <div className="mt-10 grid grid-cols-2 gap-8 md:grid-cols-4 xl:col-span-2 xl:mt-0">

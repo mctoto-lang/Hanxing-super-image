@@ -1,3 +1,5 @@
+import type { AmazonListType } from "./amazon-lists"
+import { isSelectionCoverUrl } from "./cover-key"
 import {
   N,
   S,
@@ -30,6 +32,8 @@ export interface ExtrasBase {
   salesCount?: number | null
   sellerName?: string | null
   sourceUrl?: string | null
+  taskType?: string | null
+  amazonListType?: AmazonListType | null
 }
 
 function nonNull<T>(v: T | null | undefined): v is T {
@@ -59,6 +63,7 @@ export interface AmazonExtras {
   searchPosition: number | null
   /** 榜单名次 */
   listPosition: number | null
+  listType: AmazonListType | null
   listCategory: string | null
   /** "3K+ bought in past month" */
   monthlyPurchases: string | null
@@ -83,10 +88,32 @@ export interface AmazonExtras {
 /** 规格属性里与其它区块重复的噪音键 */
 const AMAZON_NOISY_ATTR = new Set(["Best Sellers Rank", "Customer Reviews", "ASIN"])
 
+function amazonListTypeFromUrl(url: string | null): AmazonListType | null {
+  if (!url) return null
+  try {
+    const parts = new URL(url, "https://www.amazon.com").pathname.toLowerCase().split("/")
+    if (parts.includes("new-releases") || parts.includes("newreleases")) return "new-releases"
+    if (parts.includes("bestsellers") || parts.includes("zgbs")) return "bestsellers"
+  } catch {
+    return null
+  }
+  return null
+}
+
 function amazonExtras(raw: Row, base: ExtrasBase): AmazonExtras {
   const ranks = arr(raw.bestsellerRanks).length > 0 ? arr(raw.bestsellerRanks) : arr(raw.bestSellersRank)
   const listPage = obj(raw.bestsellerPageData)
   const searchPage = obj(raw.categoryPageData)
+  const listTitle = S(listPage, "categoryFullName") ?? S(raw, "categoryFullName") ?? ""
+  const listType =
+    amazonListTypeFromUrl(S(listPage, "categoryUrl")) ??
+    amazonListTypeFromUrl(S(raw, "categoryUrl")) ??
+    base.amazonListType ??
+    (/^(hot )?new releases\b/i.test(listTitle) ? "new-releases"
+      : /^best sellers\b/i.test(listTitle) ? "bestsellers" : null)
+  // 纯榜单行的 position 在顶层，搜索和监控结果的同名字段不属于榜单。
+  const listPosition = N(listPage, "position") ??
+    (listType != null || base.taskType === "discover" ? N(raw, "position") : null)
   const bsrRanks = ranks
     .map((r) => ({ rank: N(r, "rank"), category: S(r, "category") }))
     .filter((r): r is { rank: number; category: string } => r.rank != null && r.category != null)
@@ -115,8 +142,9 @@ function amazonExtras(raw: Row, base: ExtrasBase): AmazonExtras {
     bsrCategory: bsrRanks[0]?.category ?? null,
     bsrRanks: bsrRanks.slice(0, 5),
     searchPosition: N(searchPage, "productPosition") ?? N(raw, "positionOverall"),
-    listPosition: N(listPage, "position"),
-    listCategory: S(listPage, "categoryFullName", "categoryName"),
+    listPosition,
+    listType,
+    listCategory: S(listPage, "categoryFullName", "categoryName") ?? S(raw, "categoryFullName", "categoryName"),
     monthlyPurchases: S(raw, "monthlyPurchaseVolume", "purchaseVolumeText"),
     features: strArray(raw.features) ?? [],
     attributes: attributes.map(([k, v]) => [k, v] as [string, string]),
@@ -652,14 +680,15 @@ export function resolveVideo(
     case "x": {
       const media = extras.x?.media ?? []
       const video = media.find((m) => m.type !== "photo")
-      return direct(item.videos?.[0] ?? video?.url ?? null, video?.thumb ?? poster, video?.durationSec ?? null)
+      return direct(item.videos?.[0] ?? video?.url ?? null,
+        isSelectionCoverUrl(poster) ? poster : video?.thumb ?? poster, video?.durationSec ?? null)
     }
     case "instagram":
       return direct(extras.instagram?.videoUrl ?? item.videos?.[0] ?? null, poster, extras.instagram?.durationSec ?? null)
     case "pinterest":
       return direct(
         extras.pinterest?.videoUrl ?? item.videos?.[0] ?? null,
-        extras.pinterest?.videoThumb ?? poster,
+        isSelectionCoverUrl(poster) ? poster : extras.pinterest?.videoThumb ?? poster,
         extras.pinterest?.durationSec ?? null,
       )
     case "temu":

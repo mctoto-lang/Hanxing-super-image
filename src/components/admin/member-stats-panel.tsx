@@ -37,13 +37,15 @@ import {
 } from "@/components/ui/chart"
 import { HistoryDateRangePicker } from "@/components/product-v2/history-date-range-picker"
 import { cn } from "@/lib/utils"
-import { getUsageBreakdownAction } from "@/server/actions/admin-stats"
+import { getPlatformUsageBreakdownAction, getUsageBreakdownAction } from "@/server/actions/admin-stats"
+import { UsageMemberPicker } from "./usage-member-picker"
 import type {
   KpiPeriodStats,
   MemberUsageStats,
   ModelStat,
   ModuleStat,
   UsageBreakdown,
+  UsageMember,
 } from "@/server/services/member-stats-service"
 
 /**
@@ -68,11 +70,9 @@ const MODULE_COLORS = [
   "#06b6d4", // 青 —— 样机渲染
 ]
 
-/** 积分数值展示（最多 1 位小数，千分位） */
+/** 对话按百分之一积分计费，保留统计精度。 */
 function fmtCredits(n: number): string {
-  return (Math.round(n * 10) / 10).toLocaleString("zh-CN", {
-    maximumFractionDigits: 1,
-  })
+  return n.toLocaleString("zh-CN", { maximumFractionDigits: 2 })
 }
 
 function ChartEmpty({ text }: { text: string }) {
@@ -87,9 +87,11 @@ function ChartEmpty({ text }: { text: string }) {
 function ModulePieTooltip({
   active,
   payload,
+  total,
 }: {
   active?: boolean
   payload?: Array<{ payload: ModuleStat }>
+  total: number
 }) {
   if (!active || !payload?.length) return null
   const d = payload[0]!.payload
@@ -97,7 +99,7 @@ function ModulePieTooltip({
     <div className="min-w-48 rounded-lg border bg-popover p-3 text-popover-foreground shadow-md">
       <p className="text-sm font-medium">{d.label}</p>
       <p className="mt-1 text-xs text-muted-foreground">
-        消耗 <span className="font-medium text-foreground">{fmtCredits(d.credits)}</span> 积分
+        消耗 <span className="font-medium text-foreground">{fmtCredits(d.credits)}</span> 积分 · 占 {total ? (d.credits / total * 100).toFixed(1) : 0}%
       </p>
       {d.topUsers.length > 0 ? (
         <div className="mt-2 space-y-1">
@@ -120,9 +122,11 @@ function ModulePieTooltip({
 function ModelPieTooltip({
   active,
   payload,
+  total,
 }: {
   active?: boolean
   payload?: Array<{ payload: ModelStat }>
+  total: number
 }) {
   if (!active || !payload?.length) return null
   const d = payload[0]!.payload
@@ -131,7 +135,7 @@ function ModelPieTooltip({
       <p className="text-sm font-medium">{d.label}</p>
       <p className="mt-1 text-muted-foreground">
         消耗 <span className="font-medium text-foreground">{fmtCredits(d.credits)}</span> 积分 ·
-        调用 <span className="font-medium text-foreground">{d.calls.toLocaleString("zh-CN")}</span> 次
+        占 {total ? (d.credits / total * 100).toFixed(1) : 0}% · 调用 <span className="font-medium text-foreground">{d.calls.toLocaleString("zh-CN")}</span> 次
       </p>
     </div>
   )
@@ -255,29 +259,43 @@ type TrendRange = (typeof TREND_RANGES)[number]["value"]
  * 明细卡（模块 / 模型 / 成员）共用逻辑：独立日期范围 + 范围变化时
  * 拉取明细。初始数据为服务端渲染的近 30 天窗口。
  */
-function useBreakdownCard(initial: UsageBreakdown, defaultRange: DateRange) {
+function useBreakdownCard(initial: UsageBreakdown, defaultRange: DateRange, platformEnterpriseId?: string, initialMember: UsageMember | null = null) {
   const [range, setRange] = React.useState<DateRange | undefined>(defaultRange)
   const [breakdown, setBreakdown] = React.useState(initial)
+  const [member, setMember] = React.useState(initialMember)
   const [pending, setPending] = React.useState(false)
-  const handleRangeChange = React.useCallback(
-    (next: DateRange | undefined) => {
-      setRange(next)
+  const requestNumber = React.useRef(0)
+  const reload = React.useCallback(
+    (next: DateRange | undefined, selected: UsageMember | null) => {
+      const request = ++requestNumber.current
+      setBreakdown({ modules: [], models: [], topUsers: [] })
+      setPending(false)
       if (!next?.from || !next.to) return
       const from = format(next.from, "yyyy-MM-dd")
       const to = format(next.to, "yyyy-MM-dd")
       if (from > to) return
       setPending(true)
-      getUsageBreakdownAction({ from, to })
-        .then(setBreakdown)
-        .catch(() => toast.error("消耗明细加载失败，请重试"))
-        .finally(() => setPending(false))
+      const input = { from, to, userId: selected?.id }
+      const action = platformEnterpriseId ? getPlatformUsageBreakdownAction(platformEnterpriseId, input) : getUsageBreakdownAction(input)
+      action.then((data) => { if (request === requestNumber.current) setBreakdown(data) })
+        .catch(() => { if (request === requestNumber.current) toast.error("消耗明细加载失败，请重试") })
+        .finally(() => { if (request === requestNumber.current) setPending(false) })
     },
-    [],
+    [platformEnterpriseId],
   )
-  return { range, handleRangeChange, breakdown, pending }
+  return {
+    range, member, breakdown, pending,
+    handleRangeChange(next: DateRange | undefined) { setRange(next); reload(next, member) },
+    handleMemberChange(next: UsageMember | null) { setMember(next); reload(range, next) },
+  }
 }
 
-export function MemberStatsPanel({ data }: { data: MemberUsageStats }) {
+export function MemberStatsPanel({ data, platformEnterpriseId, initialMember, initialBreakdown }: {
+  data: MemberUsageStats
+  platformEnterpriseId?: string
+  initialMember?: UsageMember
+  initialBreakdown?: UsageBreakdown
+}) {
   const cur = data.monthKpi
   const prev = data.prevMonthKpi
   const curRate = successRate(cur)
@@ -287,6 +305,8 @@ export function MemberStatsPanel({ data }: { data: MemberUsageStats }) {
   const trendConfig = {
     imageCredits: { label: "AI 生图", color: "var(--chart-2)" },
     chatCredits: { label: "AI 对话", color: "var(--chart-1)" },
+    videoCredits: { label: "视频生成", color: "var(--chart-3)" },
+    selectionCredits: { label: "选品工具", color: "var(--chart-4)" },
   } satisfies ChartConfig
 
   const [trendRange, setTrendRange] = React.useState<TrendRange>("30d")
@@ -294,12 +314,10 @@ export function MemberStatsPanel({ data }: { data: MemberUsageStats }) {
     TREND_RANGES.find((r) => r.value === trendRange) ?? TREND_RANGES[1]!
   const trendData = data.trend.slice(-activeRange.days)
   const rangeTotal = trendData.reduce(
-    (sum, d) => sum + d.imageCredits + d.chatCredits,
+    (sum, d) => sum + d.imageCredits + d.chatCredits + d.videoCredits + d.selectionCredits,
     0,
   )
-  const trendHasData = data.trend.some(
-    (d) => d.imageCredits > 0 || d.chatCredits > 0,
-  )
+  const trendHasData = rangeTotal > 0
 
   // 明细卡默认范围：近 30 天（由服务端 90 天趋势日键推导，与初始数据窗口一致）
   const defaultBreakdownRange = React.useMemo<DateRange>(() => {
@@ -312,9 +330,9 @@ export function MemberStatsPanel({ data }: { data: MemberUsageStats }) {
     }
   }, [data.trend])
 
-  const moduleCard = useBreakdownCard(data.breakdown, defaultBreakdownRange)
-  const modelCard = useBreakdownCard(data.breakdown, defaultBreakdownRange)
-  const rankCard = useBreakdownCard(data.breakdown, defaultBreakdownRange)
+  const moduleCard = useBreakdownCard(initialBreakdown ?? data.breakdown, defaultBreakdownRange, platformEnterpriseId, initialMember)
+  const modelCard = useBreakdownCard(initialBreakdown ?? data.breakdown, defaultBreakdownRange, platformEnterpriseId, initialMember)
+  const rankCard = useBreakdownCard(data.breakdown, defaultBreakdownRange, platformEnterpriseId)
 
   const modules = moduleCard.breakdown.modules
   const pieTotal = modules.reduce((sum, m) => sum + m.credits, 0)
@@ -414,10 +432,10 @@ export function MemberStatsPanel({ data }: { data: MemberUsageStats }) {
               formatValue={(n) => `${fmtCredits(n)} 积分`}
             />
           }
-          description="生图 + AI 对话"
+          description="按创建日归集；视频和选品只计已结算积分"
         />
         <MetricCard
-          title="成功率"
+          title="生图与对话成功率"
           value={curRate === null ? "—" : curRate.toFixed(1)}
           unit={curRate === null ? undefined : "%"}
           badge={
@@ -499,10 +517,13 @@ export function MemberStatsPanel({ data }: { data: MemberUsageStats }) {
                   fill="var(--color-chatCredits)"
                   fillOpacity={0.4}
                 />
+                {(["videoCredits", "selectionCredits"] as const).map((key) => (
+                  <Area key={key} dataKey={key} type="monotone" stroke={`var(--color-${key})`} fill={`var(--color-${key})`} fillOpacity={0.25} />
+                ))}
               </AreaChart>
             </ChartContainer>
           ) : (
-            <ChartEmpty text="近 90 天暂无消耗" />
+            <ChartEmpty text={`近 ${activeRange.days} 天暂无消耗`} />
           )}
         </CardContent>
       </Card>
@@ -512,8 +533,9 @@ export function MemberStatsPanel({ data }: { data: MemberUsageStats }) {
         <Card>
           <CardHeader>
             <CardTitle className="text-base">模块消耗占比</CardTitle>
-            <CardDescription>悬浮查看各模块消耗 Top5 成员</CardDescription>
-            <CardAction>
+            <CardDescription>所选范围净消费 {fmtCredits(pieTotal)} 积分</CardDescription>
+            <CardAction className="flex flex-wrap justify-end gap-1">
+              <UsageMemberPicker platformEnterpriseId={platformEnterpriseId} value={moduleCard.member} onChange={moduleCard.handleMemberChange} />
               <HistoryDateRangePicker
                 size="sm"
                 value={moduleCard.range}
@@ -530,7 +552,7 @@ export function MemberStatsPanel({ data }: { data: MemberUsageStats }) {
             {pieTotal > 0 ? (
               <ChartContainer config={pieConfig} className="mx-auto h-[240px] w-full">
                 <PieChart>
-                  <ChartTooltip content={<ModulePieTooltip />} />
+                  <ChartTooltip content={<ModulePieTooltip total={pieTotal} />} />
                   <Pie
                     data={modules}
                     dataKey="credits"
@@ -548,7 +570,7 @@ export function MemberStatsPanel({ data }: { data: MemberUsageStats }) {
                 </PieChart>
               </ChartContainer>
             ) : (
-              <ChartEmpty text="该时间范围暂无消耗" />
+              <ChartEmpty text={moduleCard.pending ? "正在加载…" : "所选成员与日期暂无消耗"} />
             )}
           </CardContent>
         </Card>
@@ -556,8 +578,9 @@ export function MemberStatsPanel({ data }: { data: MemberUsageStats }) {
         <Card>
           <CardHeader>
             <CardTitle className="text-base">模型消耗占比</CardTitle>
-            <CardDescription>按 AI 模型统计生图与对话消耗</CardDescription>
-            <CardAction>
+            <CardDescription>可归属模型的消费共 {fmtCredits(modelPieTotal)} 积分</CardDescription>
+            <CardAction className="flex flex-wrap justify-end gap-1">
+              <UsageMemberPicker platformEnterpriseId={platformEnterpriseId} value={modelCard.member} onChange={modelCard.handleMemberChange} />
               <HistoryDateRangePicker
                 size="sm"
                 value={modelCard.range}
@@ -577,7 +600,7 @@ export function MemberStatsPanel({ data }: { data: MemberUsageStats }) {
                 className="mx-auto h-[240px] w-full"
               >
                 <PieChart>
-                  <ChartTooltip content={<ModelPieTooltip />} />
+                  <ChartTooltip content={<ModelPieTooltip total={modelPieTotal} />} />
                   <Pie
                     data={modelSlices}
                     dataKey="credits"
@@ -598,7 +621,7 @@ export function MemberStatsPanel({ data }: { data: MemberUsageStats }) {
                 </PieChart>
               </ChartContainer>
             ) : (
-              <ChartEmpty text="该时间范围暂无模型调用" />
+              <ChartEmpty text={modelCard.pending ? "正在加载…" : "所选成员与日期暂无模型消耗"} />
             )}
           </CardContent>
         </Card>

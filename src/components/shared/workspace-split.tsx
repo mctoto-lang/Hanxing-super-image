@@ -1,6 +1,7 @@
 "use client"
 
 import * as React from "react"
+import { useHydrated } from "@/hooks/use-hydrated"
 import { PanelLeft } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
@@ -30,6 +31,7 @@ export function WorkspaceSplit({
   /** 右侧主内容 */
   children: React.ReactNode
 }) {
+  const ready = useHydrated()
   const [open, setOpen] = React.useState(false)
 
   return (
@@ -43,7 +45,7 @@ export function WorkspaceSplit({
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <div className="flex h-11 shrink-0 items-center gap-1.5 border-b px-2 md:hidden">
           <Sheet open={open} onOpenChange={setOpen}>
-            <SheetTrigger
+            <SheetTrigger disabled={!ready}
               render={
                 <Button
                   variant="ghost"

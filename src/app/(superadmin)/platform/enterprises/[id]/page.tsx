@@ -1,5 +1,6 @@
 import Link from "next/link"
 import { notFound } from "next/navigation"
+import { z } from "zod"
 import { ArrowLeft, Building2 } from "lucide-react"
 import { requireSuperAdmin } from "@/lib/auth/session"
 import {
@@ -11,6 +12,17 @@ import {
 import { listSubscriptionPlansAction } from "@/server/actions/platform-plans"
 import { listPresetModelsAction } from "@/server/actions/platform-models"
 import { listPresetChatModelsAction } from "@/server/actions/platform-chat-models"
+import { listVideoModelsForAdmin } from "@/server/actions/video-models"
+import { getEnterpriseOperations } from "@/server/services/enterprise-operations"
+import { getMemberUsageStats, findUsageMembers, getUsageBreakdown } from "@/server/services/member-stats-service"
+import { MemberStatsPanel } from "@/components/admin/member-stats-panel"
+import { MemberFilters } from "@/components/admin/member-filters"
+import { parseMemberFilters } from "@/lib/admin/member-filters"
+import { VideoActivityTable } from "@/components/admin/video-activity-table"
+import { VideoBillDetails } from "@/components/admin/video-bill-details"
+import { CREDIT_MODULE_OPTIONS, MODULE_LABELS } from "@/lib/admin/table-filters"
+import { creditTxTypeEnum } from "@/db/schema"
+import { Input } from "@/components/ui/input"
 import {
   Card,
   CardAction,
@@ -33,6 +45,7 @@ import {
 import {
   TablePagination,
   parsePageParam,
+  parseQueryParam,
 } from "@/components/shared/table-pagination"
 import { TableEmpty } from "@/components/shared/table-empty"
 import { StatCard } from "@/components/shared/stat-card"
@@ -66,6 +79,8 @@ const TX_TYPE_LABELS: Record<string, string> = {
   selection_deduct: "选品扣费",
   selection_refund: "选品退还",
   plan_grant: "套餐发放",
+  video_deduct: "视频预扣",
+  video_refund: "视频退还",
 }
 
 export default async function EnterpriseDetailPage({
@@ -79,29 +94,54 @@ export default async function EnterpriseDetailPage({
   const { id } = await params
   const sp = await searchParams
   const page = parsePageParam(sp)
+  const basePath = `/platform/enterprises/${id}`
+  const tab = ["members", "usage", "config"].find((t) => t === sp.tab) ?? "overview"
+  const view = ["ledger", "video"].find((v) => v === sp.view) ?? "stats"
+  const filters = parseMemberFilters(sp)
+  const from = parseQueryParam(sp, "from")
+  const to = parseQueryParam(sp, "to")
+  const moduleFilter = parseQueryParam(sp, "module")
+  const type = creditTxTypeEnum.enumValues.find((k) => k === sp.type)
+  const userId = parseQueryParam(sp, "userId")
+  if (userId && !z.uuid().safeParse(userId).success) notFound()
 
   const detail = await getEnterpriseDetailAction(id)
   if (!detail) notFound()
 
   const [
     { items: members, total: memberTotal, pageSize: memberPageSize },
-    { items: transactions },
+    { items: transactions, total: txTotal, netConsumption },
     { items: groups },
     { items: presetModels, total: presetTotal },
     { items: presetChatModels },
     { items: plans },
+    presetVideoModels,
+    ops,
+    stats,
+    selectedMember,
   ] = await Promise.all([
-    listEnterpriseMembersAction({ enterpriseId: id, page, pageSize: 20 }),
-    listEnterpriseTransactionsAction({ enterpriseId: id, pageSize: 10 }),
-    listEnterpriseGroupsAction(id),
-    listPresetModelsAction({ pageSize: 100 }),
-    listPresetChatModelsAction({ pageSize: 100 }),
-    listSubscriptionPlansAction(),
+    tab === "members" ? listEnterpriseMembersAction({ enterpriseId: id, page, pageSize: 20, ...filters }) : { items: [], total: 0, pageSize: 20 },
+    tab === "usage" && view === "ledger" ? listEnterpriseTransactionsAction({ enterpriseId: id, page, pageSize: 20, type, q: filters.q, module: moduleFilter, from, to, userId: userId || undefined }) : { items: [], total: 0, netConsumption: 0 },
+    tab === "members" ? listEnterpriseGroupsAction(id) : { items: [] },
+    tab === "config" ? listPresetModelsAction({ pageSize: 100 }) : { items: [], total: 0 },
+    tab === "config" ? listPresetChatModelsAction({ pageSize: 100 }) : { items: [] },
+    tab === "config" ? listSubscriptionPlansAction() : { items: [] },
+    tab === "config" ? listVideoModelsForAdmin("platform") : [],
+    tab === "overview" ? getEnterpriseOperations(id) : null,
+    tab === "usage" && view === "stats" ? getMemberUsageStats(id) : null,
+    userId ? findUsageMembers(id, { id: userId }).then((rows) => rows[0]) : undefined,
   ])
+  if (userId && !selectedMember) notFound()
+  const initialBreakdown = selectedMember && stats
+    ? await getUsageBreakdown(id, stats.trend.at(-30)!.day, stats.trend.at(-1)!.day, selectedMember.id) : undefined
 
   const suspended = detail.status !== "active"
   const visible = (detail.visiblePresetModels as string[]) ?? []
   const visibleChat = (detail.visiblePresetChatModels as string[]) ?? []
+  const visibleVideo = detail.visiblePresetVideoModels ?? []
+  const allowedVideoNames = presetVideoModels
+    .filter((m) => m.isActive && (!visibleVideo.length || visibleVideo.includes(m.id)))
+    .map((m) => m.displayName || m.name)
 
   // 可分配套餐 = 启用中套餐 + 当前套餐（可能已停用，仅供续期）
   const assignablePlans = plans
@@ -204,8 +244,13 @@ export default async function EnterpriseDetailPage({
         </div>
       </div>
 
-      {/* 概要区 */}
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+      <nav aria-label="企业详情" className="flex flex-wrap gap-1 border-b pb-2">
+        {Object.entries({ overview: "概览", members: "成员", usage: "用量与流水", config: "配置" }).map(([key, label]) => (
+          <Button key={key} variant={tab === key ? "secondary" : "ghost"} size="sm" nativeButton={false}
+            render={<Link href={`${basePath}?tab=${key}`} aria-current={tab === key ? "page" : undefined} />}>{label}</Button>
+        ))}
+      </nav>
+      {tab === "overview" && ops && <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard label="积分余额" variant="compact">
           {detail.creditsBalance.toLocaleString("zh-CN")}
         </StatCard>
@@ -227,19 +272,23 @@ export default async function EnterpriseDetailPage({
             </p>
           ) : null}
         </StatCard>
-        <StatCard label="成员数" variant="compact">
-          {detail.memberCount}
+        <StatCard label="成员 / 套餐席位" variant="compact">
+          {detail.memberCount} / {detail.planMaxMembers ?? "不限"}
         </StatCard>
         <StatCard label="累计生图任务" variant="compact">
           {detail.taskCount}
         </StatCard>
-        <StatCard label="并发（生图/对话）" variant="compact">
-          {detail.maxConcurrent} / {detail.chatMaxConcurrent}
+        <StatCard label="并发（生图 / 对话 / 视频）" variant="compact">
+          {detail.maxConcurrent} / {detail.chatMaxConcurrent} / {detail.videoMaxConcurrent}
         </StatCard>
-      </div>
+        <StatCard label="成员剩余配额合计" variant="compact">{ops.memberBalance.toLocaleString("zh-CN")}</StatCard>
+        <StatCard label="近 30 天净消费" variant="compact">{ops.usage.toLocaleString("zh-CN")}</StatCard>
+        <StatCard label="累计视频任务" variant="compact"><Link className="underline" href={`${basePath}?tab=usage&view=video`}>{detail.videoCount}</Link>
+          <div className="text-xs font-normal text-muted-foreground">进行中 {ops.running} · 待核对 {ops.uncertain} · 失败 {ops.failed}</div></StatCard>
+      </div>}
 
       {/* 成员管理区 */}
-      <Card>
+      {tab === "members" && <Card>
         <CardHeader>
           <CardTitle className="text-base">成员（{memberTotal}）</CardTitle>
           <CardDescription>
@@ -253,7 +302,8 @@ export default async function EnterpriseDetailPage({
             />
           </CardAction>
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-3">
+          <MemberFilters path={basePath} tab="members" filters={filters} groups={groups} />
           <Table>
             <TableHeader>
               <TableRow>
@@ -263,11 +313,12 @@ export default async function EnterpriseDetailPage({
                 <TableHead>个人配额</TableHead>
                 <TableHead>状态</TableHead>
                 <TableHead>最近登录</TableHead>
+                <TableHead>查看</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {members.length === 0 ? (
-                <TableEmpty colSpan={6} noun="成员" />
+                <TableEmpty colSpan={7} noun="成员" filtered={Object.values(filters).some(Boolean)} />
               ) : null}
               {members.map((m) => {
                 const initials = (m.name || m.username)
@@ -321,6 +372,10 @@ export default async function EnterpriseDetailPage({
                     <TableCell className="text-xs text-muted-foreground">
                       {formatDateTime(m.lastLoginAt)}
                     </TableCell>
+                    <TableCell><div className="flex gap-2 text-xs underline">
+                      <Link href={`${basePath}?tab=usage&userId=${m.id}`}>用量</Link>
+                      <Link href={`${basePath}?tab=usage&view=ledger&userId=${m.id}`}>流水</Link>
+                    </div></TableCell>
                   </TableRow>
                 )
               })}
@@ -332,14 +387,25 @@ export default async function EnterpriseDetailPage({
           pageSize={memberPageSize}
           total={memberTotal}
           basePath={`/platform/enterprises/${detail.id}`}
+          query={{ tab, ...filters }}
         />
-      </Card>
+      </Card>}
 
       {/* 积分流水区 */}
-      <Card>
+      {tab === "usage" && <nav className="flex flex-wrap items-center gap-1" aria-label="用量与流水视图">
+        {Object.entries({ stats: "消耗分析", ledger: "积分流水", video: "视频任务与账单" }).map(([key, label]) => (
+          <Button key={key} variant={view === key ? "secondary" : "outline"} size="sm" nativeButton={false}
+            render={<Link href={`${basePath}?tab=usage&view=${key}${userId ? `&userId=${userId}` : ""}`} />}>{label}</Button>
+        ))}
+        {selectedMember && <Link className="text-sm underline" href={`${basePath}?tab=usage&view=${view}`}>{selectedMember.username} · 查看全企业</Link>}
+      </nav>}
+      {stats && <MemberStatsPanel key={userId || "all"} data={stats} platformEnterpriseId={id} initialMember={selectedMember} initialBreakdown={initialBreakdown} />}
+      {tab === "usage" && view === "video" && <VideoActivityTable enterpriseId={id} page={page} basePath={basePath}
+        query={{ tab, view, userId }} userId={userId || undefined} />}
+      {tab === "usage" && view === "ledger" && <Card>
         <CardHeader>
           <CardTitle className="text-base">积分流水</CardTitle>
-          <CardDescription>最新 {transactions.length} 条变动记录</CardDescription>
+          <CardDescription>筛选范围共 {txTotal} 条，净扣款 {netConsumption.toLocaleString("zh-CN")} 积分（已减退款）</CardDescription>
           <CardAction>
             <RechargeDialog
               enterpriseId={detail.id}
@@ -347,7 +413,21 @@ export default async function EnterpriseDetailPage({
             />
           </CardAction>
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-3">
+          <form className="flex flex-wrap items-center gap-2" action={basePath}>
+            <input type="hidden" name="tab" value="usage" /><input type="hidden" name="view" value="ledger" />
+            {userId && <input type="hidden" name="userId" value={userId} />}
+            <Input aria-label="成员关键词" className="w-40" name="q" defaultValue={filters.q} placeholder="成员昵称或账号" />
+            <select aria-label="流水类型" name="type" defaultValue={type} className="h-8 rounded border bg-background px-2 text-sm">
+              <option value="">全部类型</option>{Object.entries(TX_TYPE_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+            </select>
+            <select aria-label="流水模块" name="module" defaultValue={moduleFilter} className="h-8 rounded border bg-background px-2 text-sm">
+              <option value="">全部模块</option>{CREDIT_MODULE_OPTIONS.map((k) => <option key={k} value={k}>{MODULE_LABELS[k]}</option>)}
+            </select>
+            <Input aria-label="开始日期" className="w-auto" type="date" name="from" defaultValue={from} />
+            <Input aria-label="结束日期" className="w-auto" type="date" name="to" defaultValue={to} />
+            <Button variant="outline" type="submit">筛选</Button>
+          </form>
           <Table>
             <TableHeader>
               <TableRow>
@@ -385,18 +465,20 @@ export default async function EnterpriseDetailPage({
                     {t.balanceAfter.toLocaleString("zh-CN")}
                   </TableCell>
                   <TableCell className="text-sm">{t.userName ?? "—"}</TableCell>
-                  <TableCell className="max-w-64 truncate text-xs text-muted-foreground">
-                    {t.remark ?? "—"}
+                  <TableCell className="max-w-64 whitespace-normal text-xs text-muted-foreground">
+                    <p className="line-clamp-2">{t.remark ?? "—"}</p>
+                    {t.videoBill && <VideoBillDetails bill={t.videoBill} />}
                   </TableCell>
                 </TableRow>
               ))}
             </TableBody>
           </Table>
         </CardContent>
-      </Card>
+        <TablePagination page={page} pageSize={20} total={txTotal} basePath={basePath} query={{ tab, view, type, q: filters.q, from, to, module: moduleFilter, userId }} />
+      </Card>}
 
       {/* 配置区：列表行原有 7 个弹窗全部集中于此 */}
-      <Card>
+      {tab === "config" && <Card>
         <CardHeader>
           <CardTitle className="text-base">企业配置</CardTitle>
           <CardDescription>
@@ -420,6 +502,7 @@ export default async function EnterpriseDetailPage({
               enterpriseName={detail.name}
               maxConcurrent={detail.maxConcurrent}
               chatMaxConcurrent={detail.chatMaxConcurrent}
+              videoMaxConcurrent={detail.videoMaxConcurrent}
             />
             <ModulesDialog
               enterpriseId={detail.id}
@@ -446,14 +529,18 @@ export default async function EnterpriseDetailPage({
               presetModels={presetModels}
               visiblePresetChatModels={visibleChat}
               presetChatModels={presetChatModels}
+              visiblePresetVideoModels={detail.visiblePresetVideoModels ?? []}
+              presetVideoModels={presetVideoModels.map((m) => ({ id: m.id, name: m.name, displayName: m.displayName || m.name }))}
             />
           </div>
-          <p className="mt-3 text-xs text-muted-foreground">
-            模块开关含 TEMU 总开关与页面级子权限；样机 / TEMU 凭证均加密存储。
-            当前预置生图模型可见 {visible.length > 0 ? `${visible.length}/${presetTotal}` : `全部 ${presetTotal}`}
-          </p>
+          <dl className="mt-4 grid gap-3 rounded-lg border bg-muted/20 p-3 text-sm sm:grid-cols-2">
+            <div><dt className="text-muted-foreground">视频生成模块</dt><dd>{detail.enabledModules.includes("video") ? "已开通" : "未开通"} · 并发 {detail.videoMaxConcurrent}</dd></div>
+            <div><dt className="text-muted-foreground">企业自配置模型</dt><dd>{detail.allowCustomModels ? "允许" : "关闭"}</dd></div>
+            <div><dt className="text-muted-foreground">预置生图模型可见范围</dt><dd>{visible.length > 0 ? `${visible.length}/${presetTotal}` : `全部 ${presetTotal}`}</dd></div>
+            <div><dt className="text-muted-foreground">授权且启用的平台视频模型</dt><dd>{allowedVideoNames.join("、") || "暂无"}</dd></div>
+          </dl>
         </CardContent>
-      </Card>
+      </Card>}
     </div>
   )
 }

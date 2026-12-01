@@ -5,7 +5,6 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { useRouter } from "next/navigation"
 import { AtSign, Sparkle, X } from "lucide-react"
 import {
-  PromptInput,
   PromptInputBody,
   PromptInputTextarea,
   PromptInputFooter,
@@ -14,7 +13,7 @@ import {
   type PromptInputStatus,
 } from "@/components/ui/ai-chat-input"
 import { MorphingInfinity } from "@/components/ui/morphing-infinity"
-import { BeamWrapper } from "@/components/create/beam-wrapper"
+import { GenerationComposer } from "./generation-composer"
 import { ModelPickerPopover } from "@/components/create/model-picker-popover"
 import { SizePickerPopover } from "@/components/create/size-picker-popover"
 import { CreditsRing } from "@/components/create/credits-ring"
@@ -96,8 +95,6 @@ export function CreatePromptInput({
   // 待确认的模型切换（P0-2：新模型不支持参考图且已有参考图时先确认再清空）
   const [pendingModelId, setPendingModelId] = useState<string | null>(null)
   // 拖拽文件悬停在输入卡上（depth 计数避免经过子元素时闪烁）
-  const [dragOver, setDragOver] = useState(false)
-  const dragDepthRef = useRef(0)
 
   // 任务状态
   const [status, setStatus] = useState<PromptInputStatus>("ready")
@@ -105,8 +102,6 @@ export function CreatePromptInput({
   const [submitting, setSubmitting] = useState(false)
 
   // Border Beam 激活状态（悬停/聚焦/生成中）
-  const [beamHovered, setBeamHovered] = useState(false)
-  const [beamFocused, setBeamFocused] = useState(false)
 
   const fileInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -347,44 +342,6 @@ export function CreatePromptInput({
     void handleFiles(files)
   }
 
-  // 粘贴截图/图片文件（文本粘贴不拦截）
-  function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
-    const files = Array.from(e.clipboardData?.files ?? []).filter((f) =>
-      f.type.startsWith("image/"),
-    )
-    if (files.length === 0) return
-    e.preventDefault()
-    void handleFiles(files)
-  }
-
-  // 拖拽悬停仅对文件类型生效（拖选页面文字不误触发）
-  function dragHasFiles(e: React.DragEvent): boolean {
-    return Array.from(e.dataTransfer?.types ?? []).includes("Files")
-  }
-
-  function handleDragEnter(e: React.DragEvent) {
-    if (!dragHasFiles(e)) return
-    e.preventDefault()
-    dragDepthRef.current += 1
-    setDragOver(true)
-  }
-
-  function handleDragLeave(e: React.DragEvent) {
-    if (!dragHasFiles(e)) return
-    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
-    if (dragDepthRef.current === 0) setDragOver(false)
-  }
-
-  function handleDrop(e: React.DragEvent) {
-    if (!dragHasFiles(e)) return
-    e.preventDefault()
-    dragDepthRef.current = 0
-    setDragOver(false)
-    const files = Array.from(e.dataTransfer.files)
-    if (files.length === 0) return
-    void handleFiles(files)
-  }
-
   function removeReferenceImage(index: number) {
     setReferenceImages((prev) => prev.filter((_, i) => i !== index))
   }
@@ -510,38 +467,11 @@ export function CreatePromptInput({
         ? `参考图已达上限（${maxRef} 张）`
         : "上传参考图"
 
-  const isGenerating = status === "submitted" || status === "streaming"
-  const beamActive = beamHovered || beamFocused || isGenerating
 
   return (
     <>
-    {/* 拖拽上传热区：整个输入卡（含边框光效区域） */}
-    <div
-      onDragEnter={handleDragEnter}
-      onDragOver={(e) => {
-        if (dragHasFiles(e)) e.preventDefault()
-      }}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDrop}
-    >
-    <BeamWrapper
-      active={beamActive}
-      colorVariant="colorful"
-      size="md"
-      borderRadius={24}
-      onMouseEnter={() => setBeamHovered(true)}
-      onMouseLeave={() => setBeamHovered(false)}
-      onFocus={() => setBeamFocused(true)}
-      onBlur={() => setBeamFocused(false)}
-    >
-      <PromptInput
-        onSubmit={handlePromptSubmit}
-        status={status}
-        className={cn(
-          "rounded-3xl transition-shadow",
-          dragOver && "ring-2 ring-primary ring-offset-2 ring-offset-background",
-        )}
-      >
+    <GenerationComposer onFiles={handleFiles} acceptPaste={(file) => file.type.startsWith("image/")}
+      onSubmit={handlePromptSubmit} status={status}>
         {/* 左上方：@ 参考图按钮 + 缩略图（@ 按钮始终渲染，Tooltip 提示状态） */}
         <div className="flex items-center gap-2 px-4 pt-3">
           <TooltipProvider>
@@ -653,7 +583,6 @@ export function CreatePromptInput({
             ref={textareaRef}
             defaultValue={initialText ? initialText.text : (prefill?.text ?? "")}
             onChange={(e) => scheduleDraftSave({ text: e.target.value })}
-            onPaste={handlePaste}
             placeholder={"描述你想生成的图片，可 @ 上传 / 拖拽 / 粘贴参考图"}
             maxLength={4000}
             disabled={submitting}
@@ -715,9 +644,7 @@ export function CreatePromptInput({
             />
           </div>
         </PromptInputFooter>
-      </PromptInput>
-    </BeamWrapper>
-    </div>
+    </GenerationComposer>
 
     {/* P0-2：切换到不支持参考图的模型时确认清空 */}
     <ConfirmDialog

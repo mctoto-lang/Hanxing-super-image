@@ -6,7 +6,6 @@ import { db } from "@/db/client"
 import { selectionTasks } from "@/db/schema"
 import { requireUserContext } from "@/lib/auth/session"
 import { NoPermission } from "@/components/shared/no-permission"
-import { PageHeader } from "@/components/shared/page-header"
 import { TablePagination, parsePageSizeParam } from "@/components/shared/table-pagination"
 import { Button } from "@/components/ui/button"
 import { SelectionActiveTaskBanner } from "@/components/selection/active-task-banner"
@@ -14,7 +13,6 @@ import { PlatformTabs } from "@/components/selection/platform-tabs"
 import { PoolFilterBar } from "@/components/selection/pool-filter-bar"
 import { PoolGrid } from "@/components/selection/pool-grid"
 import { SelectionEmpty } from "@/components/selection/empty-state"
-import { KpiStrip, poolKpiItems } from "@/components/selection/kpi-strip"
 import { platformLabel } from "@/components/selection/labels"
 import { platformView, sortOptionsFor } from "@/lib/selection/platform-views"
 import { isPoolSort } from "@/lib/selection/pool-types"
@@ -24,7 +22,6 @@ import { parseUuid } from "@/lib/selection/ids"
 import {
   getSelectionPoolCountsAction,
   getSelectionPoolMetaAction,
-  getSelectionPoolStatsAction,
   getSelectionResultsPoolAction,
 } from "@/server/actions/selection"
 
@@ -102,7 +99,7 @@ export default async function SelectionDiscoverPage({
     dateTo: filter.dateTo || undefined,
   }
 
-  const [activeTasks, pool, stats, meta, counts] = await Promise.all([
+  const [activeTasks, pool, meta, counts] = await Promise.all([
     db
       .select({
         id: selectionTasks.id,
@@ -124,18 +121,12 @@ export default async function SelectionDiscoverPage({
       .orderBy(desc(selectionTasks.createdAt))
       .limit(5),
     getSelectionResultsPoolAction({ ...actionInput, page, pageSize }),
-    getSelectionPoolStatsAction(actionInput),
     getSelectionPoolMetaAction({ platform }),
     getSelectionPoolCountsAction({ category: "ecommerce" }),
   ])
 
   if (!pool.ok) {
-    return (
-      <div className="space-y-6">
-        <PageHeader title="选品发现" description="各电商平台的抓取数据。" />
-        <p className="text-sm text-destructive">{pool.error}</p>
-      </div>
-    )
+    return <p className="text-sm text-destructive">{pool.error}</p>
   }
 
   const query = poolQuery({ ...filter, sort })
@@ -147,11 +138,6 @@ export default async function SelectionDiscoverPage({
 
   return (
     <div className="space-y-4">
-      <PageHeader
-        title="选品发现"
-        description="各电商平台的抓取数据池：按平台标签独立查看，同款商品去重（取最新），点击卡片查看完整数据；抓取入口在数据任务页。"
-      />
-
       <SelectionActiveTaskBanner initialTasks={activeTasks} />
 
       <PlatformTabs
@@ -165,8 +151,6 @@ export default async function SelectionDiscoverPage({
           抓取 {platformLabel(platform)} 数据
         </Button>
       </PlatformTabs>
-
-      <KpiStrip items={poolKpiItems(platform, stats.ok ? stats.stats : null)} />
 
       <PoolFilterBar
         state={filter}
@@ -207,8 +191,7 @@ export default async function SelectionDiscoverPage({
             basePath={BASE_PATH}
             columns={platformView(platform).columns}
             bookmarkedIds={pool.bookmarkedIds}
-            monitoredUrls={pool.monitoredUrls}
-            monitoredIds={pool.monitoredIds}
+            monitorTargets={pool.monitorTargets}
           />
           <TablePagination
             page={pool.page}

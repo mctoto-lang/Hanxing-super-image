@@ -98,6 +98,6 @@ export const config = {
   // 大文件上传经 proxy 层会克隆缓冲请求体（默认上限 10MB，超出截断导致
   // "Unexpected end of form"），这些路由各自在内部鉴权，无需走 proxy 守卫。
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|api/mockup/psd-upload|api/mockup/font-upload).*)",
+    "/((?!_next/static|_next/image|favicon.ico|api/mockup/psd-upload|api/mockup/font-upload|api/video/media(?:/|$)).*)",
   ],
 }

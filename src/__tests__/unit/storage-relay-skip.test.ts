@@ -41,6 +41,14 @@ const cfg = {
 const ENT = "ent-123"
 const BUCKET_HOST = "hanxing-test.cos.ap-guangzhou.myqcloud.com"
 
+it("通用图片签名与清理跳过视频工作台的私有目录", async () => {
+  const adapter = createCosAdapter(cfg)
+  const urls = [`https://${BUCKET_HOST}/video/${ENT}/member/input/image.jpg`,
+    `https://${BUCKET_HOST}/${cfg.configPrefix}video-templates/example.mp4`]
+  for (const url of urls) expect(await adapter.presignGet!(url)).toBeNull()
+  expect(await adapter.deleteObjects(urls)).toBe(0)
+})
+
 describe("isOwnCosObjectUrl 中转预转存识别", () => {
   it("本桶域名 + key 含本企业段 → 命中", () => {
     expect(

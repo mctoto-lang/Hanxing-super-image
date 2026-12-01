@@ -31,6 +31,7 @@ export interface TaskFilter {
   platform: string
   taskType: string
   q: string
+  trigger?: string
 }
 
 export function buildTaskQuery(
@@ -45,6 +46,7 @@ export function buildTaskQuery(
   if (f.platform) params.set("platform", f.platform)
   if (f.taskType) params.set("type", f.taskType)
   if (f.q) params.set("q", f.q)
+  if (f.trigger) params.set("trigger", f.trigger)
   if (page > 1) params.set("page", String(page))
   const qs = params.toString()
   return qs ? `/selection/tasks?${qs}` : "/selection/tasks"
@@ -54,8 +56,7 @@ export function buildTaskQuery(
 export const TASK_STATUS_TABS = [
   { key: "active", label: "进行中" },
   { key: "completed", label: "已完成" },
-  { key: "failed", label: "失败" },
-  { key: "cancelled", label: "已取消" },
+  { key: "attention", label: "需要处理" },
   { key: "all", label: "全部" },
 ] as const
 export type TaskStatusKey = (typeof TASK_STATUS_TABS)[number]["key"]

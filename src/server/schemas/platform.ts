@@ -20,10 +20,12 @@ export const createEnterpriseSchema = z.object({
   enabledModules: z.array(z.enum(MODULE_NAMES)).optional(),
   maxConcurrent: z.number().int().min(1).max(9999).optional(),
   chatMaxConcurrent: z.number().int().min(1).max(9999).optional(),
+  videoMaxConcurrent: z.number().int().min(1).max(9999).optional(),
   initialCredits: z.number().int().min(0).optional(),
   allowCustomModels: z.boolean().optional(),
   visiblePresetModels: z.array(z.string().uuid()).optional(),
   visiblePresetChatModels: z.array(z.string().uuid()).optional(),
+  visiblePresetVideoModels: z.array(z.string().uuid()).optional(),
   owner: z
     .object({
       username: z.string().min(2).max(50),
@@ -65,6 +67,7 @@ export const updateModulesSchema = z.object({
 /** 企业级并发配置（生图 + 对话，企业管理页设置） */
 export const updateEnterpriseConcurrencySchema = z.object({
   enterpriseId: z.string().uuid("请选择企业"),
+  videoMaxConcurrent: z.number().int().min(1).max(9999).optional(),
   maxConcurrent: z
     .number()
     .int("生图并发必须为整数")
@@ -85,6 +88,7 @@ export const updateEnterpriseModelConfigSchema = z.object({
   visiblePresetModels: z.array(z.string().uuid()),
   /** 空 = 全部预置对话模型可见 */
   visiblePresetChatModels: z.array(z.string().uuid()),
+  visiblePresetVideoModels: z.array(z.string().uuid()).optional(),
 })
 
 /** ISO 时间字符串（客户端 datetime-local → toISOString 后传入） */

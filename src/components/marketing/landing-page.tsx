@@ -11,8 +11,7 @@ import FaqSection from "@/components/marketing/faq-section"
 import TestimonialsSection from "@/components/marketing/testimonials-section"
 import FooterSection from "@/components/marketing/footer-section"
 
-const LOGO_URL =
-  "https://hoirqrkdgbmvpwutwuwj.supabase.co/storage/v1/object/public/assets/assets/febf2421-4a9a-42d6-871d-ff4f9518021c_1600w.png"
+const LOGO_URL = "/starchart-wordmark.webp"
 const BACKGROUND_IMAGE_URL =
   "https://hoirqrkdgbmvpwutwuwj.supabase.co/storage/v1/object/public/assets/assets/0e2dbea0-c0a9-413f-a57b-af279633c0df_3840w.jpg"
 
@@ -149,8 +148,8 @@ export default function LandingPage() {
           <a
             href="#home"
             onClick={handleAnchorClick}
-            aria-label="返回首页"
-            className="inline-flex h-[40px] w-[100px] items-center justify-center rounded bg-center bg-cover"
+            aria-label="StarChart 瀚星星图首页"
+            className="inline-flex h-10 w-36 shrink-0 rounded bg-contain bg-left bg-no-repeat"
             style={{ backgroundImage: `url(${LOGO_URL})` }}
           />
 

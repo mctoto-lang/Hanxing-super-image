@@ -64,6 +64,7 @@ export interface PromptInputProps
   /** streaming 状态下点击停止按钮的回调；提供后才显示停止按钮 */
   onStop?: () => void
   /** 允许空文本提交（纯图消息等场景；onSubmit 自行校验） */
+  resetOnSubmit?: boolean
   allowEmptySubmit?: boolean
 }
 
@@ -77,6 +78,7 @@ export function PromptInput({
   status = "ready",
   onStop,
   allowEmptySubmit = false,
+  resetOnSubmit = true,
   children,
   ...props
 }: PromptInputProps) {
@@ -92,17 +94,13 @@ export function PromptInput({
 
       try {
         const result = onSubmit({ text }, event)
-        if (result instanceof Promise) {
-          await result
-          form.reset()
-        } else {
-          form.reset()
-        }
+        await result
+        if (resetOnSubmit) form.reset()
       } catch {
         // 出错不清空，用户可能想重试
       }
     },
-    [onSubmit, isGenerating, allowEmptySubmit],
+    [onSubmit, isGenerating, allowEmptySubmit, resetOnSubmit],
   )
 
   const handleStop = React.useCallback(

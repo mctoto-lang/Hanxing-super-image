@@ -96,6 +96,7 @@ export const enterpriseCreateFormSchema = z.object({
     .int("初始积分必须为整数")
     .min(0, "初始积分不能为负")
     .max(1_000_000_000, "初始积分超出上限"),
+  videoMaxConcurrent: z.number().int().min(1, "视频并发至少 1").max(9999, "视频并发不能超过 9999"),
   maxConcurrent: z
     .number({ message: "请输入生图并发" })
     .int()
@@ -117,6 +118,7 @@ export const enterpriseCreateFormSchema = z.object({
 
 /** 企业并发（enterprise-concurrency-dialog） */
 export const enterpriseConcurrencyFormSchema = z.object({
+  videoMaxConcurrent: z.number().int().min(1, "视频并发至少 1").max(9999, "视频并发不能超过 9999"),
   maxConcurrent: z.number({ message: "请输入生图并发" })
     .int("生图并发必须为整数")
     .min(1, "生图并发至少 1")

@@ -37,6 +37,9 @@ let storeId = ""
 const cstNoon = (day: string) => new Date(`${day}T12:00:00+08:00`)
 
 beforeAll(async () => {
+  // 固定在月中周三，让昨日、上周末和上月回退样本始终是三个不同的日期。
+  vi.useFakeTimers({ toFake: ["Date"] })
+  vi.setSystemTime(new Date("2026-11-18T12:00:00+08:00"))
   const [ent] = await db
     .insert(enterprises)
     .values({
@@ -105,6 +108,7 @@ beforeAll(async () => {
 }, 60_000)
 
 afterAll(async () => {
+  vi.useRealTimers()
   await db.delete(users).where(eq(users.enterpriseId, entId))
   await db.delete(enterprises).where(eq(enterprises.id, entId))
   vi.unstubAllGlobals()
