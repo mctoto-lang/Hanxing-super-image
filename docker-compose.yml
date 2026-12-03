@@ -10,7 +10,10 @@
 #   1. cp .env.example .env 并修改：
 #      - DATABASE_URL（注意末尾要带 /库名）、REDIS_URL、密钥四项
 #   2. docker compose up -d --build
-#   3. 首次/升级执行迁移：docker compose run --rm migrate
+#   3. 首次建库：docker compose run --rm migrate
+#      已有 COS 生产环境更新：构建 app、worker、migrate；停写备份后运行
+#      docker compose --profile migrate run --rm --no-deps migrate pnpm run release:update
+#      数据库和视频素材校验通过后再启动新版 app、worker，详见 README。
 #   4. 首次种子超管：docker compose run --rm migrate npx tsx src/db/seed.ts
 #
 # 本地开发基础设施（自带 PG/Redis）见 docker-compose.dev.yml

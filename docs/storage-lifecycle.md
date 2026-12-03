@@ -40,6 +40,7 @@
 | `inventory/` | 库存商品档案图 | 永不过期（禁配删除规则） |
 | `video/<企业ID>/<用户ID>/input/`、`output/` | 视频工作台的私有参考素材与生成成片 | 按视频业务单独管理 |
 | `video/templates/` | 平台视频模板的预览和参考 MP4 | 长期保留。播放和导入会回查旧配置前缀下的 `video-templates/` |
+| `video/release-staging/` | 测试 COS 暂存待发布的原片，供生产 COS 复制 | 保留到所有目标环境验收完成；仍需支持新部署的版本应保留可用来源 |
 | `selection-covers/<企业ID>/` | 选品结果的首张封面，文件名使用图片内容的 SHA-256 和实际扩展名 | 长期保留，历史抓取、监控与收藏持续引用 |
 | `image/` | **历史遗留**：旧版本应用的 COS 前缀，当前代码零写入 | 保留不动，不配规则 |
 
@@ -58,6 +59,24 @@ config/_platform/2026/09/74dd...bc.png   ← 平台级配置图（超管上传�
 视频工作台的参考图、音频、视频和生成成片均使用私有对象。应用按所属企业和成员校验读取权限。平台共享模板使用 `video/templates/<原片哈希>.mp4`。运维导入已校验的原片时，可在配置好存储和数据库的环境运行 `pnpm exec tsx --env-file=.env scripts/import-video-templates.ts "<原片目录>"`。导入脚本可重复运行。
 
 选品 worker 在启用 COS 时转存新结果的首张封面。其余图集和视频保留上游地址。相同图片在同一企业复用对象 key。源站失效、格式不符或 COS 写入失败时，worker 在日志中记录 `[selection-cover]` 和任务 ID，结果保留原图链接并正常结算。本地存储模式及历史结果继续使用原链接。可在平台存储设置中补充可信图片 CDN 域名。
+
+#### 视频素材发布
+
+1. 在本机测试环境的超管「系统设置 → 存储」配置测试 COS。从项目根目录运行下列命令。脚本按模板和案例目录核验所需原片，上传为私有对象。全部校验通过后才更新清单。[视频来源清单](../scripts/video-template-sources.json)
+
+   ```bash
+   pnpm exec tsx --env-file=.env scripts/import-video-templates.ts --stage .tmp/video-studio-source/clips
+   ```
+
+2. 提交清单及对应的代码更新。清单包含无签名 HTTPS 地址、字节数、SHA-256 和 COS ETag，原片保存在 Git 忽略的目录。生产后台的存储模式选 COS，并使用生产桶。生产 COS 身份需要源桶 `video/release-staging/*` 的 `cos:GetObject`，以及生产桶 `video/templates/*` 的 `cos:HeadObject`、`cos:GetObject`、`cos:PutObject`。跨账号时，在源桶策略中向指定生产身份授权该前缀的读取权限。
+
+3. 生产更新使用 README 的 `release:update`。如数据库迁移已单独完成，只需运行素材转存命令。
+
+   ```bash
+   docker compose --profile migrate run --rm --no-deps migrate pnpm exec tsx scripts/import-video-templates.ts --sync
+   ```
+
+   生产 COS 按清单 ETag 复制到 `video/templates/`。脚本会核对目标大小及 SHA-256，已存在且校验通过的目标直接跳过；旧对象缺少哈希元数据时，读取内容校验。生产页面通过现有鉴权接口读取生产桶。目标缺失且测试端暂存对象已清理时，可使用同批原片重新暂存并更新清单。[腾讯云 COS 复制权限与接口](https://cloud.tencent.com/document/product/436/64984)
 
 ## COS 生命周期规则配置（控制台）
 

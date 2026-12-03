@@ -93,6 +93,20 @@ curl http://localhost:3000/api/health
 # 预期返回 {"status":"healthy","checks":{"postgres":"ok","redis":"ok"}}
 ```
 
+### 已有生产环境更新（含视频素材）
+
+先核对本次 SQL、备份业务库并确认备份可恢复。使用原来的 Compose 项目、生产环境文件和 worker 副本数。拉取目标提交后，先构建镜像，进入维护窗口、排空任务并停止旧 app 和 worker，再运行一次发布命令。
+
+```bash
+docker compose --profile migrate build app worker migrate
+# 维护、排空、停写和最终备份完成后
+docker compose --profile migrate run --rm --no-deps migrate pnpm run release:update
+# 确认迁移账本、表结构和素材校验结果后
+docker compose up -d --no-build app worker
+```
+
+`release:update` 先执行数据库迁移，再按 Git 中的 [素材清单](scripts/video-template-sources.json) 将缺少的视频从测试 COS 复制到生产 COS。生产端需要对测试桶的 `video/release-staging/*` 有读取权限，并能读写生产桶的 `video/templates/*`。失败时保留维护状态，修正权限或配置后可重跑。最后用有视频权限的企业账号播放一个新案例并检查 worker 日志。[本机暂存与生产转存](docs/storage-lifecycle.md#视频素材发布)
+
 ## 环境变量
 
 | 变量 | 必填 | 说明 |
