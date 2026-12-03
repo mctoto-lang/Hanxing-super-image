@@ -5,7 +5,10 @@ import { Maximize2, Play } from "lucide-react"
 import { useHydrated } from "@/hooks/use-hydrated"
 import { MediaViewerDialog } from "@/components/ui/media-viewer-dialog"
 
-export type VideoClip = { url: string; title: string }
+import { VideoPreview } from "./video-preview"
+import type { VideoClip } from "./work-details"
+
+export type { VideoClip } from "./work-details"
 type OpenViewer = (clips: VideoClip[], index: number, origin: HTMLButtonElement, player?: HTMLVideoElement | null) => void
 const ViewerContext = createContext<OpenViewer | null>(null)
 
@@ -20,8 +23,6 @@ export function VideoPlaybackProvider({ children }: { children: ReactNode }) {
   const [view, setView] = useState<{
     clips: VideoClip[]; index: number; time: number; play: boolean; muted: boolean; volume: number; origin: HTMLButtonElement
   } | null>(null)
-  const [aspect, setAspect] = useState(16 / 9)
-  const [playbackError, setPlaybackError] = useState(false)
   const large = useRef<HTMLVideoElement>(null)
   const clip = view?.clips[view.index]
   function savePosition() {
@@ -41,7 +42,6 @@ export function VideoPlaybackProvider({ children }: { children: ReactNode }) {
     if (!clips[index]) return
     const play = !player || !player.paused || player.currentTime === 0
     pauseOthers()
-    setPlaybackError(false)
     setView({ clips, index, origin, time: player?.currentTime || 0, play,
       muted: player?.muted ?? false, volume: player?.volume ?? 1 })
   }
@@ -60,32 +60,15 @@ export function VideoPlaybackProvider({ children }: { children: ReactNode }) {
         const muted = large.current?.muted ?? view.muted
         const volume = large.current?.volume ?? view.volume
         savePosition()
-        setPlaybackError(false)
         setView({ ...view, index, time: 0, play: true, muted, volume })
       }}>
-      <div className="absolute inset-0 flex items-center justify-center p-2 sm:px-16"
-        onClick={(e) => { if (e.target === e.currentTarget) close() }}>
-        <video key={clip.url} ref={large} data-studio-media src={clip.url} aria-label={clip.title}
-          controls playsInline preload="auto" className="max-h-[calc(100dvh-6rem)] max-w-full rounded-md bg-black object-contain"
-          style={{ width: "min(100%, calc((100dvh - 6rem) * " + aspect + "))", aspectRatio: aspect }}
-          onError={() => setPlaybackError(true)}
-          onPlay={(e) => pauseOthers(e.currentTarget)}
-          onLoadedMetadata={(e) => {
-            const player = e.currentTarget
-            if (player.videoWidth && player.videoHeight) setAspect(player.videoWidth / player.videoHeight)
-            player.currentTime = Math.min(view.time, player.duration || view.time)
-            player.muted = view.muted
-            player.volume = view.volume
-            if (view.play) void player.play().catch(() => {})
-          }} />
-        {playbackError && <p role="alert" className="absolute rounded-md bg-black/70 px-3 py-2 text-sm text-white">视频暂时无法播放，请关闭后重试。</p>}
-      </div>
+      <VideoPreview key={clip.url} clip={clip} player={large} start={view} onPlay={pauseOthers} onClose={close} />
     </MediaViewerDialog>}
   </ViewerContext.Provider>
 }
 
-export function VideoPlayer({ clip, clips = [clip], thumbnail = false, ratio, poster }: {
-  clip: VideoClip; clips?: VideoClip[]; thumbnail?: boolean; ratio?: string; poster?: string
+export function VideoPlayer({ clip, clips = [clip], thumbnail = false, showPlayIcon = true, ratio, poster, onSelect, selected }: {
+  clip: VideoClip; clips?: VideoClip[]; thumbnail?: boolean; showPlayIcon?: boolean; ratio?: string; poster?: string; onSelect?: () => void; selected?: boolean
 }) {
   const open = useContext(ViewerContext)
   const inline = useRef<HTMLVideoElement>(null)
@@ -110,11 +93,11 @@ export function VideoPlayer({ clip, clips = [clip], thumbnail = false, ratio, po
       }}
       onPlay={(e) => pauseOthers(e.currentTarget)} preload={poster ? "none" : "metadata"} controls={!thumbnail} playsInline
       className={"block size-full " + (poster ? "object-cover" : "object-contain")} />
-    <button type="button" disabled={!open} aria-label={"放大查看视频：" + clip.title} title="放大查看视频"
+    <button type="button" disabled={!open && !onSelect} aria-label={(onSelect ? "选择视频：" : "放大查看视频：") + clip.title} aria-pressed={onSelect ? selected : undefined} title={onSelect ? "选择视频" : "放大查看视频"}
       className={thumbnail ? "absolute inset-0 grid place-items-center text-white" :
         "absolute inset-x-0 top-0 bottom-14 cursor-zoom-in rounded-t-xl text-white focus-visible:outline-2 focus-visible:outline-primary"}
-      onClick={(e) => enlarge(e.currentTarget)}>
-      {thumbnail ? <span className={"grid size-8 place-items-center rounded-full bg-black/45 " + (poster ? "sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100" : "")}><Play className="size-4 fill-white" /></span> :
+      onClick={(e) => { if (onSelect) onSelect(); else enlarge(e.currentTarget) }}>
+      {onSelect || (thumbnail && !showPlayIcon) ? null : thumbnail ? <span className="grid size-8 place-items-center rounded-full bg-black/45 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"><Play className="size-4 fill-white" /></span> :
         <span className="absolute right-3 top-3 rounded-full bg-black/65 p-2 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
           <Maximize2 className="size-4" />
         </span>}

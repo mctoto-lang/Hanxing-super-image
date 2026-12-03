@@ -1,17 +1,15 @@
+import type { ModelPickerOption } from "@/components/create/model-picker-popover"
 import type { VideoCapabilities } from "@/lib/video/capabilities"
 import type { VideoPrices, VideoProtocol, VideoScenario } from "@/lib/video/model-types"
 import type { VideoDraft } from "@/server/services/video-tasks"
-export type StudioModel = {
-  id: string
-  name: string
-  displayName: string
+export type StudioModel = ModelPickerOption & {
   protocol: VideoProtocol
   prices: VideoPrices
   capabilities: VideoCapabilities
 }
 export type StudioPage = Exclude<VideoScenario, "batch"> | "works"
 export const scenarios = {
-  create: "视频生成",
+  create: "视频创作",
   replicate: "视频复刻",
   commerce: "营销工具",
   batch: "历史批量",

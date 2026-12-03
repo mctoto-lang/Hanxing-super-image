@@ -88,6 +88,7 @@ beforeAll(async () => {
     .insert(enterprises)
     .values({
       name: "temu 店铺体检测试企业",
+      enabledModules: ["temu", "temu_products"],
       slug: `health-${randomUUID().slice(0, 8)}`,
       creditsBalance: 0,
     })

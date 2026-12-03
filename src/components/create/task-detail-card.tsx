@@ -8,7 +8,6 @@ import {
   AlertCircle,
   MoreHorizontal,
   PencilLine,
-  Copy,
   TriangleAlert,
   Info,
   Download,
@@ -29,7 +28,8 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
-import { copyText, cn, generationDurationMs, toImageSrc } from "@/lib/utils"
+import { cn, generationDurationMs, toImageSrc } from "@/lib/utils"
+import { ResultPrompt } from "./result-prompt"
 import { SmartImage } from "@/components/ui/smart-image"
 import { ImageGeneration } from "@/components/ui/image-generation"
 import { parseImageSize, sizeToRatioLabel } from "@/lib/image-sizes"
@@ -194,9 +194,6 @@ export function TaskDetailCard({
   const [downloadingAll, setDownloadingAll] = React.useState(false)
   // 第一张参考图是否已过期（缩略图加载失败）
   const [refExpired, setRefExpired] = React.useState(false)
-  // 悬停被 2 行截断的提示词时，上方浮现完整提示词矩形框（受控 Tooltip）
-  const [promptHover, setPromptHover] = React.useState(false)
-  const promptRef = React.useRef<HTMLParagraphElement>(null)
   const thumbRef = React.useRef<HTMLImageElement>(null)
   // 图片放大查看器（图片格悬浮「放大」按钮打开）
   const [viewerOpen, setViewerOpen] = React.useState(false)
@@ -397,16 +394,6 @@ export function TaskDetailCard({
     }
   }
 
-  /** 复制提示词到剪贴板（悬停浮层内的「复制提示词」按钮） */
-  async function handleCopyPrompt() {
-    const ok = await copyText(task.prompt)
-    if (ok) {
-      setPromptHover(false)
-      toast.success("已复制到剪贴板")
-    } else {
-      toast.error("复制失败，请手动选择复制")
-    }
-  }
 
   /** 下载全部：顺序走统一下载器（静默模式），单个 loading toast + 汇总结果 */
   async function handleDownloadAll(stamp: number) {
@@ -476,48 +463,8 @@ export function TaskDetailCard({
           </div>
         ) : null}
 
-        {/* 提示词（恒定 2 行截断；悬停被截断的提示词时，原位浮现半透明灰底
-            白字矩形框（absolute 悬浮图层，不占文档流、卡片高度不变）：
-            负外边距向外扩出内边距，使框内前 2 行文字与原截断文字像素级
-            重合，完整提示词向下延展盖住 meta 行与图片、限高内部滚动，
-            框内末尾提供「复制提示词」按钮复制到剪贴板） */}
-        <div
-          className="relative min-w-0 flex-1"
-          onMouseLeave={() => setPromptHover(false)}
-        >
-          <p
-            ref={promptRef}
-            className="line-clamp-2 whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground"
-            onMouseEnter={() => {
-              // 仅提示词被 2 行截断（纵向溢出）时才弹出完整框
-              const el = promptRef.current
-              if (el && el.scrollHeight > el.clientHeight + 1) {
-                setPromptHover(true)
-              }
-            }}
-          >
-            {task.prompt}
-          </p>
-          {promptHover && (
-            // 负外边距补偿内边距：框几何边缘外扩（-left/-top/-right），
-            // 框内文字区域与原 <p> 内容盒重合 → 前 2 行像素级对齐
-            <div className="absolute -left-3 -top-2.5 right-[-12px] z-30 rounded-lg bg-neutral-800/95 px-3 pt-2.5 pb-2.5 text-white shadow-lg duration-150 animate-in fade-in">
-              {/* 完整提示词：限高 + 内部滚动（隐藏滚动条），按钮固定框底恒可见 */}
-              <div className="max-h-72 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
-                  {task.prompt}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => void handleCopyPrompt()}
-                className="mt-2 inline-flex items-center gap-1 rounded-md bg-white/10 px-2 py-1 text-xs font-medium transition-colors hover:bg-white/20"
-              >
-                <Copy className="size-3.5" />
-                复制提示词
-              </button>
-            </div>
-          )}
+        <div className="relative min-w-0 flex-1">
+          <ResultPrompt prompt={task.prompt} />
           {/* meta 行：模型名称 | 比例 | 详细信息（竖线分隔，悬停弹出；
               提示词展开期间被浮层盖住，收起即恢复） */}
           <span className="mt-1 inline-flex items-center gap-1.5 text-xs text-muted-foreground">

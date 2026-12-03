@@ -50,15 +50,19 @@ import {
   probeStoreTokenIdentity,
   syncStorePreflight,
 } from "@/server/services/temu-sync"
+import { requireTemuContext, temuAccessError } from "@/server/services/temu-access"
 import { TEMU_TZ, previousPeriodRanges, temuDayStr, temuStartOfToday, temuYesterdayStr } from "@/server/services/temu-time"
 
 /**
- * TEMU 数据面板 Server Actions（手册 §6：查询 requireEnterpriseContext，
- * 写操作 requireEnterpriseAdmin；全部强制 getCurrentEnterpriseScope 企业隔离。
- * 例外（2026-11-11 口径）：业务操作类写操作（优先发货标记/滞销阈值等，入口在
- * TEMU 页各 tab）不要求管理员，TEMU 页可见即可用=校验 canAccess("temu")，
- * 同 temu-ship/temu-publish 工作台写操作守卫口径）
+ * TEMU 页查询和业务操作使用对应标签权限，店铺管理另需企业管理员角色。
  */
+
+async function requireStoreAdmin() {
+  const ctx = await requireEnterpriseAdmin()
+  const denied = temuAccessError(ctx)
+  if (denied) throw new Error(denied)
+  return ctx
+}
 
 // ---------- 查询 ----------
 
@@ -83,24 +87,32 @@ export interface TemuStoreBrief {
   isDemo: boolean
 }
 
-/** 店铺列表查询（action 与 overview 内部共用：省去重复鉴权与二次查询） */
+const storeOptionFields = {
+  id: temuStores.id,
+  name: temuStores.name,
+  mallName: temuStores.mallName,
+  enabled: temuStores.enabled,
+  tokenState: temuStores.tokenState,
+  mallType: temuStores.mallType,
+  appId: temuStores.appId,
+  isDemo: temuStores.isDemo,
+}
+
+const overviewStoreFields = {
+  ...storeOptionFields,
+  lastSyncAt: temuStores.lastSyncAt,
+  lastSyncStatus: temuStores.lastSyncStatus,
+}
+
+/** 店铺管理还需应用归属、令牌到期时间与同步设置。 */
 function listStores(enterpriseId: string): Promise<TemuStoreBrief[]> {
   return db
     .select({
-      id: temuStores.id,
-      name: temuStores.name,
+      ...overviewStoreFields,
       mallId: temuStores.mallId,
-      mallName: temuStores.mallName,
-      enabled: temuStores.enabled,
-      tokenState: temuStores.tokenState,
-      mallType: temuStores.mallType,
       tokenExpiresAt: temuStores.tokenExpiresAt,
       syncEnabled: temuStores.syncEnabled,
-      lastSyncAt: temuStores.lastSyncAt,
-      lastSyncStatus: temuStores.lastSyncStatus,
-      appId: temuStores.appId,
       appName: temuApps.name,
-      isDemo: temuStores.isDemo,
     })
     .from(temuStores)
     .leftJoin(temuApps, eq(temuApps.id, temuStores.appId))
@@ -108,11 +120,23 @@ function listStores(enterpriseId: string): Promise<TemuStoreBrief[]> {
     .orderBy(asc(temuStores.sortOrder), asc(temuStores.createdAt))
 }
 
-/** 店铺列表（面板店铺筛选与管理页共用；按拖拽排序 sortOrder → 创建时间） */
+/** 店铺管理明细。 */
 export async function getTemuStoresAction(): Promise<TemuStoreBrief[]> {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireStoreAdmin()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   return listStores(enterpriseId)
+}
+
+/** 普通标签共用店铺筛选字段，管理页还需各店的同步配置。 */
+export async function getTemuWorkspaceStoresAction(manageStores = false) {
+  const ctx = manageStores ? await requireStoreAdmin() : await requireTemuContext()
+  const { enterpriseId } = getCurrentEnterpriseScope(ctx)
+  const demoMode = await ensureDemoStores(enterpriseId)
+  const managementStores = manageStores ? await listStores(enterpriseId) : null
+  const stores = managementStores ?? await db.select(storeOptionFields).from(temuStores)
+    .where(and(eq(temuStores.enterpriseId, enterpriseId), eq(temuStores.enabled, true)))
+    .orderBy(asc(temuStores.sortOrder), asc(temuStores.createdAt))
+  return { stores, managementStores, demoMode }
 }
 
 /** 店铺拖拽排序入参：ids 全量 uuid 校验（非 uuid 值拼进 VALUES 会打爆
@@ -128,7 +152,7 @@ export async function reorderTemuStoresAction(input: { ids: string[] }) {
     return { ok: false, error: parsed.error.issues[0]?.message ?? "参数错误" }
   }
   const ids = parsed.data.ids
-  const ctx = await requireEnterpriseAdmin()
+  const ctx = await requireStoreAdmin()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   if (ids.length > 0) {
     // 单条 UPDATE ... FROM (VALUES) 批量写入全部新序（替代逐店 N 次往返）；
@@ -159,7 +183,7 @@ export interface TemuOverview {
   /** 售罄预警（最新售罄快照：插件 soldout-overview / 官方 api-soldout） */
   soldout: Record<string, number | null>
   /** 各店铺（含 token 状态与最近同步时间） */
-  stores: TemuStoreBrief[]
+  stores: Pick<TemuStoreBrief, keyof typeof overviewStoreFields>[]
   /** 顶部四卡片（value 当前值；delta 环比基线百分比，null = 无数据）：
    *  今日销量（基线=昨日）/ 七日销量（基线=上个自然周末日快照）/ 30日销量（基线=上个自然月末快照）
    *  / 今日预估销售额（Σ 今日销量×申报价，基线=昨日）。七日/30日取上周期最后一天的
@@ -184,10 +208,9 @@ export async function getTemuOverviewAction(
   storeId?: string,
   appId?: string,
 ): Promise<TemuOverview> {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireTemuContext("temu_overview")
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
-  // 演示模式生命周期入口（/temu 页面每 tab 必调本 action）：未配置应用时幂等
-  // 创建演示店铺，出现真实应用时清理。ensure 内部 60s 进程级节流。
+  // 在读取或缓存概览之前，让店铺列表与当前演示模式一致。
   const demoMode = await ensureDemoStores(enterpriseId)
   const overview = await temuCached(
     `${enterpriseId}:${storeId ?? "all"}:${appId ?? "all"}:overview`,
@@ -202,7 +225,9 @@ async function loadTemuOverview(
   appId?: string,
 ): Promise<TemuOverview> {
   const storeIds = await resolveStoreIds(enterpriseId, storeId, appId)
-  const stores = await listStores(enterpriseId)
+  const stores = await db.select(overviewStoreFields).from(temuStores)
+    .where(eq(temuStores.enterpriseId, enterpriseId))
+    .orderBy(asc(temuStores.sortOrder), asc(temuStores.createdAt))
   const empty: TemuOverview = {
     latest: {}, trend: [], productCount: 0, soldout: {}, stores,
     cards: {
@@ -469,7 +494,7 @@ export async function getTemuProductsAction(
   /** 应用（主体）过滤：与 storeId 取交集，全部店铺视图按应用切分 */
   appId?: string,
 ): Promise<{ rows: TemuProductRow[]; total: number }> {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireTemuContext("temu_products")
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   // page/q 就地收口（对齐 temuListQuerySchema 口径 page 1~500、q≤100）：
   // page<1 会使 OFFSET 为负直接打爆 Postgres，超长 q 也不该全量进 ilike
@@ -714,7 +739,7 @@ export async function getTemuProductsPageAction(
   qf?: string,
   appId?: string,
 ): Promise<{ rows: TemuProductPageRow[]; salesInfo: TemuProductSalesInfo }> {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireTemuContext("temu_products")
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const { rows } = await getTemuProductsAction(storeId, q, page, sale, sort, qf, appId)
   const canViewWarehouseStock = ctx.canAccess("temu_products") && ctx.canAccess("inventory")
@@ -806,7 +831,7 @@ export interface TemuCategoryShare {
 
 /** 售出类目占比：每 SKC 最新行按类目汇总销量（今日/7日/30日三口径，空类目归"未分类"） */
 export async function getTemuCategoryShareAction(storeId?: string, appId?: string): Promise<TemuCategoryShare[]> {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireTemuContext("temu_overview")
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   return temuCached(`${enterpriseId}:${storeId ?? "all"}:${appId ?? "all"}:cat-share`, () =>
     loadTemuCategoryShare(enterpriseId, storeId, appId),
@@ -867,7 +892,7 @@ export interface TemuStoreShare {
 /** 售出店铺占比：每 SKC 最新行按店铺汇总销量（今日/7日/30日三口径，空名归
  *  「未命名店铺」；选中单店时为 100% 单切片属预期） */
 export async function getTemuStoreShareAction(storeId?: string, appId?: string): Promise<TemuStoreShare[]> {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireTemuContext("temu_overview")
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   return temuCached(`${enterpriseId}:${storeId ?? "all"}:${appId ?? "all"}:store-share`, () =>
     loadTemuStoreShare(enterpriseId, storeId, appId),
@@ -939,7 +964,7 @@ export interface TemuSalesTopBySnRow {
 
 /** 售出 TOP 榜（按货号）：概览页底部 TOP50 卡片用。同货号多 SKC 合并为一个货号 */
 export async function getTemuSalesTopBySnAction(storeId?: string, appId?: string): Promise<TemuSalesTopBySnRow[]> {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireTemuContext("temu_overview")
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   return temuCached(`${enterpriseId}:${storeId ?? "all"}:${appId ?? "all"}:sales-top-sn`, () =>
     loadTemuSalesTopBySn(enterpriseId, storeId, appId),
@@ -1126,7 +1151,7 @@ export async function getTemuProductSalesInfoAction(
   storeId: string | undefined,
   skcIds: string[],
 ): Promise<TemuProductSalesInfo> {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireTemuContext("temu_products")
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   // 键含 SKC 清单（排序后拼接）：同页刷新命中，翻页换清单不串
   const ids = (skcIds || []).map(String).filter(Boolean).slice(0, 50).sort()
@@ -1372,7 +1397,7 @@ export async function getTemuAdsAction(
   /** 数据截至日（日报最新日期；null = 窗口内无数据） */
   dataThrough: string | null
 }> {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireTemuContext("temu_ads")
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   // 窗口：1=今日（数据截至最近一次同步，worker 15 分钟一轮）/ 7（默认）/ 30
   const days = range === 30 ? 30 : range === 1 ? 1 : 7
@@ -1561,7 +1586,7 @@ export interface TemuAppBrief {
 
 /** 应用列表（企业隔离；TEMU 页全体可见者使用，仅 id/名称/店铺数） */
 export async function listTemuAppsBriefAction(): Promise<TemuAppBrief[]> {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireTemuContext()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const apps = await db
     .select({
@@ -1604,7 +1629,7 @@ export async function createTemuStoreAction(input: {
   mallId?: string
   mallName?: string
 }): Promise<{ ok: boolean; error?: string; store?: { id: string; name: string } }> {
-  const ctx = await requireEnterpriseAdmin()
+  const ctx = await requireStoreAdmin()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const data = createTemuStoreSchema.parse(input)
   // 应用归属校验
@@ -1669,7 +1694,7 @@ export async function setTemuStoreTokenAction(input: {
   | { ok: false; error: string }
   | { ok: false; needConfirm: true; mismatch: TemuTokenIdentityMismatch; error: string }
 > {
-  const ctx = await requireEnterpriseAdmin()
+  const ctx = await requireStoreAdmin()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const id = String(input.id || "")
   const accessToken = String(input.accessToken || "").trim()
@@ -1761,7 +1786,7 @@ export async function setTemuStoreTokenAction(input: {
 export async function syncTemuStoreAction(
   input: { id: string },
 ): Promise<{ ok: boolean; skipped?: string; queued?: boolean }> {
-  const ctx = await requireEnterpriseAdmin()
+  const ctx = await requireStoreAdmin()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const id = String(input.id || "")
   const guard = await requireRealStore(enterpriseId, id)
@@ -1789,14 +1814,14 @@ export async function syncTemuStoreAction(
  * （请求发出且服务端返回新数据但界面不更新），action 通道与本站其他写操作同机制，实测可靠。
  */
 export async function refreshTemuStoresAction(): Promise<{ ok: true }> {
-  await requireEnterpriseContext()
+  await requireTemuContext()
   revalidatePath("/temu")
   return { ok: true }
 }
 
 /** 同步开关（关掉后不参与定时轮询，手动同步不受影响） */
 export async function toggleTemuStoreSyncAction(input: { id: string; syncEnabled: boolean }) {
-  const ctx = await requireEnterpriseAdmin()
+  const ctx = await requireStoreAdmin()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const { id, syncEnabled } = toggleTemuStoreSyncSchema.parse(input)
   const guard = await requireRealStore(enterpriseId, id)
@@ -1819,7 +1844,7 @@ export async function updateTemuStoreAction(input: {
   mallId?: string | null
   mallName?: string | null
 }) {
-  const ctx = await requireEnterpriseAdmin()
+  const ctx = await requireStoreAdmin()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const data = updateTemuStoreSchema.parse(input)
   const { id, ...patch } = data
@@ -1841,7 +1866,7 @@ export async function updateTemuStoreAction(input: {
 }
 
 export async function toggleTemuStoreAction(input: { id: string; enabled: boolean }) {
-  const ctx = await requireEnterpriseAdmin()
+  const ctx = await requireStoreAdmin()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const { id, enabled } = toggleTemuStoreSchema.parse(input)
   const guard = await requireRealStore(enterpriseId, id)
@@ -1858,7 +1883,7 @@ export async function toggleTemuStoreAction(input: { id: string; enabled: boolea
 }
 
 export async function deleteTemuStoreAction(input: { id: string }) {
-  const ctx = await requireEnterpriseAdmin()
+  const ctx = await requireStoreAdmin()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const { id } = deleteTemuStoreSchema.parse(input)
   const guard = await requireRealStore(enterpriseId, id)
@@ -1878,7 +1903,7 @@ export async function deleteTemuStoreAction(input: { id: string }) {
  * 官方 API 定时同步会在下次轮询时全量重建数据。
  */
 export async function clearTemuStoreDataAction(input: { id: string }) {
-  const ctx = await requireEnterpriseAdmin()
+  const ctx = await requireStoreAdmin()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const { id } = deleteTemuStoreSchema.parse(input)
   const guard = await requireRealStore(enterpriseId, id)
@@ -2080,7 +2105,7 @@ export interface TemuResidualReport {
 
 /** 检测企业内错绑残留数据（店铺管理「数据体检」；admin） */
 export async function detectTemuResidualDataAction(): Promise<TemuResidualReport> {
-  const ctx = await requireEnterpriseAdmin()
+  const ctx = await requireStoreAdmin()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const { mallConflicts, plans } = await collectTemuResidual(enterpriseId)
 
@@ -2218,7 +2243,7 @@ export async function cleanTemuResidualDataAction(): Promise<{
   error?: string
   counts?: Record<string, number>
 }> {
-  const ctx = await requireEnterpriseAdmin()
+  const ctx = await requireStoreAdmin()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const { plans } = await collectTemuResidual(enterpriseId)
   const counts: Record<string, number> = {}
@@ -2381,7 +2406,7 @@ async function resolveStoreIds(
 export async function getPriorityShipLinksAction(
   storeId?: string,
 ): Promise<{ skcIds: string[] }> {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireTemuContext("temu_products", "temu_purchase", "temu_ship")
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const conds = [eq(temuPriorityLinks.enterpriseId, enterpriseId)]
   if (storeId) conds.push(eq(temuPriorityLinks.storeId, storeId))
@@ -2400,10 +2425,8 @@ export async function setPriorityShipAction(input: {
   productName?: string | null
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   const ctx = await requireEnterpriseContext()
-  // 操作类写操作例外口径（见文件头）：TEMU 页可见即可用，不要求企业管理员
-  if (!ctx.canAccess("temu")) {
-    return { ok: false, error: "当前账号没有「TEMU」页面权限，无法执行该操作" }
-  }
+  const denied = temuAccessError(ctx, "temu_products")
+  if (denied) return { ok: false, error: denied }
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const skcId = String(input.productSkcId || "").trim().slice(0, 32)
   if (!skcId) return { ok: false, error: "缺少 SKC 编号" }
@@ -2442,10 +2465,8 @@ export async function unsetPriorityShipAction(input: {
   productSkcId: string
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   const ctx = await requireEnterpriseContext()
-  // 操作类写操作例外口径（见文件头）：TEMU 页可见即可用，不要求企业管理员
-  if (!ctx.canAccess("temu")) {
-    return { ok: false, error: "当前账号没有「TEMU」页面权限，无法执行该操作" }
-  }
+  const denied = temuAccessError(ctx, "temu_products")
+  if (denied) return { ok: false, error: denied }
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const skcId = String(input.productSkcId || "").trim().slice(0, 32)
   if (!skcId) return { ok: false, error: "缺少 SKC 编号" }
@@ -2468,7 +2489,7 @@ export async function unsetPriorityShipAction(input: {
 export async function getStopReplenishLinksAction(
   storeId?: string,
 ): Promise<{ skcIds: string[] }> {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireTemuContext("temu_products", "temu_purchase")
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const conds = [eq(temuStopReplenishLinks.enterpriseId, enterpriseId)]
   if (storeId) conds.push(eq(temuStopReplenishLinks.storeId, storeId))
@@ -2488,10 +2509,8 @@ export async function setStopReplenishAction(input: {
   productName?: string | null
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   const ctx = await requireEnterpriseContext()
-  // 操作类写操作例外口径（见文件头）：TEMU 页可见即可用，不要求企业管理员
-  if (!ctx.canAccess("temu")) {
-    return { ok: false, error: "当前账号没有「TEMU」页面权限，无法执行该操作" }
-  }
+  const denied = temuAccessError(ctx, "temu_products")
+  if (denied) return { ok: false, error: denied }
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const skcId = String(input.productSkcId || "").trim().slice(0, 32)
   if (!skcId) return { ok: false, error: "缺少 SKC 编号" }
@@ -2534,10 +2553,8 @@ export async function unsetStopReplenishAction(input: {
   productSkcId: string
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   const ctx = await requireEnterpriseContext()
-  // 操作类写操作例外口径（见文件头）：TEMU 页可见即可用，不要求企业管理员
-  if (!ctx.canAccess("temu")) {
-    return { ok: false, error: "当前账号没有「TEMU」页面权限，无法执行该操作" }
-  }
+  const denied = temuAccessError(ctx, "temu_products")
+  if (denied) return { ok: false, error: denied }
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const skcId = String(input.productSkcId || "").trim().slice(0, 32)
   if (!skcId) return { ok: false, error: "缺少 SKC 编号" }
@@ -2561,7 +2578,7 @@ export async function getTemuSettingsAction(): Promise<{
   stagnantWindowDays: number
   stagnantThresholdQty: number
 }> {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireTemuContext("temu_products")
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const cfg = await getTemuStagnantConfig(enterpriseId)
   return {
@@ -2576,10 +2593,8 @@ export async function updateTemuStagnantSettingsAction(input: {
   stagnantThresholdQty?: number
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   const ctx = await requireEnterpriseContext()
-  // 操作类写操作例外口径（见文件头）：TEMU 页可见即可用，不要求企业管理员
-  if (!ctx.canAccess("temu")) {
-    return { ok: false, error: "当前账号没有「TEMU」页面权限，无法执行该操作" }
-  }
+  const denied = temuAccessError(ctx, "temu_products")
+  if (denied) return { ok: false, error: denied }
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const days = input.stagnantWindowDays
   const qty = input.stagnantThresholdQty

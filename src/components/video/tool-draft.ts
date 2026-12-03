@@ -1,20 +1,28 @@
 import type { VideoDraft } from "@/server/services/video-tasks"
 import { makeDraft, type StudioModel } from "./common"
-import { adaptDraft, materialCount } from "./draft"
-import { styleFor, marketing, replication, type MarketingTool } from "@/lib/video/workflows"
+import { adaptDraft, materialCount, type FrameSlot } from "./draft"
+import { styleFor, marketing, marketingNeedsSourceVideo, replication, type ReplicateMode } from "@/lib/video/workflows"
 
 export type ToolPage = "commerce" | "replicate"
+export function applyReplicateMode(draft: VideoDraft, mode: ReplicateMode): VideoDraft {
+  if (draft.brief?.replicateMode === mode) return draft
+  return { ...draft, prompt: replication[mode].prompt, brief: { ...draft.brief, replicateMode: mode, templateId: undefined } }
+}
+
 export function toolDraft(page: ToolPage, model?: StudioModel, saved?: VideoDraft): VideoDraft {
   const draft = saved ?? (model ? makeDraft(model, page) : { scenario: page, modelId: "", prompt: "", requestedSeconds: 5,
     requestedResolution: "", aspectRatio: "16:9", input: {} } satisfies VideoDraft)
   const brief = draft.brief
-  return { ...draft, brief: page === "commerce"
-    ? { ...brief, marketingTool: brief?.marketingTool ?? "ad", styleId: brief?.styleId ?? "general",
-        productImage: brief?.productImage ?? draft.input.firstFrame ?? draft.input.images?.[0] }
-    : { ...brief, replicateMode: brief?.replicateMode ?? "creative" } }
+  if (page === "replicate") {
+    const mode = brief?.replicateMode ?? (saved ? "creative" : "subject")
+    return { ...draft, prompt: saved?.prompt ?? replication[mode].prompt, brief: { ...brief, replicateMode: mode } }
+  }
+  const { product, sellingPoints, ...savedBrief } = brief ?? {}
+  return { ...draft,
+    prompt: [draft.prompt, product && "商品名称：" + product, sellingPoints && "商品卖点：" + sellingPoints].filter(Boolean).join("\n"),
+    brief: { ...savedBrief, marketingTool: brief?.marketingTool ?? "ad", styleId: brief?.styleId ?? "general",
+      productImage: brief?.productImage ?? draft.input.firstFrame ?? draft.input.images?.[0] } }
 }
-
-export function needsVideo(page: ToolPage, tool: MarketingTool) { return page === "replicate" || tool !== "ad" }
 
 export function changeToolModel(draft: VideoDraft, model: StudioModel) {
   const mode = model.capabilities.maxImages > 0 ? "references" : "frames"
@@ -37,7 +45,10 @@ export function attachToolVideo(draft: VideoDraft, model: StudioModel | undefine
   return { ...next, input: { ...next.input, videos: [video] }, brief: { ...next.brief, templateId } }
 }
 
-export function attachToolImage(draft: VideoDraft, model: StudioModel | undefined, role: "productImage" | "characterImage" | "extra", url: string | undefined): VideoDraft {
+export function attachToolImage(draft: VideoDraft, model: StudioModel | undefined, role: "productImage" | "characterImage" | "extra" | FrameSlot, url: string | undefined): VideoDraft {
+  if (role === "firstFrame" || role === "lastFrame") {
+    return { ...draft, input: { ...draft.input, [role]: url } }
+  }
   const next = url ? prepareReferences(draft, model) : draft
   const brief = { ...next.brief }
   const input = { ...next.input }
@@ -48,7 +59,8 @@ export function attachToolImage(draft: VideoDraft, model: StudioModel | undefine
     input.images = input.images?.filter(v => v !== previous)
   }
   if (url && model && !model.capabilities.maxImages) {
-    if (role !== "productImage") throw new Error("所选模型仅支持用商品图作为首帧")
+    if (role !== "productImage" && !(draft.scenario === "replicate" && role === "extra" && model.capabilities.frames === "optional"))
+      throw new Error("所选模型不支持这种参考图片")
     input.firstFrame = url
   } else if (url && !input.images?.includes(url)) {
     if ((input.images?.length ?? 0) >= (model?.capabilities.maxImages ?? 10)) throw new Error("参考图数量已达模型上限")
@@ -60,14 +72,14 @@ export function attachToolImage(draft: VideoDraft, model: StudioModel | undefine
 export function validateTool(draft: VideoDraft, model?: StudioModel) {
   const brief = draft.brief
   if (!model) return "暂无支持当前工具的视频模型"
+  if (draft.input.lastFrame && !draft.input.firstFrame) return "请添加首帧，或移除尾帧"
   const tool = brief?.marketingTool ?? "ad"
-  if (needsVideo(draft.scenario as ToolPage, tool) && !draft.input.videos?.length) return "请添加源视频或选择模板"
+  if (draft.scenario === "commerce" && marketingNeedsSourceVideo(tool) && !draft.input.videos?.length) return "请添加源视频"
   if (model.name === "wan-3.0" && Math.ceil((draft.input.videos ?? []).reduce((n, v) => n + (v.seconds ?? 0), 0)) > 15)
     return "Wan 参考视频总时长最多 15 秒，请更换素材或模型"
   if (draft.scenario === "commerce" && !brief?.productImage) return "请添加商品图"
-  if (draft.scenario === "replicate" && brief?.replicateMode !== "creative" && !draft.input.images?.length)
-    return brief?.replicateMode === "motion" ? "请添加角色图" : "请添加替换对象图片"
-  if (draft.scenario === "replicate" && brief?.replicateMode === "creative" && !draft.prompt.trim()) return "请填写创意改编要求"
+  if (draft.scenario === "replicate" && !draft.prompt.trim()) return "请填写复刻提示词"
+  if (draft.prompt.trim().length > 16000) return "补充要求最多 16000 个字符"
   return ""
 }
 

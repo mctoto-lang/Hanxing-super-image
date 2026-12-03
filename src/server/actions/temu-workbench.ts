@@ -10,12 +10,7 @@ import {
   temuAds,
   temuAdsProductDailies,
 } from "@/db/schema"
-import type { ModuleName } from "@/db/schema/_shared"
-import {
-  requireEnterpriseContext,
-  getCurrentEnterpriseScope,
-} from "@/lib/auth/session"
-import { MODULE_LABELS } from "@/lib/modules"
+import { requireTemuStore } from "@/server/services/temu-access"
 import {
   callTemuApi,
   isTemuPermissionError,
@@ -52,9 +47,7 @@ import {
  * （核价/调价单时效性强，落库反而陈旧），读走
  * temu-cache 短缓存（默认 30s；广告类分批拉取慢，用 5 分钟），写操作直连后失效缓存。
  *
- * 权限：查询 requireEnterpriseContext（企业成员可看）；价格/广告类写操作
- * 校验对应 tab 模块权限（可查看当前页面即有该页功能按钮权限，2026-10-22 口径）。
- * 全部强制企业隔离（store 必须属于当前企业）。
+ * 查询与写入均校验所属标签权限和店铺归属。
  */
 
 /* ─── 状态/类型口径 ─── */
@@ -81,30 +74,6 @@ const ADJUST_STATUS_CODE: Record<string, number> = {
 /* ─── 公共 ─── */
 
 type StoreRow = typeof temuStores.$inferSelect
-
-/** 校验店铺归属当前企业并返回店铺行（工作台全部 action 的入口守卫）。
- *  requireModule：写操作传入对应 tab 模块（页面可见即可用按钮）；查询传 null */
-async function requireTemuStore(
-  storeId: string,
-  requireModule: ModuleName | null,
-): Promise<{ ok: true; store: StoreRow } | { ok: false; error: string }> {
-  const ctx = await requireEnterpriseContext()
-  if (requireModule && !ctx.canAccess(requireModule)) {
-    return {
-      ok: false,
-      error: `当前账号没有「${MODULE_LABELS[requireModule]}」页面权限，无法执行该操作`,
-    }
-  }
-  const { enterpriseId } = getCurrentEnterpriseScope(ctx)
-  const [store] = await db
-    .select()
-    .from(temuStores)
-    .where(and(eq(temuStores.id, storeId), eq(temuStores.enterpriseId, enterpriseId)))
-    .limit(1)
-  if (!store) return { ok: false, error: "店铺不存在或不属于当前企业" }
-  if (!store.enabled) return { ok: false, error: "店铺已停用" }
-  return { ok: true, store }
-}
 
 /** 官方 API 错误 → 面板可读信息；token 过期顺手标记店铺 invalid（与同步链路口径一致） */
 async function toWorkbenchError(storeId: string, err: unknown): Promise<string> {
@@ -194,7 +163,7 @@ export async function getTemuPriceReviewsAction(input: {
   status?: string
 }): Promise<{ ok: true; rows: TemuPriceReviewRow[] } | { ok: false; error: string }> {
   const q = temuPriceReviewQuerySchema.parse(input)
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_price")
   if (!guard.ok) return guard
   const { store } = guard
   if (store.mallType === "semi") {
@@ -397,7 +366,7 @@ export async function getTemuAdjustOrdersAction(input: {
   searchKeyword?: string
 }): Promise<{ ok: true; rows: TemuAdjustOrderRow[] } | { ok: false; error: string }> {
   const q = temuAdjustOrderQuerySchema.parse(input)
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_price")
   if (!guard.ok) return guard
   const { store } = guard
   if (store.mallType === "semi") {
@@ -657,7 +626,7 @@ export async function getTemuAdPlansAction(input: {
   if (!parsed.success) {
     return { ok: false, error: parsed.error.issues[0]?.message ?? "参数错误" }
   }
-  const guard = await requireTemuStore(parsed.data.store, null)
+  const guard = await requireTemuStore(parsed.data.store, "temu_ads")
   if (!guard.ok) return guard
   const { store } = guard
   return temuCached(
@@ -833,7 +802,7 @@ export async function listTemuAdProductsAction(input: {
   | { ok: false; error: string }
 > {
   const q = temuAdProductsQuerySchema.parse(input)
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_ads")
   if (!guard.ok) return guard
   const { store } = guard
   return temuCached(
@@ -1127,7 +1096,7 @@ export async function modifyTemuAdAction(input: unknown): Promise<{ ok: boolean;
  *  频控紧，不重试；推荐值仅作预填增强，不阻断创建） */
 export async function predictTemuAdRoasAction(input: unknown): Promise<{ roas: number | null }> {
   const q = temuAdRoasPredSchema.parse(input)
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_ads")
   if (!guard.ok) return { roas: null }
   const built = buildCallContext(guard.store, await getTemuCallContext(guard.store))
   if (!built.ok) return { roas: null }

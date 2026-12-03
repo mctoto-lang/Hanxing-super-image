@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm"
 import {
   bigint,
   boolean,
@@ -818,6 +819,11 @@ export const temuShipOrders = pgTable(
     factoryDirect: boolean("factory_direct"),
     /** 发货仓（inventory_warehouse.id；装箱时选择，扣减与硬阻断按此仓；直发单空） */
     sourceWarehouseId: uuid("source_warehouse_id"),
+    /** 本地库存联动进度。submitted 等官方确认，pending 表示已发货待扣减。 */
+    inventoryReconcileState: varchar("inventory_reconcile_state", { length: 16 }).$type<"submitted" | "pending">(),
+    inventoryReconcileError: text("inventory_reconcile_error"),
+    /** 尚未取得确定结果的装箱请求；旧版 submitted 无请求标识时保留原意图。 */
+    inventoryReconcileAttempts: uuid("inventory_reconcile_attempts").array(),
     raw: jsonb("raw").$type<Record<string, unknown>>(),
     contentHash: varchar("content_hash", { length: 40 }).notNull(),
     capturedAt: timestamp("captured_at", { withTimezone: true }).notNull(),
@@ -826,6 +832,8 @@ export const temuShipOrders = pgTable(
     uniqueIndex("gt_temu_ship_order_sn").on(t.storeId, t.deliveryOrderSn),
     index("gt_temu_ship_order_time").on(t.storeId, t.deliverTime),
     index("gt_temu_ship_order_status").on(t.storeId, t.status),
+    index("temu_ship_inventory_reconcile").on(t.storeId, t.deliveryOrderSn)
+      .where(sql`${t.inventoryReconcileState} is not null`),
     index("gt_temu_ship_order_ext").on(t.storeId, t.skcExtCode),
     index("gt_temu_ship_order_sub").on(t.storeId, t.subPurchaseOrderSn),
   ],

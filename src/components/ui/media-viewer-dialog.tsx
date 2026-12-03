@@ -12,7 +12,7 @@ function wrapIndex(i: number, n: number): number {
 }
 
 export function MediaViewerDialog({
-  open, onOpenChange, count, index, onIndexChange, title, description, kind, children, finalFocus,
+  open, onOpenChange, count, index, onIndexChange, title, description, kind, children, initialFocus, finalFocus,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -23,6 +23,7 @@ export function MediaViewerDialog({
   description: string
   kind: "image" | "video"
   children: React.ReactNode
+  initialFocus?: React.RefObject<HTMLElement | null>
   finalFocus?: HTMLElement | null
 }) {
   React.useEffect(() => {
@@ -41,7 +42,7 @@ export function MediaViewerDialog({
   const next = kind === "image" ? "下一张" : "下一个视频"
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent showCloseButton={false} showOverlay={false}
+      <DialogContent showCloseButton={false} showOverlay={false} initialFocus={initialFocus}
         finalFocus={finalFocus ? () => finalFocus : undefined}
         className={cn("inset-0 flex h-full max-h-none w-full max-w-none translate-x-0 translate-y-0 flex-col rounded-none p-0 ring-0 duration-200 sm:max-w-none",
           kind === "video" ? "bg-neutral-950/95" : "bg-neutral-500/40")}>

@@ -504,6 +504,8 @@ export async function callTemuApi<T = unknown>(
   await takeRateToken(ctx.rateKey ?? ctx.accessToken, ctx.qps ?? 3)
 
   let attempt = 0
+  // 装箱写入可能已生效。丢失响应后重发会让第二次的拒绝掩盖首次受理。
+  const packing = type === "bg.shiporder.packing.send"
   for (;;) {
     attempt += 1
     const body = buildBody(type, params, ctx)
@@ -514,7 +516,7 @@ export async function callTemuApi<T = unknown>(
     } catch (err) {
       // 网络层失败（连接重置/DNS 抖动/超时中止）与瞬时错误码同等对待：
       // 首次延迟 1.5s 重试一次吸收瞬时网络抖动；持续断网快速失败不受影响
-      if (err instanceof TemuNetworkError && attempt === 1) {
+      if (!packing && err instanceof TemuNetworkError && attempt === 1) {
         await new Promise((r) => setTimeout(r, 1500))
         continue
       }
@@ -529,12 +531,16 @@ export async function callTemuApi<T = unknown>(
       envelope.errorCode === 7000010 || envelope.errorCode === 7000011
     const transient =
       envelope.errorCode !== undefined && RETRYABLE_ERROR_CODES.has(envelope.errorCode)
-    if (attempt === 1 && (drift || transient)) {
+    if (attempt === 1 && (drift || (transient && !packing))) {
       if (transient && !drift) await new Promise((r) => setTimeout(r, 1500))
       continue
     }
     throw toApiError(envelope, type, gateway)
   }
+}
+
+export function isDefiniteTemuRejection(err: unknown): boolean {
+  return err instanceof TemuApiError && err.errorCode !== undefined && !RETRYABLE_ERROR_CODES.has(err.errorCode)
 }
 
 /**

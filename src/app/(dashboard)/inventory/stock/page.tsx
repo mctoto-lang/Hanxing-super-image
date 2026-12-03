@@ -70,7 +70,7 @@ export default async function InventoryStockPage({
             <p className="text-sm text-red-600">{overview?.error}</p>
           )
         ) : view === "movement" ? (
-          <MovementPanel />
+          <MovementPanel canSyncTemu={ctx.canAccess("temu") && ctx.canAccess("temu_ship")} />
         ) : view === "analysis" ? (
           <AnalysisPanel />
         ) : (

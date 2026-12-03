@@ -142,7 +142,7 @@ beforeAll(async () => {
     .values({
       enterpriseId: entId,
       name: "商品操作权限组",
-      allowedPages: ["settings", "temu", "inventory"],
+      allowedPages: ["settings", "temu", "temu_products", "temu_ship", "inventory"],
     })
     .returning()
   const [user] = await db
@@ -327,24 +327,22 @@ describe("停止补货链接标记（迁移 0098）", () => {
       if (!d1.ok) expect(d1.error).toContain("TEMU")
       const d2 = await unsetStopReplenishAction({ storeId, productSkcId: "STOPA" })
       expect(d2.ok).toBe(false)
-      // 拒绝写不落库
+      await expect(getStopReplenishLinksAction(storeId)).rejects.toThrow("页面权限")
+      mockSession.userId = userId
       const got3 = await getStopReplenishLinksAction(storeId)
       expect(gtSkc(got3.skcIds)).not.toContain("STOPB")
-      // 还原 owner 会话
-      mockSession.userId = userId
     },
   )
 })
 
-describe("操作类写操作权限（TEMU 页可见即可用，2026-11-11 口径）", () => {
+describe("商品操作权限", () => {
   it(
-    "无 temu 页面权限的成员三写全拒且不落库；有 temu 权限的普通成员可用",
+    "仅有 TEMU 入口的成员无法操作商品，有商品页权限的普通成员可以操作",
     { timeout: 30_000 },
     async () => {
-      // 同企业第二权限组（allowedPages 不含 temu）+ 普通成员：三个写操作全拒
       const [g2] = await db
         .insert(permissionGroups)
-        .values({ enterpriseId: entId, name: "无 TEMU 权限组", allowedPages: ["settings"] })
+        .values({ enterpriseId: entId, name: "仅有入口", allowedPages: ["temu"] })
         .returning()
       const [u2] = await db
         .insert(users)
@@ -366,14 +364,14 @@ describe("操作类写操作权限（TEMU 页可见即可用，2026-11-11 口径
       expect(d2.ok).toBe(false)
       const d3 = await updateTemuStagnantSettingsAction({ stagnantThresholdQty: 99 })
       expect(d3.ok).toBe(false)
-      // 拒绝写不落库：阈值保持默认 0
+      await expect(getTemuSettingsAction()).rejects.toThrow("商品信息")
+      mockSession.userId = userId
       const cfg = await getTemuSettingsAction()
       expect(cfg.stagnantThresholdQty).toBe(0)
 
-      // 有 temu 页面权限的普通成员（非管理员）三写可用——宽口径回归锁
       const [g3] = await db
         .insert(permissionGroups)
-        .values({ enterpriseId: entId, name: "TEMU 成员权限组", allowedPages: ["settings", "temu"] })
+        .values({ enterpriseId: entId, name: "商品成员权限组", allowedPages: ["temu", "temu_products"] })
         .returning()
       const [u3] = await db
         .insert(users)

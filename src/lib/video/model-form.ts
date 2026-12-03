@@ -13,6 +13,10 @@ export const videoEndpointSchema = z.string().trim().url("请输入完整的 API
 export const videoModelFormSchema = z.object({
   name: z.string().trim().min(1, "请选择模型").max(100),
   displayName: z.string().trim().min(1, "请输入展示名称").max(200),
+  description: z.string().trim().max(300, "描述最多 300 字").transform((value) => value || null).nullish(),
+  badgeText: z.string().trim().max(30, "勋章文字最多 30 字").transform((value) => value || null).nullish(),
+  badgeColor: z.string().trim().max(30).transform((value) => value || null).nullish(),
+  iconUrl: z.string().trim().max(500, "图标地址最多 500 字").transform((value) => value || null).nullish(),
   protocol: z.enum(["grsai", "jimeng"]),
   apiEndpoint: videoEndpointSchema,
   apiKey: z.string().trim().max(8000),

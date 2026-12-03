@@ -1,7 +1,8 @@
 "use server"
 
-import { createHash } from "node:crypto"
-import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm"
+import { createHash, randomUUID } from "node:crypto"
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, not, or, sql } from "drizzle-orm"
+import { alias } from "drizzle-orm/pg-core"
 import { db } from "@/db/client"
 import {
   temuStores,
@@ -12,14 +13,13 @@ import {
   temuLogisticsConfig,
   inventoryProducts,
   inventoryStocks,
-  inventoryMovements,
   type TemuShipReceiveAddress,
 } from "@/db/schema"
-import type { ModuleName } from "@/db/schema/_shared"
-import { getCurrentEnterpriseScope, requireEnterpriseContext, requireUserContext } from "@/lib/auth/session"
-import { MODULE_LABELS } from "@/lib/modules"
+import { getCurrentEnterpriseScope, requireUserContext } from "@/lib/auth/session"
+import { requireTemuContext, requireTemuStore, temuAccessError } from "@/server/services/temu-access"
 import {
   callTemuApi,
+  isDefiniteTemuRejection,
   isTemuPermissionError,
   isTemuTokenExpired,
   TemuApiError,
@@ -32,10 +32,13 @@ import {
   assertShipmentStock,
   assertShipmentStockAggregated,
   deductShipmentInventory,
+  getDeductedShipmentSns,
   getMainWarehouseId,
   loadProductMapBySnKey,
   normalizeSn,
   requireInventory,
+  shipmentAllowsStockDeduction,
+  shipmentConfirmed,
 } from "@/server/services/inventory-core"
 import { temuDayStr, temuStartOfToday, temuStartOfWeek } from "@/server/services/temu-time"
 import {
@@ -73,39 +76,6 @@ import {
  */
 
 type StoreRow = typeof temuStores.$inferSelect
-
-/** 校验店铺归属当前企业并返回店铺行（与 temu-fulfillment 同款守卫，
- *  "use server" 文件仅能导出 async 函数故内联）。requireModule：写操作传
- *  对应 tab 模块（页面可见即可用按钮）；查询传 null */
-async function requireTemuStore(
-  storeId: string,
-  requireModule: ModuleName | null,
-): Promise<{ ok: true; store: StoreRow } | { ok: false; error: string }> {
-  let ctx
-  try {
-    ctx = await requireEnterpriseContext()
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message.replace(/^FORBIDDEN: /, "") : String(err),
-    }
-  }
-  if (requireModule && !ctx.canAccess(requireModule)) {
-    return {
-      ok: false,
-      error: `当前账号没有「${MODULE_LABELS[requireModule]}」页面权限，无法执行该操作`,
-    }
-  }
-  const { enterpriseId } = getCurrentEnterpriseScope(ctx)
-  const [store] = await db
-    .select()
-    .from(temuStores)
-    .where(and(eq(temuStores.id, storeId), eq(temuStores.enterpriseId, enterpriseId)))
-    .limit(1)
-  if (!store) return { ok: false, error: "店铺不存在或不属于当前企业" }
-  if (!store.enabled) return { ok: false, error: "店铺已停用" }
-  return { ok: true, store }
-}
 
 async function toWorkbenchError(storeId: string, err: unknown): Promise<string> {
   const message = err instanceof Error ? err.message : String(err)
@@ -272,21 +242,31 @@ async function shipmentShippedHook(input: {
   deliveryOrderSns: string[]
   warehouseId: string | null
   factoryDirect: boolean
+  trackedSns: string[]
   skipInventory?: boolean
-}): Promise<void> {
+}): Promise<string | undefined> {
   const { storeId, enterpriseId, userId, deliveryOrderSns, warehouseId, factoryDirect } = input
   await db
     .update(temuShipOrders)
     .set({
       factoryDirect,
+      inventoryReconcileState: input.trackedSns.length
+        ? sql`case when ${inArray(temuShipOrders.deliveryOrderSn, input.trackedSns)} then 'pending' else null end`
+        : null,
+      inventoryReconcileError: null,
+      inventoryReconcileAttempts: null,
       sourceWarehouseId: factoryDirect ? null : warehouseId,
     })
     .where(
-      and(eq(temuShipOrders.storeId, storeId), inArray(temuShipOrders.deliveryOrderSn, deliveryOrderSns)),
+      and(factoryDirect ? inArray(temuShipOrders.storeId, db.select({ id: temuStores.id }).from(temuStores)
+        .where(and(eq(temuStores.enterpriseId, enterpriseId), eq(temuStores.isDemo, false)))) : eq(temuShipOrders.storeId, storeId),
+        inArray(temuShipOrders.deliveryOrderSn, deliveryOrderSns)),
     )
-  if (factoryDirect || input.skipInventory || !warehouseId) return
-  const r = await deductShipmentInventory(enterpriseId, storeId, deliveryOrderSns, warehouseId, userId)
-  if (r.error) throw new Error(r.error)
+  if (factoryDirect || input.skipInventory || !warehouseId || !input.trackedSns.length) return
+  const r = await deductShipmentInventory(
+    enterpriseId, storeId, input.trackedSns, warehouseId, userId, undefined, input.trackedSns,
+  )
+  return r.error
 }
 
 /** 状态预设 → statusList（shiporderv2 状态机 0-6；6 部分收货单列） */
@@ -458,7 +438,7 @@ export async function getTemuShipOrdersAction(input: unknown) {
   } catch {
     return { ok: false as const, error: "参数错误" }
   }
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_ship")
   if (!guard.ok) return { ok: false as const, error: guard.error }
 
   const conditions = [eq(temuShipOrders.storeId, guard.store.id)]
@@ -594,7 +574,7 @@ export async function getChangeLogisticsBatchAction(input: unknown) {
   } catch {
     return { ok: false as const, error: "参数错误" }
   }
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_ship")
   if (!guard.ok) return { ok: false as const, error: guard.error }
 
   const rows = await db
@@ -659,7 +639,7 @@ export async function getShipWarehouseOptionsAction(input: unknown) {
   } catch {
     return { ok: false as const, error: "参数错误" }
   }
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_ship")
   if (!guard.ok) return { ok: false as const, error: guard.error }
 
   const addrRows = await db
@@ -686,7 +666,7 @@ export async function getShipExpressOptionsAction(input: unknown) {
   } catch {
     return { ok: false as const, error: "参数错误" }
   }
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_ship")
   if (!guard.ok) return { ok: false as const, error: guard.error }
 
   const conditions = [eq(temuShipOrders.storeId, guard.store.id)]
@@ -758,7 +738,7 @@ export async function getTemuShipStatsAction(
   warehouse?: string | null,
   appId?: string,
 ): Promise<TemuShipStats> {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireTemuContext("temu_overview")
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   return temuCached(
     `${enterpriseId}:${storeId ?? "all"}:${appId ?? "all"}:ship-stats:${warehouse ?? "all"}`,
@@ -1031,7 +1011,7 @@ export async function getShipStagingAction(input: unknown) {
   } catch {
     return { ok: false as const, error: "参数错误" }
   }
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_ship")
   if (!guard.ok) return { ok: false as const, error: guard.error }
   const store = guard.store
 
@@ -1205,7 +1185,7 @@ export async function getReceiveAddressesAction(input: unknown) {
   } catch {
     return { ok: false as const, error: "参数错误" }
   }
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_ship")
   if (!guard.ok) return { ok: false as const, error: guard.error }
   const store = guard.store
 
@@ -1257,7 +1237,7 @@ export interface TemuShipMallAddress {
 }
 
 export async function getMallAddressesAction(input: string) {
-  const guard = await requireTemuStore(input, null)
+  const guard = await requireTemuStore(input, "temu_ship")
   if (!guard.ok) return { ok: false as const, error: guard.error }
   try {
     const built = await getTemuCallContext(guard.store)
@@ -1492,7 +1472,7 @@ export async function packingMatchAction(input: unknown) {
   } catch {
     return { ok: false as const, error: "参数错误" }
   }
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_ship")
   if (!guard.ok) return { ok: false as const, error: guard.error }
   try {
     const built = await getTemuCallContext(guard.store)
@@ -1613,7 +1593,7 @@ export async function getShipExpressNoteAction(
   } catch {
     return { ok: false as const, error: "参数错误" }
   }
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_ship")
   if (!guard.ok) return { ok: false as const, error: guard.error }
   try {
     const built = await getTemuCallContext(guard.store)
@@ -1689,7 +1669,7 @@ export async function getShipBarcodePrintUrlAction(input: unknown) {
   } catch {
     return { ok: false as const, error: "参数错误" }
   }
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_ship")
   if (!guard.ok) return { ok: false as const, error: guard.error }
   try {
     const built = await getTemuCallContext(guard.store)
@@ -1799,7 +1779,7 @@ export async function getShipPredictVolumeAction(input: unknown) {
   } catch {
     return { ok: false as const, error: "参数错误" }
   }
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_ship")
   if (!guard.ok) return { ok: false as const, error: guard.error }
   try {
     const built = await getTemuCallContext(guard.store)
@@ -1858,7 +1838,7 @@ export async function getLogisticsMatchAction(input: unknown) {
   } catch {
     return { ok: false as const, error: "参数错误" }
   }
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_ship")
   if (!guard.ok) return { ok: false as const, error: guard.error }
   try {
     const built = await getTemuCallContext(guard.store)
@@ -1923,7 +1903,7 @@ export async function getLogisticsMatchAction(input: unknown) {
 
 /** 自行委托第三方时的可用物流名单（logistics.get，≠ logistics.company.get 字典） */
 export async function getThirdPartyLogisticsAction(input: string) {
-  const guard = await requireTemuStore(input, null)
+  const guard = await requireTemuStore(input, "temu_ship")
   if (!guard.ok) return { ok: false as const, error: guard.error }
   try {
     const built = await getTemuCallContext(guard.store)
@@ -1951,7 +1931,7 @@ export async function validateShipExpressNoAction(input: unknown) {
   } catch {
     return { ok: false as const, error: "参数错误" }
   }
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_ship")
   if (!guard.ok) return { ok: false as const, error: guard.error }
   try {
     const built = await getTemuCallContext(guard.store)
@@ -1985,6 +1965,8 @@ export async function sendPackingAction(input: unknown) {
   // 库存硬阻断（工厂直发/关闭库存联动时跳过）：单仓制固定主仓；未初始化库存的企业不联动；
   //  演示店铺沙箱虚拟单不参与库存联动（校验/扣减均跳过，口径同发货单同步页排除演示店）
   const warehouseId: string | null = await getMainWarehouseId(store.enterpriseId)
+  let trackedSns: string[] = []
+  let packingResultUnknown = false
   if (!factoryDirect && !skipInventory && !store.isDemo && warehouseId) {
     const check = await db.transaction((tx) =>
       assertShipmentStock(tx, store.enterpriseId, store.id, q.deliveryOrderSns, warehouseId!),
@@ -1998,6 +1980,7 @@ export async function sendPackingAction(input: unknown) {
         error: `库存不足，已阻断发货：${detail}。请先入库/盘点修正，或确认本单为工厂直发时勾选「工厂直发」`,
       }
     }
+    trackedSns = check.trackedSns
   }
 
   try {
@@ -2040,37 +2023,72 @@ export async function sendPackingAction(input: unknown) {
         expressPackageNum: p.expressPackageNum,
       }
     }
+    // 每次请求单独登记。并发拒绝只能撤回自己的意图，旧版无标识的 submitted 需继续等待核对。
+    const attempt = randomUUID()
+    const attempts = temuShipOrders.inventoryReconcileAttempts
+    const state = temuShipOrders.inventoryReconcileState
+    if (trackedSns.length) {
+      await db.update(temuShipOrders).set({
+        inventoryReconcileState: "submitted",
+        inventoryReconcileAttempts: sql`array_append(${attempts}, ${attempt}::uuid)`,
+      })
+        .where(and(eq(temuShipOrders.storeId, store.id), inArray(temuShipOrders.deliveryOrderSn, trackedSns),
+          or(isNull(state), and(eq(state, "submitted"), isNotNull(attempts))), not(shipmentHasDeduction(store.enterpriseId))))
+    }
     const r = await callTemuApi<{ expressBatchSn?: unknown }>(
       "bg.shiporder.packing.send",
       body,
       built,
-    )
+    ).catch(async (err: unknown) => {
+      packingResultUnknown = !isDefiniteTemuRejection(err)
+      if (trackedSns.length && !packingResultUnknown) {
+        await db.update(temuShipOrders).set({
+          inventoryReconcileState: sql`case when cardinality(${attempts}) = 1 then null else 'submitted' end`,
+          inventoryReconcileAttempts: sql`nullif(array_remove(${attempts}, ${attempt}::uuid), '{}'::uuid[])`,
+        }).where(and(eq(temuShipOrders.storeId, store.id), inArray(temuShipOrders.deliveryOrderSn, trackedSns),
+          eq(state, "submitted"), sql`${attempt}::uuid = any(${attempts})`))
+      }
+      throw err
+    })
     const expressBatchSn =
       str((r.result as { expressBatchSn?: unknown } | null)?.expressBatchSn, 64) ?? null
-    let followUpWarning: string | undefined
-    try {
-      // 库存扣减（直发单跳过扣减仅回写标记；skipInventory 跳过扣减不标直发；常规单扣减+流水）；
-      //  演示店铺沙箱单不扣真实库存、不回写库存来源标记（校验已在上方一并跳过）
-      if (!store.isDemo) {
-        await shipmentShippedHook({
-          storeId: store.id,
-          enterpriseId: store.enterpriseId,
-          userId: userCtxId,
-          deliveryOrderSns: q.deliveryOrderSns,
-          warehouseId,
-          factoryDirect,
-          skipInventory,
+    const warnings: string[] = []
+    if (!store.isDemo) {
+      let inventoryError: string | undefined
+      try {
+        inventoryError = await shipmentShippedHook({
+          storeId: store.id, enterpriseId: store.enterpriseId, userId: userCtxId,
+          deliveryOrderSns: q.deliveryOrderSns, warehouseId, factoryDirect, skipInventory, trackedSns,
         })
+      } catch {
+        inventoryError = "本地库存处理未完成"
       }
-      await upsertFromOfficial(store.id, built, q.deliveryOrderSns)
-      invalidateTemuCache(store.enterpriseId)
-    } catch (err) {
-      // 官方已发货不可回滚，本地善后失败降级为 warning，避免误导「发货失败」引发重发
-      followUpWarning = `官方已发货成功；本地回查/库存钩子失败（${await toWorkbenchError(store.id, err)}），状态稍后自动同步`
+      if (inventoryError && trackedSns.length) {
+        // submitted 仍可通过官方快照恢复。记录原因失败也不能让用户重发官方订单。
+        try {
+          await db.update(temuShipOrders)
+            .set({ inventoryReconcileState: "pending", inventoryReconcileError: inventoryError, inventoryReconcileAttempts: null })
+            .where(and(eq(temuShipOrders.storeId, store.id), inArray(temuShipOrders.deliveryOrderSn, trackedSns),
+              isNotNull(temuShipOrders.inventoryReconcileState)))
+        } catch {
+          console.error("[temu-ship] 已发货订单的本地异常信息写入失败", store.id)
+        }
+        warnings.push(inventoryError + "，请在库存出入的「TEMU发货单同步 → 待对账」核对并补扣")
+      } else if (inventoryError) {
+        warnings.push(inventoryError)
+      }
     }
-    return { ok: true as const, expressBatchSn, warning: followUpWarning }
+    try {
+      await upsertFromOfficial(store.id, built, q.deliveryOrderSns)
+    } catch (err) {
+      const detail = await toWorkbenchError(store.id, err).catch(() => "本地同步暂不可用")
+      warnings.push(`本地发货状态回查失败（${detail}），稍后将自动同步`)
+    }
+    invalidateTemuCache(store.enterpriseId)
+    return { ok: true as const, expressBatchSn, warning: warnings.length ? "官方已发货成功。" + warnings.join("。") : undefined }
   } catch (err) {
-    return { ok: false as const, error: await toWorkbenchError(store.id, err) }
+    const detail = await toWorkbenchError(store.id, err)
+    return { ok: false as const, error: packingResultUnknown ? `${detail}。发货结果待确认，请先刷新并核对官方发货状态` : detail }
   }
 }
 
@@ -2111,7 +2129,7 @@ export interface TemuShipPackageInfo {
 
 /** 发货单包裹查询（package.get，调整包裹弹窗回显） */
 export async function getShipPackagesAction(input: { store: string; deliveryOrderSn: string }) {
-  const guard = await requireTemuStore(input.store, null)
+  const guard = await requireTemuStore(input.store, "temu_ship")
   if (!guard.ok) return { ok: false as const, error: guard.error }
   try {
     const built = await getTemuCallContext(guard.store)
@@ -2254,10 +2272,7 @@ export async function getShipInventoryRefAction(input: {
     }
   let enterpriseId: string
   try {
-    const ctx = await requireEnterpriseContext()
-    if (!ctx.canAccess("temu")) {
-      return { ok: false as const, error: "当前账号没有 TEMU 模块权限" }
-    }
+    const ctx = await requireTemuContext("temu_purchase", "temu_ship")
     enterpriseId = ctx.user.enterpriseId!
   } catch (err) {
     return { ok: false as const, error: err instanceof Error ? err.message : "登录状态失效" }
@@ -2376,10 +2391,7 @@ export async function getSnNamesAction(input: { codes: string[] }) {
   }
   let enterpriseId: string
   try {
-    const ctx = await requireEnterpriseContext()
-    if (!ctx.canAccess("temu")) {
-      return { ok: false as const, error: "当前账号没有 TEMU 模块权限" }
-    }
+    const ctx = await requireTemuContext("temu_products")
     enterpriseId = ctx.user.enterpriseId!
   } catch (err) {
     return { ok: false as const, error: err instanceof Error ? err.message : "登录状态失效" }
@@ -2410,10 +2422,7 @@ export async function getShipOrdersNeedingBarcodeAction(input: { sns: string[] }
   if (sns.length === 0) return { ok: true as const, sns: [] as string[] }
   let enterpriseId: string
   try {
-    const ctx = await requireEnterpriseContext()
-    if (!ctx.canAccess("temu")) {
-      return { ok: false as const, error: "当前账号没有 TEMU 模块权限" }
-    }
+    const ctx = await requireTemuContext("temu_ship")
     enterpriseId = ctx.user.enterpriseId!
   } catch (err) {
     return { ok: false as const, error: err instanceof Error ? err.message : "登录状态失效" }
@@ -2514,10 +2523,7 @@ function parsePrefList(raw: unknown, label: string): TemuLogisticsPrefItem[] {
 export async function getLogisticsConfigAction() {
   let enterpriseId: string
   try {
-    const ctx = await requireEnterpriseContext()
-    if (!ctx.canAccess("temu")) {
-      return { ok: false as const, error: "当前账号没有 TEMU 模块权限" }
-    }
+    const ctx = await requireTemuContext("temu_ship")
     enterpriseId = ctx.user.enterpriseId!
   } catch (err) {
     return { ok: false as const, error: err instanceof Error ? err.message : "登录状态失效" }
@@ -2543,10 +2549,7 @@ export async function updateLogisticsConfigAction(input: {
   let enterpriseId: string
   let userId: string
   try {
-    const ctx = await requireEnterpriseContext()
-    if (!ctx.canAccess("temu_ship")) {
-      return { ok: false as const, error: "当前账号没有 TEMU 发货模块权限" }
-    }
+    const ctx = await requireTemuContext("temu_ship")
     enterpriseId = ctx.user.enterpriseId!
     userId = ctx.user.id
   } catch (err) {
@@ -2618,21 +2621,12 @@ export interface TemuSyncShipOrderRow {
   factoryDirect: boolean
   /** 已有 ship_deduct 流水（幂等键 refId=单号） */
   synced: boolean
+  reconciliationReason: string | null
 }
 
-/** 本企业已扣减（ship_deduct）的发货单号集合 */
-async function loadDeductedSnSet(enterpriseId: string): Promise<Set<string>> {
-  const rows = await db
-    .select({ refId: inventoryMovements.refId })
-    .from(inventoryMovements)
-    .where(
-      and(
-        eq(inventoryMovements.enterpriseId, enterpriseId),
-        eq(inventoryMovements.type, "ship_deduct"),
-        eq(inventoryMovements.refType, "ship_order"),
-      ),
-    )
-  return new Set(rows.map((r) => r.refId).filter((v): v is string => !!v))
+function shipmentHasDeduction(enterpriseId: string) {
+  return sql`exists (select 1 from inventory_movement m where m.enterprise_id = ${enterpriseId}
+    and m.type = 'ship_deduct' and m.ref_type = 'ship_order' and m.ref_id = ${temuShipOrders.deliveryOrderSn})`
 }
 
 /**
@@ -2649,7 +2643,7 @@ export async function getTemuSyncShipOrdersAction(input: {
   toDay?: string
   /** 发货出库筛选：pending=待出库（待仓库收货 [1]，默认）/ done=已出库已收货（[2,3,6]）/
    *  all=全部已发货（[1,2,3,6]，排除 0 未发货/4 退货/5 取消——无扣减意义） */
-  statusGroup?: "pending" | "done" | "all"
+  statusGroup?: "pending" | "done" | "all" | "reconcile"
   onlyUnsynced?: boolean
   /** 发货仓库筛选（卖家发货地址 id；空=全部仓库） */
   warehouseId?: number
@@ -2671,6 +2665,8 @@ export async function getTemuSyncShipOrdersAction(input: {
 > {
   const g = await requireInventory()
   if (!g.ok) return { ok: false, error: g.error }
+  const denied = temuAccessError(g.ctx, "temu_ship")
+  if (denied) return { ok: false, error: denied }
   const { enterpriseId } = g
 
   // 整行取回（StoreRow）：storeName 直接 select、发货仓库标签加载需要店铺上下文。
@@ -2688,17 +2684,20 @@ export async function getTemuSyncShipOrdersAction(input: {
       : input.statusGroup === "all"
         ? [1, 2, 3, 6]
         : [1] // 默认待出库（待仓库收货）：已发出、仓库未确认——正是库存该扣未扣的窗口
+  const reconcile = input.statusGroup === "reconcile"
   const conds = [
     inArray(temuShipOrders.storeId, ids),
-    inArray(temuShipOrders.status, statusList),
-    isNotNull(temuShipOrders.deliverTime),
-    // 工厂直发不参与库存体系（官方同步进来的存量单 factoryDirect 为 null，视同常规单）
-    or(isNull(temuShipOrders.factoryDirect), eq(temuShipOrders.factoryDirect, false)),
+    shipmentAllowsStockDeduction(enterpriseId),
   ]
-  if (input.fromDay && /^\d{4}-\d{2}-\d{2}$/.test(input.fromDay)) {
+  if (reconcile) {
+    conds.push(isNotNull(temuShipOrders.inventoryReconcileState), shipmentConfirmed(), not(shipmentHasDeduction(enterpriseId)))
+  } else {
+    conds.push(inArray(temuShipOrders.status, statusList), isNotNull(temuShipOrders.deliverTime))
+  }
+  if (!reconcile && input.fromDay && /^\d{4}-\d{2}-\d{2}$/.test(input.fromDay)) {
     conds.push(gte(temuShipOrders.deliverTime, new Date(`${input.fromDay}T00:00:00+08:00`)))
   }
-  if (input.toDay && /^\d{4}-\d{2}-\d{2}$/.test(input.toDay)) {
+  if (!reconcile && input.toDay && /^\d{4}-\d{2}-\d{2}$/.test(input.toDay)) {
     const end = new Date(new Date(`${input.toDay}T00:00:00+08:00`).getTime() + 86400_000)
     conds.push(lt(temuShipOrders.deliverTime, end))
   }
@@ -2707,11 +2706,14 @@ export async function getTemuSyncShipOrdersAction(input: {
   // （最新鲜快照；同刻平手取 store_id 最小），子查询限定本次店铺集合防跨企业单号碰撞；
   // 单店唯一键天然无重复，不加
   if (ids.length > 1) {
+    const mirror = alias(temuShipOrders, "x")
     conds.push(
       sql`not exists (
         select 1 from temu_ship_order x
         where x.delivery_order_sn = ${temuShipOrders.deliveryOrderSn}
           and ${inArray(sql`x.store_id`, ids)}
+          ${reconcile ? sql`and x.inventory_reconcile_state is not null and x.factory_direct is not true
+            and ${shipmentConfirmed(mirror)}` : sql``}
           and (
             x.captured_at > ${temuShipOrders.capturedAt}
             or (x.captured_at = ${temuShipOrders.capturedAt} and x.store_id < ${temuShipOrders.storeId})
@@ -2811,7 +2813,7 @@ export async function getTemuSyncShipOrdersAction(input: {
     return product ? (stockByProduct.get(product.id) ?? 0) : 0
   }
 
-  const deducted = await loadDeductedSnSet(enterpriseId)
+  const deducted = await getDeductedShipmentSns(enterpriseId, rows.map((r) => r.order.deliveryOrderSn))
   // 发货仓库标签：按结果中出现的店铺拉 mall.address 映射（30s 缓存、失败空表降级），
   // 再跨店合并全局映射——同主体地址 id 全局唯一，一店标签缺失时另一店可补
   const storeById = new Map(storeRows.map((s) => [s.id, s]))
@@ -2858,6 +2860,8 @@ export async function getTemuSyncShipOrdersAction(input: {
     receiveTime: r.order.receiveTime?.toISOString() ?? null,
     factoryDirect: r.order.factoryDirect ?? false,
     synced: deducted.has(r.order.deliveryOrderSn),
+    reconciliationReason: r.order.inventoryReconcileState && !deducted.has(r.order.deliveryOrderSn)
+      ? r.order.inventoryReconcileError ?? "官方已发货，库存待扣减" : null,
   }))
   if (input.onlyUnsynced) mapped = mapped.filter((r) => !r.synced)
   // 发货仓库筛选选项：当前筛选结果（日期/状态/仅未同步）中出现过的地址，先于仓库
@@ -2895,6 +2899,8 @@ export async function syncTemuShipDeductAction(input: {
 > {
   const g = await requireInventory()
   if (!g.ok) return { ok: false, error: g.error }
+  const denied = temuAccessError(g.ctx, "temu_ship")
+  if (denied) return { ok: false, error: denied }
   const { enterpriseId, ctx } = g
 
   const orders = (input.orders ?? []).filter((o) => o?.storeId && o?.sn).slice(0, 100)
@@ -2904,7 +2910,7 @@ export async function syncTemuShipDeductAction(input: {
   const ownStores = await db
     .select({ id: temuStores.id })
     .from(temuStores)
-    .where(eq(temuStores.enterpriseId, enterpriseId))
+    .where(and(eq(temuStores.enterpriseId, enterpriseId), eq(temuStores.isDemo, false)))
   const ownIds = new Set(ownStores.map((s) => s.id))
   // 按单号去重：同一物理发货单可能被多店同步各落一行（前端列表已跨店去重，此处
   // 防御性兜底）——重复计入会把同单数量算两份，预检误报库存不足
@@ -2923,17 +2929,27 @@ export async function syncTemuShipDeductAction(input: {
   if (!warehouseId) return { ok: false, error: "库存未初始化（无主仓），无法扣减" }
 
   // 已扣单剔除（幂等；预检与扣减都只对未扣单）
-  const deducted = await loadDeductedSnSet(enterpriseId)
+  const deducted = await getDeductedShipmentSns(enterpriseId, [...seenSn])
 
   // 全店合计预检：各店待扣单的货号需求按归一化码合并成总量后与主仓统一比较
   // （库存档案与库存行是企业级，两店发同一货号映射同一 stock 行——逐店独立预检
   //  各自通过与同一库存比较会漏掉跨店合计缺口，扣减阶段才失败产生部分扣减）；
   //  任一货号不足即整体不动，返回缺口明细
-  const toDeduct: Array<{ storeId: string; sns: string[] }> = []
+  const toDeduct: Array<{ storeId: string; sns: string[]; trackedSns: string[] }> = []
   for (const [storeId, sns0] of byStore) {
     const sns = [...new Set(sns0)].filter((sn) => !deducted.has(sn))
     if (sns.length === 0) continue
-    toDeduct.push({ storeId, sns })
+    const eligible = await db.select({
+      sn: temuShipOrders.deliveryOrderSn,
+      reconcileState: temuShipOrders.inventoryReconcileState,
+    }).from(temuShipOrders)
+      .where(and(eq(temuShipOrders.storeId, storeId), inArray(temuShipOrders.deliveryOrderSn, sns),
+        shipmentAllowsStockDeduction(enterpriseId),
+        or(shipmentConfirmed(), shipmentHasDeduction(enterpriseId))))
+    if (eligible.length !== sns.length) {
+      return { ok: false, error: "仅可补扣本店已确认发货的非工厂直发单，请刷新后核对" }
+    }
+    toDeduct.push({ storeId, sns, trackedSns: eligible.filter((r) => r.reconcileState).map((r) => r.sn) })
   }
   const allShortages: Array<{ productCode: string; needed: number; available: number }> = []
   if (toDeduct.length > 0) {
@@ -2957,7 +2973,7 @@ export async function syncTemuShipDeductAction(input: {
 
   let deductedCount = 0
   const errors: string[] = []
-  for (const { storeId, sns } of toDeduct) {
+  for (const { storeId, sns, trackedSns } of toDeduct) {
     const r = await deductShipmentInventory(
       enterpriseId,
       storeId,
@@ -2965,12 +2981,14 @@ export async function syncTemuShipDeductAction(input: {
       warehouseId,
       ctx.user.id,
       "TEMU 后台发货人工核对扣减",
+      trackedSns,
     )
     if (r.error) errors.push(r.error)
     deductedCount += r.deducted
   }
   if (errors.length > 0) {
-    return { ok: false, error: `部分失败（已扣 ${deductedCount} 张）：${errors.join("；")}` }
+    const detail = errors.join("；")
+    return { ok: false, error: deductedCount ? `已扣 ${deductedCount} 张，其他单据需核对：${detail}` : detail }
   }
   return { ok: true, deducted: deductedCount }
 }

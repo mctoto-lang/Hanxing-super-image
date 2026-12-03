@@ -6,6 +6,8 @@ import { useRouter } from "next/navigation"
 import { useState } from "react"
 import { useForm, useWatch } from "react-hook-form"
 import { toast } from "sonner"
+import { BadgeField } from "@/components/model-form/badge-field"
+import { ModelIconUpload } from "@/components/model-form/model-icon-upload"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -16,6 +18,7 @@ import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Textarea } from "@/components/ui/textarea"
 import { getVideoCapabilities, knownVideoModels } from "@/lib/video/capabilities"
 import { videoModelFormSchema, type VideoModelForm } from "@/lib/video/model-form"
 import type { VideoPrices, VideoProtocol } from "@/lib/video/model-types"
@@ -39,6 +42,8 @@ function VideoModelEditor({ scope, row }: { scope: Scope; row?: VideoModelAdminR
   const name = row?.name ?? knownVideoModels(protocol)[0] ?? ""
   const defaults: VideoModelForm = {
     name, protocol, displayName: row?.displayName ?? "", apiKey: "",
+    description: row?.description ?? "", badgeText: row?.badgeText ?? "",
+    badgeColor: row?.badgeColor ?? "", iconUrl: row?.iconUrl ?? null,
     apiEndpoint: row?.apiEndpoint ?? "https://grsai.dakka.com.cn",
     prices: row?.prices ?? initialPrices(protocol, name),
     maxConcurrent: row?.maxConcurrent ?? 2, sortOrder: row?.sortOrder ?? 0, isActive: row?.isActive ?? false,
@@ -46,6 +51,7 @@ function VideoModelEditor({ scope, row }: { scope: Scope; row?: VideoModelAdminR
   const form = useForm<VideoModelForm>({ resolver: standardSchemaResolver(videoModelFormSchema), defaultValues: defaults })
   const selectedProtocol = useWatch({ control: form.control, name: "protocol" })
   const selectedName = useWatch({ control: form.control, name: "name" })
+  const badgeColor = useWatch({ control: form.control, name: "badgeColor" })
   const known = getVideoCapabilities(selectedProtocol, selectedName)
   const names = knownVideoModels(selectedProtocol)
 
@@ -114,6 +120,24 @@ function VideoModelEditor({ scope, row }: { scope: Scope; row?: VideoModelAdminR
             </div>
             <FormField control={form.control} name="displayName" render={({ field }) => (
               <FormItem><FormLabel>展示名称</FormLabel><FormControl><Input {...field} maxLength={200} /></FormControl><FormMessage /></FormItem>
+            )} />
+            <FormField control={form.control} name="description" render={({ field }) => (
+              <FormItem><FormLabel>模型描述（可选）</FormLabel>
+                <FormControl><Textarea {...field} value={field.value ?? ""} maxLength={300} rows={2} /></FormControl>
+                <FormMessage />
+              </FormItem>
+            )} />
+            <FormField control={form.control} name="badgeText" render={({ field }) => (
+              <FormItem><BadgeField text={field.value ?? ""} color={badgeColor ?? ""} onTextChange={field.onChange}
+                onColorChange={(color) => form.setValue("badgeColor", color, { shouldDirty: true })} />
+                <FormMessage />
+              </FormItem>
+            )} />
+            <FormField control={form.control} name="iconUrl" render={({ field }) => (
+              <FormItem><FormLabel>模型图标（可选）</FormLabel>
+                <ModelIconUpload value={field.value ?? null} onChange={field.onChange} />
+                <FormMessage />
+              </FormItem>
             )} />
             <FormField control={form.control} name="apiEndpoint" render={({ field }) => (
               <FormItem><FormLabel>API 基础地址</FormLabel><FormControl><Input type="url" {...field} placeholder="https://…" /></FormControl><FormMessage /></FormItem>

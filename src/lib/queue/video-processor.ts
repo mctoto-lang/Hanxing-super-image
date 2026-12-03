@@ -10,7 +10,9 @@ import { pollVideo, submitVideo, VideoProviderError } from "@/lib/video/provider
 import { finishVideoTask, type VideoTask } from "@/server/services/video-tasks"
 
 const LEASE_MS = 60_000
-const DEADLINE_MS = 2 * 60 * 60_000
+const DEADLINE_HOURS = 2
+const DEADLINE_MS = DEADLINE_HOURS * 60 * 60_000
+const uncertainMessage = `上游尚未确认结果。任务开始满 ${DEADLINE_HOURS} 小时仍未确认时，系统会自动退回预扣积分。`
 const terminal = ["completed", "failed", "cancelled"] as const
 const activeStatuses = sql`('submitting','processing','transferring','uncertain')`
 
@@ -104,7 +106,7 @@ async function callProvider(c: Claim) {
     return
   }
   if (task.status === "submitting" || task.status === "uncertain") {
-    await reschedule(c, { status: "uncertain", error: "中转未返回可查询的结果，等待核对" }, 60_000)
+    await reschedule(c, { status: "uncertain", error: uncertainMessage }, 60_000)
     return
   }
   if (task.status === "transferring" && task.downloadUrl) {
@@ -161,7 +163,7 @@ async function callProvider(c: Claim) {
     else await reschedule(c, { status: "processing", upstreamId: result.id, submittedAt })
   } catch (e) {
     if (e instanceof VideoProviderError && !e.uncertain) await closeClaim(c, undefined, e.message)
-    else await reschedule(c, { status: "uncertain", error: "中转受理结果暂未确认" }, 60_000)
+    else await reschedule(c, { status: "uncertain", error: uncertainMessage }, 60_000)
   }
 }
 

@@ -3,7 +3,7 @@
 import * as React from "react"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useRouter } from "next/navigation"
-import { AtSign, Sparkle, X } from "lucide-react"
+import { Sparkle, X } from "lucide-react"
 import {
   PromptInputBody,
   PromptInputTextarea,
@@ -12,8 +12,8 @@ import {
   PromptInputSubmit,
   type PromptInputStatus,
 } from "@/components/ui/ai-chat-input"
-import { MorphingInfinity } from "@/components/ui/morphing-infinity"
 import { GenerationComposer } from "./generation-composer"
+import { ReferenceUploadButton } from "./reference-upload-button"
 import { ModelPickerPopover } from "@/components/create/model-picker-popover"
 import { SizePickerPopover } from "@/components/create/size-picker-popover"
 import { CreditsRing } from "@/components/create/credits-ring"
@@ -25,7 +25,7 @@ import {
 } from "@/components/ui/tooltip"
 import { submitTaskAction } from "@/server/actions/create"
 import { toast } from "sonner"
-import { cn, toImageSrc } from "@/lib/utils"
+import { toImageSrc } from "@/lib/utils"
 import { uploadImage } from "@/lib/upload/upload-image"
 import { validateReferenceImage } from "@/lib/upload/reference-image"
 import { ConfirmDialog } from "@/components/shared/confirm-dialog"
@@ -56,6 +56,7 @@ import { trackTask } from "@/lib/tasks/global-task-notifier"
  * 未传 conversationId 时自动建会话，通过 onConversationCreated 回调通知。
  */
 export function CreatePromptInput({
+  userId,
   models,
   userCredits,
   enterpriseCredits,
@@ -65,6 +66,7 @@ export function CreatePromptInput({
   onPrefillApplied,
   focusNonce,
 }: {
+  userId: string
   models: CreateModel[]
   userCredits: number
   enterpriseCredits: number
@@ -474,35 +476,8 @@ export function CreatePromptInput({
       onSubmit={handlePromptSubmit} status={status}>
         {/* 左上方：@ 参考图按钮 + 缩略图（@ 按钮始终渲染，Tooltip 提示状态） */}
         <div className="flex items-center gap-2 px-4 pt-3">
-          <TooltipProvider>
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-disabled={refDisabled}
-                    onClick={
-                      refDisabled
-                        ? undefined
-                        : () => fileInputRef.current?.click()
-                    }
-                    className={cn(
-                      "inline-flex size-8 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus:outline-none",
-                      refDisabled &&
-                        "cursor-not-allowed opacity-50 hover:bg-transparent hover:text-muted-foreground",
-                    )}
-                  />
-                }
-              >
-                {uploading ? (
-                  <MorphingInfinity className="size-4" />
-                ) : (
-                  <AtSign className="size-4" />
-                )}
-              </TooltipTrigger>
-              <TooltipContent side="top">{refTooltip}</TooltipContent>
-            </Tooltip>
-          </TooltipProvider>
+          <ReferenceUploadButton label="上传参考图" tooltip={refTooltip} disabled={refDisabled}
+            uploading={uploading} onClick={() => fileInputRef.current?.click()} />
 
           {/* 参考图缩略图（悬停在对话框上方显示放大预览，渐入渐出） */}
           {referenceImages.map((url, i) => (
@@ -594,6 +569,8 @@ export function CreatePromptInput({
           <PromptInputTools>
             {/* 模型选择 */}
             <ModelPickerPopover
+              pinScope={"image:" + userId}
+              label="图片模型"
               models={models}
               value={modelId}
               onChange={handleModelChange}

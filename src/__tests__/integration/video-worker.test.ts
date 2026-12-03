@@ -119,15 +119,14 @@ async function queued(protocol: VideoProtocol) {
   })
 }
 async function awaitStatus(id: string, status: string) {
-  let record
-  await vi.waitFor(
+  return vi.waitFor(
     async () => {
-      ;[record] = await db.select().from(videoTasks).where(eq(videoTasks.id, id))
+      const [record] = await db.select().from(videoTasks).where(eq(videoTasks.id, id))
       expect(record?.status).toBe(status)
+      return record!
     },
     { timeout: 8000, interval: 35 },
   )
-  return record!
 }
 function start() {
   running = true
@@ -165,14 +164,29 @@ describe("视频 worker 租约、并发与结算", () => {
     const events = await db.select().from(creditTransactions).where(eq(creditTransactions.taskId, id))
     expect(events.map((e) => e.amount).sort((a, b) => a - b)).toEqual([-40, 22])
   })
-  it("即梦断线进入待核对，未重复投递；过期退回预扣", async () => {
+  it("即梦断线只投一次，第 119 分钟仍等待，第 121 分钟只退一次预扣", async () => {
     adapters.submit.mockRejectedValue(new VideoProviderError("连接中断", true))
     const id = await queued("jimeng")
     start()
-    await awaitStatus(id, "uncertain")
+    const pending = await awaitStatus(id, "uncertain")
+    expect(pending.error).toContain("2 小时")
+    running = false
+    await Promise.all(loops.splice(0))
+    await db.update(videoTasks)
+      .set({ startedAt: new Date(Date.now() - 119 * 60_000), nextPollAt: new Date() })
+      .where(eq(videoTasks.id, id))
+    start()
+    await vi.waitFor(async () => {
+      const [row] = await db.select().from(videoTasks).where(eq(videoTasks.id, id))
+      expect(row?.status).toBe("uncertain")
+      expect(row?.error).toContain("自动退回预扣积分")
+      expect(row?.nextPollAt?.getTime()).toBeGreaterThan(Date.now() + 30_000)
+    })
+    const beforeDeadline = await db.select().from(creditTransactions).where(eq(creditTransactions.taskId, id))
+    expect(beforeDeadline.map((r) => r.amount)).toEqual([-40])
     await db
       .update(videoTasks)
-      .set({ startedAt: new Date(Date.now() - 3 * 3600000), nextPollAt: new Date() })
+      .set({ startedAt: new Date(Date.now() - 121 * 60_000), nextPollAt: new Date() })
       .where(eq(videoTasks.id, id))
     await awaitStatus(id, "failed")
     expect(adapters.submit).toHaveBeenCalledTimes(1)

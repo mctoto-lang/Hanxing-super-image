@@ -49,7 +49,7 @@ export function TemuPublishPanel({
   store,
 }: {
   /** 当前选中可发布店（全托+token 有效）；undefined=无可发布店 */
-  store?: TemuStoreBrief
+  store?: Pick<TemuStoreBrief, "id" | "name" | "mallName">
 }) {
   const [view, setView] = useState<"publish" | "records">("publish")
   const [templates, setTemplates] = useState<TemuPublishTemplateRow[]>([])

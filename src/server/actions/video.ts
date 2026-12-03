@@ -1,11 +1,13 @@
 "use server"
 
-import { and, desc, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-orm"
+import { and, asc, desc, eq, exists, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm"
 import { z } from "zod"
+import { revalidatePath } from "next/cache"
 import { db } from "@/db/client"
 import { videoBatches, videoConversations, videoStatusEnum, videoTasks } from "@/db/schema"
 import { requireEnterpriseContext } from "@/lib/auth/session"
 import { referenceSeconds } from "@/lib/video/billing"
+import { MAX_VIDEO_CREATION_COUNT, terminalVideoStatuses } from "@/lib/video/model-types"
 import {
   createVideoBatch,
   createVideoSubmission,
@@ -61,11 +63,17 @@ export async function submitVideoAction(
 }
 
 export async function submitVideoConversationAction(
-  draft: unknown, conversationId: string | null, requestId: string, credits: number, revision: string,
+  draft: unknown, conversationId: string | null, requestId: string, credits: number, revision: string, count = 1,
 ) {
-  return action(async () => createVideoSubmission(await requireEnterpriseContext(), [draft], requestId,
-    [z.number().int().nonnegative().parse(credits)], [z.string().length(64).parse(revision)],
-    z.uuid().nullable().parse(conversationId)))
+  return action(async () => {
+    const ctx = await requireEnterpriseContext()
+    const quantity = z.number().int().min(1, "至少生成 1 个视频")
+      .max(MAX_VIDEO_CREATION_COUNT, "每次最多生成 4 个视频").parse(count)
+    const unitCredits = z.number().int().nonnegative().parse(credits)
+    const modelRevision = z.string().length(64).parse(revision)
+    return createVideoSubmission(ctx, [draft], requestId, [unitCredits], [modelRevision],
+      z.uuid().nullable().parse(conversationId), quantity)
+  })
 }
 
 async function conversationScope(id: string) {
@@ -134,6 +142,49 @@ export async function cancelVideoAction(id: string) {
 }
 
 const day = z.iso.date().optional()
+const cursor = z.object({ createdAt: z.coerce.date(), id: z.uuid() })
+const deliveredVideo = and(eq(videoTasks.status, "completed"), isNotNull(videoTasks.resultUrl), ne(videoTasks.resultUrl, ""))
+
+function ownedTasks(enterpriseId: string, userId: string) {
+  return and(eq(videoTasks.enterpriseId, enterpriseId), eq(videoTasks.userId, userId), isNull(videoTasks.deletedAt))
+}
+
+export async function deleteVideoConversationBatchAction(conversationId: string, batchId: string) {
+  return action(async () => {
+    const ctx = await requireEnterpriseContext()
+    const enterpriseId = requireVideoAccess(ctx)
+    const userId = ctx.user.id
+    const id = z.uuid().parse(batchId)
+    const conversation = ownedVideoConversation(enterpriseId, userId, z.uuid().parse(conversationId))
+    await db.transaction(async tx => {
+      const [batch] = await tx.select({ id: videoBatches.id }).from(videoBatches)
+        .innerJoin(videoConversations, eq(videoBatches.conversationId, videoConversations.id))
+        .where(and(conversation, eq(videoBatches.id, id), eq(videoBatches.enterpriseId, enterpriseId), eq(videoBatches.userId, userId)))
+        .for("update", { of: videoBatches })
+      if (!batch) throw new Error("未找到该会话的批次")
+      const scope = and(eq(videoTasks.batchId, id), eq(videoTasks.enterpriseId, enterpriseId), eq(videoTasks.userId, userId))
+      const tasks = await tx.select({ status: videoTasks.status }).from(videoTasks).where(scope)
+        .orderBy(asc(videoTasks.id)).for("update")
+      if (tasks.some(task => !terminalVideoStatuses.has(task.status))) throw new Error("请等整批视频结束后再删除")
+      await tx.update(videoTasks).set({ deletedAt: new Date(), favoritedAt: null }).where(and(scope, isNull(videoTasks.deletedAt)))
+    })
+    revalidatePath("/video/create")
+    revalidatePath("/video/works")
+  })
+}
+
+export async function setVideoFavoriteAction(id: string, favorite: boolean) {
+  return action(async () => {
+    const ctx = await requireEnterpriseContext()
+    const [updated] = await db.update(videoTasks)
+      .set({ favoritedAt: z.boolean().parse(favorite) ? sql`coalesce(${videoTasks.favoritedAt}, now())` : null })
+      .where(and(ownedTasks(requireVideoAccess(ctx), ctx.user.id), deliveredVideo, eq(videoTasks.id, z.uuid().parse(id))))
+      .returning({ favoritedAt: videoTasks.favoritedAt })
+    if (!updated) throw new Error("视频作品不存在")
+    return updated
+  })
+}
+
 const historyFilter = z.object({
   status: z.enum(videoStatusEnum.enumValues).optional(),
   scenario: z.enum(["create", "replicate", "commerce", "batch"]).optional(),
@@ -143,54 +194,62 @@ const historyFilter = z.object({
   taskId: z.uuid().optional(),
   taskIds: z.array(z.uuid()).min(1).max(20).optional(),
   conversationId: z.uuid().optional(),
-  before: z.object({ createdAt: z.coerce.date(), id: z.uuid() }).optional(),
+  before: cursor.optional(),
+  completedOnly: z.boolean().optional(),
+  favoritesOnly: z.boolean().optional(),
   from: day,
   to: day,
   page: z.number().int().min(1).max(100000).default(1),
 })
+function selectWorks() {
+  return db
+    .select({
+      id: videoTasks.id,
+      batchId: videoTasks.batchId,
+      batchCreatedAt: videoBatches.createdAt,
+      conversationId: sql<string | null>`case when ${videoConversations.deletedAt} is null then ${videoBatches.conversationId} end`,
+      brief: videoTasks.brief,
+      publishCopy: videoTasks.publishCopy,
+      status: videoTasks.status,
+      scenario: videoTasks.scenario,
+      prompt: videoTasks.prompt,
+      modelId: videoTasks.modelId,
+      modelName: videoTasks.modelName,
+      input: videoTasks.input,
+      aspectRatio: videoTasks.aspectRatio,
+      requestedResolution: videoTasks.requestedResolution,
+      requestedSeconds: videoTasks.requestedSeconds,
+      estimatedCredits: videoTasks.estimatedCredits,
+      actualCredits: videoTasks.actualCredits,
+      actualResolution: videoTasks.actualResolution,
+      actualSeconds: videoTasks.actualSeconds,
+      priceSnapshot: videoTasks.priceSnapshot,
+      resultUrl: videoTasks.resultUrl,
+      favoritedAt: videoTasks.favoritedAt,
+      error: videoTasks.error,
+      progress: videoTasks.progress,
+      createdAt: videoTasks.createdAt,
+      startedAt: videoTasks.startedAt,
+      completedAt: videoTasks.completedAt,
+    })
+    .from(videoTasks)
+    .innerJoin(videoBatches, eq(videoTasks.batchId, videoBatches.id))
+    .leftJoin(videoConversations, eq(videoBatches.conversationId, videoConversations.id))
+}
+
 export async function listVideoWorksAction(raw: unknown = {}) {
   return action(async () => {
     const ctx = await requireEnterpriseContext()
     const scope = requireVideoAccess(ctx)
     const f = historyFilter.parse(raw)
-    // The client cursor is a JS Date, so ties within a millisecond are ordered by task ID.
+    // JavaScript cursors carry millisecond timestamps. Use the ID for ties.
     const orderTime = sql`date_trunc('milliseconds', ${videoTasks.createdAt})`
-    return db
-      .select({
-        id: videoTasks.id,
-        batchId: videoTasks.batchId,
-        conversationId: sql<string | null>`case when ${videoConversations.deletedAt} is null then ${videoBatches.conversationId} end`,
-        brief: videoTasks.brief,
-        publishCopy: videoTasks.publishCopy,
-        status: videoTasks.status,
-        scenario: videoTasks.scenario,
-        prompt: videoTasks.prompt,
-        modelId: videoTasks.modelId,
-        modelName: videoTasks.modelName,
-        input: videoTasks.input,
-        aspectRatio: videoTasks.aspectRatio,
-        requestedResolution: videoTasks.requestedResolution,
-        requestedSeconds: videoTasks.requestedSeconds,
-        estimatedCredits: videoTasks.estimatedCredits,
-        actualCredits: videoTasks.actualCredits,
-        actualResolution: videoTasks.actualResolution,
-        actualSeconds: videoTasks.actualSeconds,
-        priceSnapshot: videoTasks.priceSnapshot,
-        resultUrl: videoTasks.resultUrl,
-        error: videoTasks.error,
-        progress: videoTasks.progress,
-        createdAt: videoTasks.createdAt,
-        startedAt: videoTasks.startedAt,
-        completedAt: videoTasks.completedAt,
-      })
-      .from(videoTasks)
-      .innerJoin(videoBatches, eq(videoTasks.batchId, videoBatches.id))
-      .leftJoin(videoConversations, eq(videoBatches.conversationId, videoConversations.id))
+    return selectWorks()
       .where(
         and(
-          eq(videoTasks.enterpriseId, scope),
-          eq(videoTasks.userId, ctx.user.id),
-          isNull(videoTasks.deletedAt),
+          ownedTasks(scope, ctx.user.id),
+          f.completedOnly || f.favoritesOnly ? deliveredVideo : undefined,
+          f.favoritesOnly ? isNotNull(videoTasks.favoritedAt) : undefined,
           f.before ? or(lt(orderTime, f.before.createdAt.toISOString()),
             and(eq(orderTime, f.before.createdAt.toISOString()), lt(videoTasks.id, f.before.id))) : undefined,
           f.taskId ? eq(videoTasks.id, f.taskId) : undefined,
@@ -211,5 +270,33 @@ export async function listVideoWorksAction(raw: unknown = {}) {
       .orderBy(desc(orderTime), desc(videoTasks.id))
       .limit(21)
       .offset((f.page - 1) * 20)
+  })
+}
+
+/** Page by submission, so the last batch on a page is always complete. */
+export async function listVideoConversationGroupsAction(conversationId: string, before?: { id: string; createdAt: Date }) {
+  return action(async () => {
+    const ctx = await requireEnterpriseContext()
+    const enterpriseId = requireVideoAccess(ctx)
+    const owner = ownedTasks(enterpriseId, ctx.user.id)
+    const conversation = ownedVideoConversation(enterpriseId, ctx.user.id, z.uuid().parse(conversationId))
+    const boundary = cursor.optional().parse(before)
+    const time = sql`date_trunc('milliseconds', ${videoBatches.createdAt})`
+    const limit = 10
+    const batches = db.select({ id: videoBatches.id }).from(videoBatches)
+      .innerJoin(videoConversations, eq(videoBatches.conversationId, videoConversations.id))
+      .where(and(conversation, eq(videoBatches.enterpriseId, enterpriseId), eq(videoBatches.userId, ctx.user.id),
+        exists(db.select({ id: videoTasks.id }).from(videoTasks).where(and(owner, eq(videoTasks.batchId, videoBatches.id)))),
+        boundary ? or(lt(time, boundary.createdAt.toISOString()), and(eq(time, boundary.createdAt.toISOString()), lt(videoBatches.id, boundary.id))) : undefined))
+      .orderBy(desc(time), desc(videoBatches.id)).limit(limit + 1)
+    const rows = await selectWorks().where(and(owner, inArray(videoTasks.batchId, batches)))
+      .orderBy(desc(time), desc(videoBatches.id), asc(videoTasks.createdAt), asc(videoTasks.id))
+    const groups: { id: string; createdAt: Date; rows: typeof rows }[] = []
+    for (const row of rows) {
+      const last = groups.at(-1)
+      if (last?.id === row.batchId) last.rows.push(row)
+      else groups.push({ id: row.batchId, createdAt: row.batchCreatedAt, rows: [row] })
+    }
+    return { groups: groups.slice(0, limit), more: groups.length > limit }
   })
 }

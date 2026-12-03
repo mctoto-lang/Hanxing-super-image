@@ -6,8 +6,9 @@ import { videoModels, videoBatches, videoConversations, videoTasks } from "@/db/
 import type { UserContext } from "@/lib/auth/session"
 import { referenceSeconds, videoPrice } from "@/lib/video/billing"
 import { validVideoDuration } from "@/lib/video/capabilities"
-import { marketingStyles, marketingTools, replicateModes } from "@/lib/video/workflows"
+import { marketingNeedsSourceVideo, marketingStyles, marketingTools, replicateModes } from "@/lib/video/workflows"
 import { getVideoInputMetadata } from "@/lib/video/media"
+import { MAX_VIDEO_CREATION_COUNT } from "@/lib/video/model-types"
 import { deductUserCredits, refundUserCredits, type DbTx } from "./credits-service"
 import { checkVideoModelAccess } from "./video-models"
 
@@ -98,13 +99,10 @@ async function prepareDraft(ctx: UserContext, draft: VideoDraft, model: Model) {
   if (input.lastFrame && !input.firstFrame) throw new Error("请先选择首帧")
   if (cap.frames === "pair" && input.firstFrame && !input.lastFrame)
     throw new Error("该模型需要同时提供首帧和尾帧")
-  if (draft.scenario === "replicate" && !input.videos?.length) throw new Error("复刻需要参考视频")
   const brief = draft.brief
   if ((brief?.replicateMode && draft.scenario !== "replicate") || (brief?.marketingTool && draft.scenario !== "commerce"))
     throw new Error("工具与任务来源不匹配")
-  if (brief?.replicateMode && brief.replicateMode !== "creative" && !input.images?.length)
-    throw new Error(brief.replicateMode === "motion" ? "请添加角色图" : "请添加用于替换的主体图")
-  if ((brief?.marketingTool === "replicate" || brief?.marketingTool === "swap") && !input.videos?.length)
+  if (marketingNeedsSourceVideo(brief?.marketingTool) && !input.videos?.length)
     throw new Error("请添加源视频")
   if (brief?.marketingTool && !brief.productImage) throw new Error("请选择商品图")
   if ([brief?.productImage, brief?.characterImage].some(url => url && url !== input.firstFrame && !input.images?.includes(url)))
@@ -177,6 +175,7 @@ export async function createVideoSubmission(
   expected: number[],
   revisions?: string[],
   conversation?: string | null,
+  copies = 1,
 ) {
   const enterpriseId = requireVideoAccess(ctx)
   const userId = ctx.user.id
@@ -189,14 +188,20 @@ export async function createVideoSubmission(
   const receipt = { batchId: videoBatches.id, conversationId: videoBatches.conversationId }
   const [existing] = await db.select(receipt).from(videoBatches).where(duplicate)
   if (existing) return existing
-  const rows = await prepareVideoRows(ctx, raw)
+  const prepared = await prepareVideoRows(ctx, raw)
   if (
-    expected.length !== rows.length ||
-    rows.some((r, i) => r.estimatedCredits !== expected[i] || (revisions && revisions[i] !== r.revision))
+    expected.length !== prepared.length ||
+    (revisions && revisions.length !== prepared.length) ||
+    prepared.some((r, i) => r.estimatedCredits !== expected[i] || (revisions && revisions[i] !== r.revision))
   )
     throw new Error("报价已更新，请重新查看并确认")
-  if (conversation !== undefined && (rows.length !== 1 || rows[0]!.scenario === "batch"))
-    throw new Error("会话每次仅提交一个视频")
+  if (copies !== 1 && (!Number.isInteger(copies) || copies < 1 || copies > MAX_VIDEO_CREATION_COUNT ||
+    conversation === undefined || prepared.length !== 1 || prepared[0]!.scenario !== "create"))
+    throw new Error("视频创作会话每次可提交 1–4 个视频")
+  const rows = copies === 1 ? prepared : Array.from({ length: copies }, () => prepared[0]!)
+  if (conversation !== undefined && (rows.length > MAX_VIDEO_CREATION_COUNT ||
+    rows.some((row) => row.scenario === "batch" || (rows.length > 1 && row.scenario !== "create"))))
+    throw new Error("视频创作会话每次可提交 1–4 个视频")
   return db.transaction(async (tx) => {
     const [batch] = await tx
       .insert(videoBatches)

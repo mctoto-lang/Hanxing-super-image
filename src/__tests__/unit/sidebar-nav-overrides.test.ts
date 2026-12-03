@@ -33,7 +33,7 @@ const mkCtx = (over: {
           navTitleOverrides: {},
           ...over.enterprise,
         } as unknown as EnterpriseRow)
-  const accessibleModules = over.modules ?? ["chat", "temu", "inventory", "create", "workspace"]
+  const accessibleModules = over.modules ?? ["chat", "temu", "temu_publish", "inventory", "create", "workspace"]
   return {
     user: {
       id: "u1",
@@ -84,6 +84,11 @@ describe("resolveNavTitle 优先级", () => {
 })
 
 describe("buildNavMain 应用映射", () => {
+  it("只有同时开通 TEMU 和商品发布时才显示刊登模板", () => {
+    for (const modules of [["temu"], ["temu_publish"]] as ModuleName[][]) {
+      expect(titlesOf(mkCtx({ modules })).map((t) => t.title)).not.toContain("TEMU刊登模板")
+    }
+  })
   it("默认（无企业上下文=超管视角之外的直连渲染）：TEMU/刊登模板为默认名", () => {
     const titles = titlesOf(mkCtx({ enterprise: null })).map((t) => t.title)
     expect(titles).toContain("店铺管理")
@@ -177,7 +182,7 @@ describe("video/selection 占位导航", () => {
     ])
     const video = groups.find((g) => g.title === "视频生成")
     expect(video?.items?.map((i) => i.title)).toEqual([
-      "视频生成",
+      "视频创作",
       "视频复刻",
       "营销工具",
       "我的作品",

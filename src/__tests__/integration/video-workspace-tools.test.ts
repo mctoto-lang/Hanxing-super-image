@@ -6,9 +6,11 @@ import { creditTransactions, enterprises, users, videoConversations, videoModels
 import { requireEnterpriseContext } from "@/lib/auth/session"
 import { encrypt } from "@/lib/crypto"
 import { getVideoCapabilities } from "@/lib/video/capabilities"
+import { buildVideoRequest } from "@/lib/video/providers"
+import { replicateModes, replication, videoWorkflowPrompt } from "@/lib/video/workflows"
 import { runVideoQueue } from "@/lib/queue/video-processor"
 import { createVideoSubmission, prepareVideoRows, type VideoDraft } from "@/server/services/video-tasks"
-import { listVideoWorksAction } from "@/server/actions/video"
+import { listVideoWorksAction, quoteVideoAction, submitVideoAction } from "@/server/actions/video"
 
 const session = vi.hoisted(() => ({ id: "" }))
 const provider = vi.hoisted(() => ({ submit: vi.fn() }))
@@ -74,4 +76,36 @@ describe("视频工作区端到端任务流（隔离的上游和媒体适配器�
     expect(next.ok && next.data.map(row => row.id)).toEqual(all.data.slice(1).map(row => row.id))
     await expect(prepareVideoRows(ctx, [{ ...ad, brief: { ...ad.brief, productImage: "outside.jpg" } }])).rejects.toThrow("不在本次素材")
   }, 25000)
+
+  it("H3 的三种复刻能力可用纯文字或自带图片报价提交并生成对应的模型请求", async () => {
+    const h3 = randomUUID()
+    await db.insert(videoModels).values({ id: h3, enterpriseId: tenant, protocol: "grsai", displayName: "MiniMax H3", name: "minimax-h3",
+      apiEndpoint: "https://fixture.invalid", apiKeyEncrypted: encrypt("fixture"), isActive: true,
+      capabilities: getVideoCapabilities("grsai", "minimax-h3")!, prices: { "768p": { input: 1, output: 2 } } })
+    for (const [index, mode] of [...replicateModes, "motion" as const].entries()) {
+      const images = index === 3 ? ["role.jpg"] : []
+      const prompt = replication[mode].prompt
+      const draft: VideoDraft = { scenario: "replicate", modelId: h3, prompt, brief: { replicateMode: mode }, input: { images },
+        aspectRatio: "9:16", requestedSeconds: 5, requestedResolution: "768p" }
+      const quote = await quoteVideoAction([draft])
+      if (!quote.ok) throw new Error(quote.error)
+      const [item] = quote.data
+      expect(item).toMatchObject({ inputSeconds: 0, credits: 10 })
+      const receipt = await submitVideoAction([draft], randomUUID(), [10], [item!.revision])
+      if (!receipt.ok) throw new Error(receipt.error)
+      const [row] = await db.select().from(videoTasks).where(eq(videoTasks.batchId, receipt.data))
+      expect(row).toMatchObject({ input: { videos: [], images }, prompt, brief: { replicateMode: mode } })
+      const body = buildVideoRequest({ protocol: "grsai", apiEndpoint: "https://fixture.invalid", apiKey: "test", name: "minimax-h3" }, {
+        ...row!.input, prompt: videoWorkflowPrompt(row!.prompt, row!.brief, row!.input),
+        ratio: row!.aspectRatio, resolution: row!.requestedResolution, duration: row!.requestedSeconds })
+      expect(body).not.toHaveProperty("videos")
+      if (images.length) {
+        expect(body).toHaveProperty("images", images)
+        expect(body.prompt).toContain("图片")
+      } else {
+        expect(body.prompt).toBe(prompt)
+        expect(body).not.toHaveProperty("images")
+      }
+    }
+  })
 })

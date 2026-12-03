@@ -14,10 +14,13 @@ import {
 import { encrypt } from "@/lib/crypto"
 import { createHash } from "node:crypto"
 import { manualMovementAction } from "@/server/actions/inventory"
+import { upsertShipOrderRows } from "@/server/services/temu-sync"
 import {
   getShipInventoryRefAction,
   getShipOrdersNeedingBarcodeAction,
+  getTemuSyncShipOrdersAction,
   sendPackingAction,
+  syncTemuShipDeductAction,
 } from "@/server/actions/temu-ship"
 
 /**
@@ -83,12 +86,14 @@ async function getMainStock(productId: string) {
 
 /** mock fetch：packing.send 成功返回批次号；shiporderv2 回查空 */
 let packingCalls = 0
-function mockLinkFetch() {
+function mockLinkFetch(onPacking?: () => Promise<void | Response>) {
   return vi.fn(async (_url: string, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body)) as { type: string }
     let result: unknown = {}
     if (body.type === "bg.shiporder.packing.send") {
       packingCalls++
+      const reply = await onPacking?.()
+      if (reply) return reply
       result = { expressBatchSn: "EBLINKTEST" }
     } else if (body.type === "bg.shiporderv2.get") {
       result = { total: 0, list: [] }
@@ -446,5 +451,162 @@ describe("装箱发货 × 库存联动", () => {
     const r2 = await getShipOrdersNeedingBarcodeAction({ sns: [snOf("BLOCK")] })
     expect(r2.ok).toBe(true)
     if (r2.ok) expect(r2.sns).toHaveLength(0)
+  })
+
+  it("官方已受理但库存被其他业务用完时可跨日期对账，并发补扣只产生一笔流水", async () => {
+    const sn = snOf("RECONCILE")
+    const code = "B9701"
+    const [product] = await db.insert(inventoryProducts)
+      .values({ enterpriseId: entId, productCode: code, name: "待对账款", createdBy: userId }).returning()
+    const movement = (type: "manual_in" | "manual_out") => manualMovementAction({
+      productId: product!.id, warehouseId: mainWhId, type, qty: 6, reason: "对账测试",
+    })
+    const orderFilter = and(eq(temuShipOrders.storeId, storeId), eq(temuShipOrders.deliveryOrderSn, sn))
+    const reconcile = () => getTemuSyncShipOrdersAction({
+      statusGroup: "reconcile", fromDay: "2000-01-01", toDay: "2000-01-02",
+    })
+    const retry = () => syncTemuShipDeductAction({ orders: [{ storeId, sn }] })
+    await insertShipRow(sn, code, 6)
+    expect((await movement("manual_in")).ok).toBe(true)
+    const callsBefore = packingCalls
+    vi.stubGlobal("fetch", mockLinkFetch(async () => {
+      expect(await getMainStock(product!.id)).toBe(6)
+      const [order] = await db.select().from(temuShipOrders).where(orderFilter)
+      expect(order?.inventoryReconcileState).toBe("submitted")
+      expect((await movement("manual_out")).ok).toBe(true)
+    }))
+    try {
+      const response = await sendPackingAction({ store: storeId, deliveryOrderSns: [sn], ...SEND_PAYLOAD })
+      expect(response).toMatchObject({ ok: true, warning: expect.stringContaining("待对账") })
+      const [pending] = await db.select().from(temuShipOrders).where(orderFilter)
+      expect(pending).toMatchObject({ inventoryReconcileState: "pending", inventoryReconcileError: expect.any(String) })
+      const list = await reconcile()
+      expect(list.ok && list.rows.find((r) => r.deliveryOrderSn === sn)).toMatchObject({
+        synced: false, reconciliationReason: pending!.inventoryReconcileError,
+      })
+      expect(await retry()).toMatchObject({ ok: false, shortages: [{ productCode: code, available: 0, needed: 6 }] })
+      expect((await movement("manual_in")).ok).toBe(true)
+      const retries = await Promise.all([retry(), retry()])
+      expect(retries).toEqual(expect.arrayContaining([{ ok: true, deducted: 1 }, { ok: true, deducted: 0 }]))
+      const ledger = await db.select().from(inventoryMovements)
+        .where(and(eq(inventoryMovements.enterpriseId, entId), eq(inventoryMovements.refId, sn)))
+      expect(ledger.map((m) => m.qtyChange)).toEqual([-6])
+      expect(await getMainStock(product!.id)).toBe(0)
+      const [settled] = await db.select().from(temuShipOrders).where(orderFilter)
+      expect(settled).toMatchObject({ inventoryReconcileState: null, inventoryReconcileError: null })
+      const after = await reconcile()
+      expect(after.ok && after.rows.some((r) => r.deliveryOrderSn === sn)).toBe(false)
+      expect(packingCalls - callsBefore).toBe(1)
+    } finally {
+      vi.stubGlobal("fetch", fetchMock)
+    }
+  })
+
+  it("发货请求中断后，须等官方快照确认才可补扣，货号缺失时保留待对账", async () => {
+    const sn = snOf("INTERRUPTED")
+    const filter = and(eq(temuShipOrders.storeId, storeId), eq(temuShipOrders.deliveryOrderSn, sn))
+    const retry = () => syncTemuShipDeductAction({ orders: [{ storeId, sn }] })
+    const visible = async () => {
+      const list = await getTemuSyncShipOrdersAction({ statusGroup: "reconcile" })
+      expect(list.ok).toBe(true)
+      return list.ok && list.rows.some((r) => r.deliveryOrderSn === sn)
+    }
+    await insertShipRow(sn, "B9001", 1)
+    await db.update(temuShipOrders).set({ inventoryReconcileState: "submitted" }).where(filter)
+    expect(await visible()).toBe(false)
+    expect(await retry()).toMatchObject({ ok: false })
+    const official = { deliveryOrderSn: sn, status: 1, deliverTime: Date.now(), deliverSkcNum: 1 }
+    await upsertShipOrderRows(storeId, new Date(), [official])
+    expect(await visible()).toBe(true)
+    expect(await retry()).toMatchObject({ ok: false, error: expect.stringContaining("货号档案") })
+    expect(await visible()).toBe(true)
+    await upsertShipOrderRows(storeId, new Date(), [{ ...official, skcExtCode: "B9001" }])
+    expect(await retry()).toMatchObject({ ok: true, deducted: 1 })
+    expect(await visible()).toBe(false)
+  })
+
+  it.each([4, 5])("状态 %i 的单据从对账和补扣中排除，包括仍显示待扣的旧镜像", async status => {
+    const sn = snOf("TERMINAL" + status)
+    const [mirror] = await db.insert(temuStores).values({ enterpriseId: entId, name: "终态镜像" + status }).returning()
+    await insertShipRow(sn, "B9001", 2)
+    await insertShipRow(sn, "B9001", 2, mirror!.id)
+    const atStore = (id: string) => and(eq(temuShipOrders.storeId, id), eq(temuShipOrders.deliveryOrderSn, sn))
+    await db.update(temuShipOrders).set({ inventoryReconcileState: "pending", capturedAt: new Date(0) }).where(atStore(storeId))
+    await db.update(temuShipOrders).set({ inventoryReconcileState: "pending", status }).where(atStore(mirror!.id))
+    const list = await getTemuSyncShipOrdersAction({ statusGroup: "reconcile" })
+    expect(list.ok && list.rows.some(row => row.deliveryOrderSn === sn)).toBe(false)
+    for (const id of [storeId, mirror!.id]) {
+      expect(await syncTemuShipDeductAction({ orders: [{ storeId: id, sn }] })).toMatchObject({ ok: false })
+    }
+    const movements = await db.select().from(inventoryMovements)
+      .where(and(eq(inventoryMovements.enterpriseId, entId), eq(inventoryMovements.refId, sn)))
+    expect(movements).toHaveLength(0)
+  })
+
+  it("明确拒绝撤回自己的意图，另一店工厂直发后原店和新镜像都不能补扣", async () => {
+    const sn = snOf("REJECTDIRECT")
+    await insertShipRow(sn, "B9001", 2)
+    const atStore = (id: string) => and(eq(temuShipOrders.storeId, id), eq(temuShipOrders.deliveryOrderSn, sn))
+    vi.stubGlobal("fetch", mockLinkFetch(async () => Response.json({ success: false, errorCode: 2000000, errorMsg: "物流参数错误" })))
+    try {
+      expect(await sendPackingAction({ store: storeId, deliveryOrderSns: [sn], ...SEND_PAYLOAD })).toMatchObject({ ok: false })
+      const [rejected] = await db.select().from(temuShipOrders).where(atStore(storeId))
+      expect(rejected).toMatchObject({ inventoryReconcileState: null, inventoryReconcileAttempts: null })
+    } finally { vi.stubGlobal("fetch", fetchMock) }
+    const [other] = await db.insert(temuStores).values({ enterpriseId: entId, name: "实际直发店",
+      accessTokenEncrypted: encrypt("test-direct"), tokenState: "active", mallType: "full" }).returning()
+    await insertShipRow(sn, "B9001", 2, other!.id)
+    expect(await sendPackingAction({ store: other!.id, deliveryOrderSns: [sn], factoryDirect: true, ...SEND_PAYLOAD })).toMatchObject({ ok: true })
+    const [late] = await db.insert(temuStores).values({ enterpriseId: entId, name: "直发后同步的店" }).returning()
+    await insertShipRow(sn, "B9001", 2, late!.id)
+    await db.update(temuShipOrders).set({ status: 1, deliverTime: new Date(), inventoryReconcileState: "submitted" }).where(atStore(late!.id))
+    for (const statusGroup of ["reconcile", "all"] as const) {
+      const list = await getTemuSyncShipOrdersAction({ statusGroup })
+      expect(list.ok && list.rows.some(row => row.deliveryOrderSn === sn)).toBe(false)
+    }
+    for (const id of [storeId, late!.id]) {
+      expect(await syncTemuShipDeductAction({ orders: [{ storeId: id, sn }] })).toMatchObject({ ok: false })
+    }
+  })
+
+  it("同单另一请求结果未知时，明确拒绝只撤销本次意图", async () => {
+    const sn = snOf("TWOPACKS")
+    await insertShipRow(sn, "B9001", 1)
+    const row = async () => (await db.select().from(temuShipOrders)
+      .where(and(eq(temuShipOrders.storeId, storeId), eq(temuShipOrders.deliveryOrderSn, sn))))[0]!
+    const send = () => sendPackingAction({ store: storeId, deliveryOrderSns: [sn], ...SEND_PAYLOAD })
+    const callsBefore = packingCalls
+    vi.stubGlobal("fetch", mockLinkFetch(async () => { throw new Error("connection closed") }))
+    try {
+      expect(await send()).toMatchObject({ ok: false, error: expect.stringContaining("发货结果待确认") })
+      expect(packingCalls - callsBefore).toBe(1)
+      const unknown = await row()
+      expect(unknown.inventoryReconcileAttempts).toHaveLength(1)
+      vi.stubGlobal("fetch", mockLinkFetch(async () => {
+        expect((await row()).inventoryReconcileAttempts).toHaveLength(2)
+        return Response.json({ success: false, errorCode: 2000000, errorMsg: "物流参数错误" })
+      }))
+      expect(await send()).toMatchObject({ ok: false, error: expect.stringContaining("物流参数错误") })
+      expect(await row()).toMatchObject({ inventoryReconcileState: "submitted", inventoryReconcileAttempts: unknown.inventoryReconcileAttempts })
+    } finally { vi.stubGlobal("fetch", fetchMock) }
+  })
+
+  it("其他企业的同号直发和退货记录不阻止本企业出库", async () => {
+    const sn = snOf("OTHERCOMPANY")
+    const [foreign] = await db.insert(enterprises).values({ name: "对照企业", slug: "mirror-" + randomUUID() }).returning()
+    try {
+      const [other] = await db.insert(temuStores).values({ enterpriseId: foreign!.id, name: "对照店" }).returning()
+      await insertShipRow(sn, "B9001", 1, other!.id)
+      await db.update(temuShipOrders).set({ status: 4, factoryDirect: true })
+        .where(and(eq(temuShipOrders.storeId, other!.id), eq(temuShipOrders.deliveryOrderSn, sn)))
+      await insertShipRow(sn, "B9001", 1)
+      await db.update(temuShipOrders).set({ inventoryReconcileState: "pending", capturedAt: new Date(0) })
+        .where(and(eq(temuShipOrders.storeId, storeId), eq(temuShipOrders.deliveryOrderSn, sn)))
+      const list = await getTemuSyncShipOrdersAction({ statusGroup: "reconcile" })
+      expect(list.ok && list.rows.some(row => row.deliveryOrderSn === sn)).toBe(true)
+      expect(await syncTemuShipDeductAction({ orders: [{ storeId, sn }] })).toEqual({ ok: true, deducted: 1 })
+    } finally {
+      await db.delete(enterprises).where(eq(enterprises.id, foreign!.id))
+    }
   })
 })

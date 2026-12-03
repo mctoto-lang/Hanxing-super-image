@@ -4,12 +4,8 @@ import { and, asc, desc, eq, ilike, inArray, or, sql } from "drizzle-orm"
 import { z } from "zod"
 import { db } from "@/db/client"
 import { temuProducts, temuSalesOverviews, temuSkuMaps, temuStores } from "@/db/schema"
-import type { ModuleName } from "@/db/schema/_shared"
-import {
-  requireEnterpriseContext,
-  getCurrentEnterpriseScope,
-} from "@/lib/auth/session"
-import { MODULE_LABELS } from "@/lib/modules"
+import { getCurrentEnterpriseScope } from "@/lib/auth/session"
+import { requireTemuContext, requireTemuStore } from "@/server/services/temu-access"
 import { bjDayRangeToInclusiveMs } from "@/lib/temu-bj-day"
 import {
   callTemuApi,
@@ -54,43 +50,9 @@ const STATUS_PRESET: Record<string, number[] | undefined> = {
   all: undefined,
 }
 
-/* ─── 公共（与 temu-workbench 同款守卫，"use server" 文件仅能导出 async 函数故内联） ─── */
+/* ─── 公共 ─── */
 
 type StoreRow = typeof temuStores.$inferSelect
-
-/** 校验店铺归属当前企业并返回店铺行（与 temu-workbench 同款守卫，
- *  "use server" 文件仅能导出 async 函数故内联）。requireModule：写操作传
- *  对应 tab 模块（页面可见即可用按钮）；查询传 null */
-async function requireTemuStore(
-  storeId: string,
-  requireModule: ModuleName | null,
-): Promise<{ ok: true; store: StoreRow } | { ok: false; error: string }> {
-  let ctx
-  try {
-    ctx = await requireEnterpriseContext()
-  } catch (err) {
-    // 鉴权层抛错（FORBIDDEN: 需要企业管理员权限 / 未登录）转面板可读信息
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message.replace(/^FORBIDDEN: /, "") : String(err),
-    }
-  }
-  if (requireModule && !ctx.canAccess(requireModule)) {
-    return {
-      ok: false,
-      error: `当前账号没有「${MODULE_LABELS[requireModule]}」页面权限，无法执行该操作`,
-    }
-  }
-  const { enterpriseId } = getCurrentEnterpriseScope(ctx)
-  const [store] = await db
-    .select()
-    .from(temuStores)
-    .where(and(eq(temuStores.id, storeId), eq(temuStores.enterpriseId, enterpriseId)))
-    .limit(1)
-  if (!store) return { ok: false, error: "店铺不存在或不属于当前企业" }
-  if (!store.enabled) return { ok: false, error: "店铺已停用" }
-  return { ok: true, store }
-}
 
 async function toWorkbenchError(storeId: string, err: unknown): Promise<string> {
   const message = err instanceof Error ? err.message : String(err)
@@ -205,7 +167,7 @@ export async function getTemuPurchaseOrdersAction(input: {
 > {
   const q = temuPurchaseQuerySchema.parse(input)
   if (q.store) {
-    const guard = await requireTemuStore(q.store, null)
+    const guard = await requireTemuStore(q.store, "temu_purchase")
     if (!guard.ok) return guard
     const { store } = guard
     return temuCached(`${store.enterpriseId}:purchase:${store.id}:${q.status}`, () =>
@@ -216,7 +178,7 @@ export async function getTemuPurchaseOrdersAction(input: {
   // 个别店铺失败不阻断整体（收集 errors），合并后按 purchaseTime 重排
   let ctx
   try {
-    ctx = await requireEnterpriseContext()
+    ctx = await requireTemuContext("temu_purchase")
   } catch (err) {
     return {
       ok: false,
@@ -396,7 +358,7 @@ export async function getStockableProductsAction(input: {
   onlyCanPurchase?: boolean
 }): Promise<{ ok: true; rows: TemuStockableRow[] } | { ok: false; error: string }> {
   const q = temuStockableQuerySchema.parse(input)
-  const guard = await requireTemuStore(q.store, null)
+  const guard = await requireTemuStore(q.store, "temu_purchase")
   if (!guard.ok) return guard
   const { store } = guard
 
@@ -680,7 +642,7 @@ export async function getTemuQualityInspectionsAction(input: {
   if (!parsed.success) {
     return { ok: false, error: parsed.error.issues[0]?.message ?? "参数错误" }
   }
-  const guard = await requireTemuStore(parsed.data.store, null)
+  const guard = await requireTemuStore(parsed.data.store, "temu_qc")
   if (!guard.ok) return guard
   const { store } = guard
   const { skuQcResult, pageNo, purchaseNo, skuId, skcId } = parsed.data
@@ -816,7 +778,7 @@ export async function getTemuQualityInspectionDetailAction(input: {
   if (!parsed.success) {
     return { ok: false, error: parsed.error.issues[0]?.message ?? "参数错误" }
   }
-  const guard = await requireTemuStore(parsed.data.store, null)
+  const guard = await requireTemuStore(parsed.data.store, "temu_qc")
   if (!guard.ok) return guard
   const built = await getTemuCallContext(guard.store)
   if ("error" in built) return { ok: false, error: built.error }

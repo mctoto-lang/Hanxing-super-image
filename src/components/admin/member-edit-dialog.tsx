@@ -32,7 +32,7 @@ import {
 import { toast } from "sonner"
 import { useRouter } from "next/navigation"
 import { standardSchemaResolver } from "@hookform/resolvers/standard-schema"
-import { useForm } from "react-hook-form"
+import { useForm, useWatch } from "react-hook-form"
 import { memberEditFormSchema } from "@/lib/forms/schemas"
 import { AvatarUpload } from "@/components/shared/avatar-upload"
 import {
@@ -93,6 +93,7 @@ export function MemberEditDialog({
     resolver: standardSchemaResolver(memberEditFormSchema),
     defaultValues: { name: member.name ?? "", email: member.email ?? "" },
   })
+  const memberName = useWatch({ control: form.control, name: "name" })
   const pending = form.formState.isSubmitting
 
   React.useEffect(() => {
@@ -197,7 +198,7 @@ export function MemberEditDialog({
               <AvatarUpload
                 imageUrl={avatarUrl}
                 onChange={setAvatarUrl}
-                fallbackText={(form.watch("name")?.trim() ?? "") || member.username}
+                fallbackText={memberName?.trim() || member.username}
                 disabled={pending}
               />
             </div>

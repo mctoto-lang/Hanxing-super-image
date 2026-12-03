@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest"
+import { describe, it, expect, vi } from "vitest"
 import {
   findCountMismatch,
   mergeCardsWithImageSummary,
@@ -436,6 +436,18 @@ describe("toImageSrc / stripCosThumbnail", () => {
     expect(toImageSrc("/uploads/ent/a.png", { width: 300 })).toBe(
       "/uploads/ent/a.png",
     )
+  })
+
+  it("站内绝对上传地址直接使用同源路径", () => {
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "http://127.0.0.1:3217")
+    try {
+      const local = "http://127.0.0.1:3217/uploads/ent/icon.svg?version=1"
+      expect(toImageSrc(local)).toBe("/uploads/ent/icon.svg?version=1")
+      const remote = "https://example.com/uploads/ent/icon.svg"
+      expect(toImageSrc(remote)).toBe("/api/image/proxy?url=" + encodeURIComponent(remote))
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 
   it("stripCosThumbnail 去掉追加的缩略参数", () => {

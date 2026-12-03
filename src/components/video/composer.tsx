@@ -1,40 +1,30 @@
 "use client"
 
-import { useRef, useState, type ReactNode } from "react"
+import { useRef, useState, type MouseEvent } from "react"
 import Image from "next/image"
-import { AudioLines, Box, Check, ChevronDown, Clock3, GalleryHorizontalEnd, ImagePlus, LoaderCircle, Monitor, Plus, Settings2, Sparkle, X } from "lucide-react"
+import { AudioLines, Check, LoaderCircle, Plus, Sparkle, X } from "lucide-react"
 import { toast } from "sonner"
 import { useHydrated } from "@/hooks/use-hydrated"
 import { GenerationComposer } from "@/components/create/generation-composer"
+import { ReferenceUploadButton } from "@/components/create/reference-upload-button"
 import { PromptInputBody, PromptInputFooter, PromptInputSubmit, PromptInputTextarea, PromptInputTools } from "@/components/ui/ai-chat-input"
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Button } from "@/components/ui/button"
 import { ConfirmDialog } from "@/components/shared/confirm-dialog"
-import { validVideoDuration } from "@/lib/video/capabilities"
 import type { VideoDraft } from "@/server/services/video-tasks"
+import { VideoComposerControls, type GenerationCountControl } from "./composer-controls"
 import { SourcePicker } from "./inputs"
 import { VideoPlayer } from "./player"
 import { fieldClass, uploadMedia, type StudioModel, type Source } from "./common"
 import { adaptDraft, appendMedium, applyVideoPreset, commerceTemplates, estimateVideo, materialCount, presets, referenceMode, supportsReferences, type ReferenceMode, type FrameSlot, type Medium } from "./draft"
 
-const chip = "relative inline-flex min-h-8 max-w-full items-center gap-1.5 rounded-full px-2 text-xs font-medium hover:bg-accent focus-within:ring-2 focus-within:ring-ring/60"
 const imageTypes = "image/jpeg,image/png,image/webp"
 
-function Choice({ label, icon, display, value, onChange, children }: {
-  label: string; icon: ReactNode; display: string; value: string; onChange: (value: string) => void; children: ReactNode
-}) {
-  return <label className={chip} title={label}>
-    {icon}<span className="max-w-36 truncate">{display}</span><ChevronDown className="size-3 text-muted-foreground" />
-    <select aria-label={label} value={value} onChange={(e) => onChange(e.target.value)}
-      className="absolute inset-0 w-full cursor-pointer opacity-0">{children}</select>
-  </label>
-}
-
 export function VideoComposer({ draft, models, sources = [], onChange, onSubmit, busy = false, onBusyChange,
-  mode: purpose = "generate", library = [], showPresets = true }: {
+  mode: purpose = "generate", library = [], showPresets = true, pinScope, count }: {
   draft: VideoDraft; models: StudioModel[]; sources?: Source[]; onChange: (row: VideoDraft) => void
   onSubmit: () => void; busy?: boolean; onBusyChange?: (busy: boolean) => void; mode?: "generate" | "edit"
   library?: (Medium & { name: string })[]; showPresets?: boolean
+  pinScope?: string; count?: GenerationCountControl
 }) {
   const model = models.find((m) => m.id === draft.modelId)!
   const cap = model.capabilities
@@ -45,7 +35,7 @@ export function VideoComposer({ draft, models, sources = [], onChange, onSubmit,
   const [upload, setUpload] = useState("")
   const [importing, setImporting] = useState(false)
   const picker = useRef<HTMLInputElement>(null)
-  const [fileSlot, setFileSlot] = useState<FrameSlot>()
+  const fileSlot = useRef<FrameSlot | undefined>(undefined)
   const lock = useRef(false)
   const blocked = !ready || busy || !!upload || importing
   const credit = estimateVideo(draft, model)
@@ -65,8 +55,11 @@ export function VideoComposer({ draft, models, sources = [], onChange, onSubmit,
     } else onChange(next)
   }
   function chooseFiles(slot?: FrameSlot) {
-    setFileSlot(slot)
+    fileSlot.current = slot
     picker.current?.click()
+  }
+  function chooseFrame(event: MouseEvent<HTMLButtonElement>) {
+    chooseFiles(event.currentTarget.dataset.frame as FrameSlot)
   }
   async function addFiles(files: File[], slot?: FrameSlot) {
     if (blocked || lock.current || !files.length) return
@@ -106,28 +99,37 @@ export function VideoComposer({ draft, models, sources = [], onChange, onSubmit,
   }
   const accept = [mode === "frames" || cap.maxImages ? imageTypes : "", mode === "references" && cap.maxVideos ? "video/mp4" : "",
     mode === "references" && cap.maxAudios ? "audio/mpeg" : ""].filter(Boolean).join(",")
-  const tile = "relative h-14 w-14 shrink-0 rounded-lg border bg-muted/40 sm:size-16"
-  const addClass = tile + " grid cursor-pointer place-content-center justify-items-center gap-1 border-dashed text-[10px] text-muted-foreground hover:border-primary/60 hover:text-primary"
+  const tile = "relative size-14 shrink-0 rounded-lg border bg-muted/40"
+  const addClass = "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-dashed px-2.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
   return <>
     <fieldset disabled={blocked} className="min-w-0">
       <GenerationComposer status={busy ? "submitted" : "ready"} resetOnSubmit={false}
         onFiles={(files) => void addFiles(files)} acceptPaste={(file) => /^(image|audio|video)\//.test(file.type)}
         onSubmit={() => { if (!blocked) onSubmit() }}>
         <input ref={picker} hidden type="file" accept={accept} multiple={mode === "references"}
-          onChange={(e) => { const files = Array.from(e.target.files ?? []); e.target.value = ""; void addFiles(files, fileSlot) }} />
-        <div className="space-y-2 px-4 pt-4">
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          onChange={(event) => {
+            const files = Array.from(event.currentTarget.files ?? [])
+            event.currentTarget.value = ""
+            const slot = fileSlot.current
+            fileSlot.current = undefined
+            void addFiles(files, slot)
+          }} />
+        <div className="flex shrink-0 flex-wrap items-center gap-2 px-4 pt-3">
           {mode === "frames" ? (["firstFrame", "lastFrame"] as const).map((slot, i) => {
             const url = draft.input[slot]
             const label = i === 0 ? "首帧" : "尾帧"
             return url ? <div key={slot} className={tile}>
-              <Image src={url} alt={label} fill unoptimized className="rounded-lg object-cover" />
-              <span className="absolute inset-x-0 bottom-0 rounded-b-lg bg-black/60 text-center text-[10px] text-white">{label}</span>
+              <button type="button" data-frame={slot} onClick={chooseFrame} aria-label={"替换" + label} title={"替换" + label}
+                className="group absolute inset-0 overflow-hidden rounded-lg focus-visible:outline-2 focus-visible:outline-ring">
+                <Image src={url} alt={label} fill unoptimized className="object-cover" />
+                <span className="absolute inset-x-0 bottom-0 bg-black/60 text-center text-[10px] text-white group-hover:bg-black/80">{label}</span>
+              </button>
               {removeButton(label, () => set({ input: { ...draft.input, [slot]: undefined } }))}
-            </div> : <button type="button" key={slot} className={addClass} data-frame={slot} onClick={(event) => chooseFiles(event.currentTarget.dataset.frame as FrameSlot)} aria-label={"上传" + label}>
-              <Plus className="size-4" />{label}</button>
+            </div> : <button type="button" key={slot} className={addClass} data-frame={slot} onClick={chooseFrame} aria-label={"上传" + label}>
+              <Plus className="size-3.5" />{label}</button>
           }) : <>
-            <button type="button" className={addClass} onClick={() => chooseFiles()} aria-label="添加参考素材"><ImagePlus className="size-4" />参考素材</button>
+            <ReferenceUploadButton label="上传参考素材" tooltip={accept ? "上传参考素材" : "当前模型无法使用参考素材"}
+              disabled={blocked || !accept} uploading={!!upload} onClick={() => chooseFiles()} />
             {images.map((url, i) => <div key={url + i} className={tile}>
               <Image src={url} alt={"参考图 " + (i + 1)} fill unoptimized className="rounded-lg object-cover" />
               {removeButton("参考图 " + (i + 1), () => set({ input: { ...draft.input, images: images.filter((_, index) => i !== index) } }))}
@@ -143,11 +145,10 @@ export function VideoComposer({ draft, models, sources = [], onChange, onSubmit,
           </>}
           {upload && <span role="status" className="inline-flex items-center gap-1 text-xs text-muted-foreground"><LoaderCircle className="size-3 animate-spin" />{upload}</span>}
         </div>
-        <PromptInputBody className="min-w-0 px-0 pt-1"><PromptInputTextarea aria-label="视频提示词" maxLength={16000} value={draft.prompt}
-          className="min-h-16 sm:min-h-20" onChange={(e) => set({ prompt: e.target.value })} placeholder={draft.scenario === "replicate" ?
+        <PromptInputBody><PromptInputTextarea aria-label="视频提示词" maxLength={16000} value={draft.prompt}
+          onChange={(e) => set({ prompt: e.target.value })} placeholder={draft.scenario === "replicate" ?
             "描述想保留的镜头、节奏，以及要替换的主体…" : "描述你想拍的画面、主体动作和镜头运动…"} /></PromptInputBody>
-        </div>
-        {settings && <div className="mx-4 mb-2 max-h-56 space-y-3 overflow-y-auto rounded-xl bg-muted/45 p-3">
+        {purpose === "edit" && settings && <div className="mx-4 mb-2 max-h-56 space-y-3 overflow-y-auto rounded-xl bg-muted/45 p-3">
           {draft.scenario === "commerce" && <div className="grid gap-2 sm:grid-cols-2">
             <label className="space-y-1 text-xs">商品名称<input className={fieldClass} value={brief.product ?? ""} maxLength={300}
               onChange={(e) => copyBrief({ product: e.target.value })} /></label>
@@ -176,36 +177,16 @@ export function VideoComposer({ draft, models, sources = [], onChange, onSubmit,
             if (asset) importMedium(asset)
           }}><option value="">选择素材</option>{library.map((a) => <option key={a.url} value={a.url}>{a.name}</option>)}</select></label>}
         </div>}
-        <PromptInputFooter className="mt-2 gap-1">
-          <PromptInputTools className="min-w-0 flex-1 gap-0.5 overflow-x-auto whitespace-nowrap [&>*]:shrink-0">
-            <Choice label="视频模型" icon={<Box className="size-3.5 text-primary" />} display={model.displayName || model.name} value={model.id}
-              onChange={(id) => {
-                const next = models.find((m) => m.id === id)!
-                changeModelOrMode(next, supportsReferences(next.capabilities) ? mode : "frames")
-              }}>{models.map((m) => <option key={m.id} value={m.id}>{m.displayName || m.name}</option>)}</Choice>
-            <Choice label="素材模式" icon={<GalleryHorizontalEnd className="size-3.5" />} display={mode === "frames" ? "首尾帧" : "参考素材"} value={mode}
-              onChange={(v) => changeModelOrMode(model, v as ReferenceMode)}>
-              {supportsReferences(cap) && <option value="references">参考素材</option>}
-              {draft.scenario !== "replicate" && <option value="frames">首尾帧</option>}
-            </Choice>
-            <Popover><PopoverTrigger type="button" aria-label="画幅与清晰度" className={chip}><Monitor className="size-3.5" />{draft.aspectRatio} · {draft.requestedResolution.toUpperCase()}</PopoverTrigger>
-              <PopoverContent side="top" align="start" className="w-52 p-3">
-                <label className="space-y-1 text-xs">画幅<select className={fieldClass} value={draft.aspectRatio} onChange={(e) => set({ aspectRatio: e.target.value })}>
-                  {cap.ratios.map((r) => <option key={r}>{r}</option>)}</select></label>
-                <label className="space-y-1 text-xs">清晰度<select className={fieldClass} value={draft.requestedResolution}
-                  onChange={(e) => onChange(adaptDraft({ ...draft, requestedResolution: e.target.value }, model, mode))}>
-                  {cap.resolutions.filter((r) => model.prices[r]).map((r) => <option key={r} value={r}>{r.toUpperCase()}</option>)}</select></label>
-              </PopoverContent></Popover>
-            <Choice label="视频时长" icon={<Clock3 className="size-3.5" />} display={draft.requestedSeconds + " 秒"} value={String(draft.requestedSeconds)}
-              onChange={(v) => set({ requestedSeconds: Number(v) })}>
-              {cap.durations.filter((d) => validVideoDuration(model.name, draft.requestedResolution, d, cap)).map((d) => <option key={d} value={d}>{d} 秒</option>)}
-            </Choice>
-            <button type="button" aria-label="创作设置" title="创作设置" aria-expanded={settings} className={chip}
-              onClick={() => setSettings(!settings)}><Settings2 className="size-3.5" /></button>
+        <PromptInputFooter>
+          <PromptInputTools className="flex-1 gap-0.5 overflow-x-auto whitespace-nowrap scrollbar-hide [&>*]:shrink-0">
+            <VideoComposerControls draft={draft} model={model} models={models} disabled={blocked}
+              reference={{ mode, onChange: choice => changeModelOrMode(model, choice) }}
+              pinScope={pinScope} count={count} settings={settings} onToggleSettings={purpose === "edit" ? () => setSettings(!settings) : undefined}
+              onChange={onChange} onModelChange={next => changeModelOrMode(next, supportsReferences(next.capabilities) ? mode : "frames")} />
           </PromptInputTools>
           <div className="ml-auto flex shrink-0 items-center gap-2">
             <span title="预计积分，提交前按秒报价" className="inline-flex items-center gap-1 text-xs tabular-nums text-muted-foreground">
-              <Sparkle className="size-3.5 fill-primary text-primary" />{credit == null ? "待报价" : credit + " 积分"}</span>
+              <Sparkle className="size-3.5 fill-primary text-primary" />{credit == null ? "待报价" : credit * (count?.value ?? 1) + " 积分"}</span>
             {purpose === "edit" ? <Button size="sm" type="submit" disabled={!draft.prompt.trim()}><Check className="size-3.5" />保存本行</Button> :
               <PromptInputSubmit aria-label="查看视频生成报价" title="查看报价" disabled={blocked || !draft.prompt.trim()} />}
           </div>

@@ -6,10 +6,23 @@ export type ReplicateMode = typeof replicateModes[number]
 export type MarketingTool = typeof marketingTools[number]
 
 export const replication = {
-  subject: { name: "主体替换", image: "替换对象", instruction: "保留参考视频的运镜、节奏和背景，用参考图中的主体替换原片主体。", hint: "添加用于替换的人物、物品或背景图片" },
-  motion: { name: "动作模仿", image: "角色图", instruction: "以参考图中的角色为主角，模仿源视频的动作节奏，保持角色外观一致。", hint: "添加要模仿源视频动作的角色图" },
-  creative: { name: "创意复刻", image: "参考图片", instruction: "参考源视频的镜头结构和叙事节奏，根据改编要求重新创作。", hint: "按需添加改编使用的参考图" },
+  subject: { name: "主体替换", image: "替换对象", hint: "可添加人物或物品的参考图",
+    prompt: "固定机位拍摄窗边的木桌。一只白瓷杯在手掌遮住镜头的瞬间变成透明玻璃杯。保持杯子的位置、背景和光线连续，最后推近展示新的杯身。",
+    imageInstruction: "以用户提供的图片确定替换后主体的外观，保持背景、光线和镜头连贯。",
+    videoInstruction: "保留源视频的运镜、节奏和背景，按描述替换原片主体。" },
+  motion: { name: "动作模仿", image: "角色图", hint: "可添加角色外观的参考图",
+    prompt: "用固定全身镜头拍摄一名舞者。先抬起右手，向左跨一步，再转身面向镜头挥手。让动作自然衔接，保持服装和人物外观一致。",
+    imageInstruction: "以用户提供的图片确定角色外观，按照描述完成动作。",
+    videoInstruction: "模仿源视频的动作节奏，保持人物动作连贯。" },
+  creative: { name: "创意复刻", image: "参考图片", hint: "可添加想用于改编的参考图",
+    prompt: "以桌面上一张折纸的特写开场。折纸慢慢展开，变成一只纸鹤飞向窗边。镜头跟随纸鹤穿过阳光，最后拉远展示整个房间。",
+    imageInstruction: "保留参考图中主体的视觉特征，按描述重新安排镜头和场景。",
+    videoInstruction: "参考源视频的镜头结构和叙事节奏，根据改编要求重新创作。" },
 } as const
+
+export function marketingNeedsSourceVideo(tool?: MarketingTool) {
+  return tool === "replicate" || tool === "swap"
+}
 
 export const marketing = {
   ad: { name: "商品广告", description: "围绕商品卖点编排广告镜头", cover: "/video-studio/tools/ad.webp" },
@@ -48,7 +61,11 @@ export function styleCover(id: MarketingStyleId) {
 export function videoWorkflowPrompt(prompt: string, brief: VideoBrief | null | undefined, input: VideoTaskInput) {
   if (!brief?.replicateMode && !brief?.marketingTool) return prompt
   const lines = [prompt]
-  if (brief.replicateMode) lines.push(replication[brief.replicateMode].instruction)
+  if (brief.replicateMode) {
+    const mode = replication[brief.replicateMode]
+    if (input.videos?.length) lines.push(mode.videoInstruction)
+    if (input.images?.length || input.firstFrame) lines.push(mode.imageInstruction)
+  }
   if (brief.marketingTool) {
     if (brief.marketingTool === "swap") lines.push("仅替换源视频中的商品，保持场景、镜头和人物动作连贯。")
     if (brief.marketingTool === "replicate") lines.push("以源视频为分镜和节奏参考，为所选商品拍摄营销短片。")

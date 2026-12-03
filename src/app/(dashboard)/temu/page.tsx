@@ -16,6 +16,7 @@ import { requireUserContext } from "@/lib/auth/session"
 import { TEMU_TAB_MODULES } from "@/db/schema"
 import {
   getTemuOverviewAction,
+  getTemuWorkspaceStoresAction,
   getTemuProductsAction,
   getTemuProductsPageAction,
   getTemuAdsAction,
@@ -150,7 +151,11 @@ export default async function TemuPage({
   const apps = await listTemuAppsBriefAction()
   // 应用参数归属校验：非本企业应用（脏 URL）回落「全部主体」
   const validApp = apps.some((a) => a.id === query.app) ? query.app : undefined
-  const overview = await getTemuOverviewAction(query.store, validApp)
+  const data = activeTab === "overview"
+    ? await getTemuOverviewAction(query.store, validApp)
+    : await getTemuWorkspaceStoresAction(activeTab === "stores")
+  const { stores, demoMode } = data
+  const overview = "cards" in data ? data : null
 
   const tabHref = (tab: string) => {
     const p = new URLSearchParams()
@@ -165,8 +170,8 @@ export default async function TemuPage({
   // 发品 tab 只列可发布店（全托+token 有效）且必须选具体店
   // 应用（主体）维度过滤：店铺下拉/默认店/发品可发布店都在应用范围内取
   const inApp = (s: { appId: string | null }) => !validApp || s.appId === validApp
-  const enabledStores = overview.stores.filter((s) => s.enabled && inApp(s))
-  const publishableStores = overview.stores.filter(
+  const enabledStores = stores.filter((s) => s.enabled && inApp(s))
+  const publishableStores = stores.filter(
     (s) => s.enabled && s.tokenState === "active" && s.mallType === "full" && inApp(s),
   )
   const isPublishTab = activeTab === "publish"
@@ -198,9 +203,9 @@ export default async function TemuPage({
         value={activeTab}
       >
         {/* 时间显示框（仅概览 tab）：走秒实时时钟，点击弹出各店最近同步时间 */}
-        {activeTab === "overview" && (
+        {overview && (
           <TemuSyncClock
-            stores={enabledStores.map((s) => ({
+            stores={overview.stores.filter((s) => s.enabled && inApp(s)).map((s) => ({
               id: s.id,
               name: s.isDemo ? `${s.name}（演示）` : s.name,
               lastSyncAt: s.lastSyncAt,
@@ -233,11 +238,11 @@ export default async function TemuPage({
       </PageTabs>
 
       {/* 演示模式提示条（未配置 TEMU 应用：官方沙箱数据） */}
-      {overview.demoMode && <TemuDemoBanner />}
+      {demoMode && <TemuDemoBanner />}
 
       {/* tab 内容高度链容器：商品信息页靠它实现表格内部滚动（外层滚动条隐藏） */}
       <div className="flex min-h-0 flex-1 flex-col">
-        {activeTab === "overview" && (
+        {overview && (
           <OverviewTab overview={overview} storeId={query.store} appId={validApp} />
         )}
         {activeTab === "products" && (
@@ -290,11 +295,11 @@ export default async function TemuPage({
             storeName={enabledStores.find((s) => s.id === effectiveStore)?.name}
           />
         )}
-        {activeTab === "stores" && (
+        {"managementStores" in data && data.managementStores && (
           <TemuStoreManager
-            stores={overview.stores}
+            stores={data.managementStores}
             apps={apps}
-            demoMode={overview.demoMode}
+            demoMode={demoMode}
           />
         )}
       </div>

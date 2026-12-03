@@ -5,7 +5,7 @@ import { isEnterpriseAdmin } from "@/lib/auth/permissions"
 import { NoPermission } from "@/components/shared/no-permission"
 import { accessibleVideoModels } from "@/server/services/video-models"
 import { ownedVideoConversation } from "@/server/services/video-tasks"
-import { listVideoWorksAction } from "@/server/actions/video"
+import { listVideoConversationGroupsAction, listVideoWorksAction } from "@/server/actions/video"
 import { db } from "@/db/client"
 import { videoConversations, videoTasks } from "@/db/schema"
 import { VideoStudio } from "./studio"
@@ -34,11 +34,13 @@ export async function VideoStudioPage({ page, batchId, conversationId, editId, t
     edit ? listVideoWorksAction({ taskId: edit }) : null,
   ])
   const selected = conversations.find((c) => c.id === conversationId)
-  const history = selected ? await listVideoWorksAction({ conversationId: selected.id }) : page === "works"
-    ? await listVideoWorksAction({ batchId: batch }) : null
+  const groups = selected ? await listVideoConversationGroupsAction(selected.id) : null
+  if (groups && !groups.ok) throw new Error(groups.error)
+  const history = page === "works" ? await listVideoWorksAction({ batchId: batch, completedOnly: !batch }) : null
   if (history && !history.ok) throw new Error(history.error)
-  return <VideoStudio key={[page, selected?.id, edit].join("/")} page={page} models={models} sources={sources}
+  return <VideoStudio key={[page, selected?.id, edit].join("/")} userId={ctx.user.id} page={page} models={models} sources={sources}
     conversations={conversations} selectedId={selected?.id ?? null} initialTimeline={history?.data ?? []}
+    initialGroups={groups?.data}
     initialEdit={editResult?.ok ? editResult.data[0] : undefined} showModelSettings={isEnterpriseAdmin(ctx)}
     historyModels={historyModels} initialBatch={batch} toolHistory={toolHistory} />
 }

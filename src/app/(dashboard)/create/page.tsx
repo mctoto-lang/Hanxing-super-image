@@ -61,6 +61,7 @@ export default async function CreatePage({
         }
       >
         <CreateApp
+          userId={ctx.user.id}
           models={models}
           conversations={conversations.map((c) => ({
             id: c.id,

@@ -173,7 +173,7 @@ export function buildNavMain(ctx: UserContext): NavItem[] {
       url: MODULE_NAV.video.url,
       icon: MODULE_NAV.video.icon,
       items: [
-        { title: "视频生成", url: VIDEO_LANDING_URL },
+        { title: "视频创作", url: VIDEO_LANDING_URL },
         { title: "视频复刻", url: "/video/replicate" },
         { title: "营销工具", url: "/video/commerce" },
         { title: "我的作品", url: "/video/works" },
@@ -206,7 +206,7 @@ export function buildNavMain(ctx: UserContext): NavItem[] {
       ...(accessible.has("workspace")
         ? [{ title: "生图提示词模板", url: "/templates" }]
         : []),
-      ...(accessible.has("temu")
+      ...(accessible.has("temu") && accessible.has("temu_publish")
         ? [{ title: `${t("temu")}刊登模板`, url: "/templates/temu" }]
         : []),
     ]

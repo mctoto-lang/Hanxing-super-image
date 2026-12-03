@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gte, inArray, sql } from "drizzle-orm"
+import { and, asc, desc, eq, gte, inArray, sql, type SQLWrapper } from "drizzle-orm"
 import { createHash } from "node:crypto"
 import { db } from "@/db/client"
 import {
@@ -466,7 +466,6 @@ import {
   inventoryWarehouses as _invWarehouses,
   temuShipOrders,
 } from "@/db/schema"
-import { inArray as _inArray } from "drizzle-orm"
 
 export interface ShipmentStockItem {
   /** 归一化货号 key（B049≡B49，匹配档案用） */
@@ -477,12 +476,33 @@ export interface ShipmentStockItem {
   qty: number
 }
 
+/** 已收到发货成功回执时允许官方快照短暂滞后；终态退货、取消除外。 */
+export function shipmentConfirmed(order: {
+  status: SQLWrapper; deliverTime: SQLWrapper; inventoryReconcileState: SQLWrapper
+} = temuShipOrders) {
+  return sql`(${order.status} not in (4, 5) and
+    (${order.inventoryReconcileState} = 'pending' or
+      (${order.status} in (1, 2, 3, 6) and ${order.deliverTime} is not null)))`
+}
+
+/** 工厂直发适用于整张物理单。其他真实店铺更新的终态快照也能否决旧记录。 */
+export function shipmentAllowsStockDeduction(enterpriseId: string) {
+  return sql`not exists (
+    select 1 from temu_store s join temu_ship_order mirror on mirror.store_id = s.id
+    where s.enterprise_id = ${enterpriseId} and s.is_demo = false
+      and mirror.delivery_order_sn = ${temuShipOrders.deliveryOrderSn}
+      and (mirror.factory_direct is true or
+        (mirror.status in (4, 5) and mirror.captured_at >= ${temuShipOrders.capturedAt}))
+  )`
+}
+
 /** 读发货单行并按归一化货号聚合数量（skcExtCode × deliverSkcNum；未建档/无货号行跳过） */
 async function loadShipmentItems(
   storeId: string,
   deliveryOrderSns: string[],
+  reader: Pick<InventoryTx, "select"> = db,
 ): Promise<ShipmentStockItem[]> {
-  const rows = await db
+  const rows = await reader
     .select({
       sn: temuShipOrders.deliveryOrderSn,
       extCode: temuShipOrders.skcExtCode,
@@ -490,7 +510,7 @@ async function loadShipmentItems(
     })
     .from(temuShipOrders)
     .where(
-      and(eq(temuShipOrders.storeId, storeId), _inArray(temuShipOrders.deliveryOrderSn, deliveryOrderSns)),
+      and(eq(temuShipOrders.storeId, storeId), inArray(temuShipOrders.deliveryOrderSn, deliveryOrderSns)),
     )
   // 同单内 B049/B49 等同归一码归并到一条（qty 累加），展示串取首见原串
   const merged = new Map<string, ShipmentStockItem>()
@@ -512,8 +532,9 @@ async function loadShipmentItems(
  */
 export async function loadProductMapBySnKey(
   enterpriseId: string,
+  reader: Pick<InventoryTx, "select"> = db,
 ): Promise<Map<string, { id: string; code: string }>> {
-  const products = await db
+  const products = await reader
     .select({ id: _invProducts.id, code: _invProducts.productCode })
     .from(_invProducts)
     .where(eq(_invProducts.enterpriseId, enterpriseId))
@@ -537,17 +558,19 @@ export async function assertShipmentStock(
   storeId: string,
   deliveryOrderSns: string[],
   warehouseId: string,
-): Promise<{ ok: true } | { ok: false; shortages: Array<{ productCode: string; needed: number; available: number }> }> {
-  const items = await loadShipmentItems(storeId, deliveryOrderSns)
-  if (items.length === 0) return { ok: true }
+): Promise<{ ok: true; trackedSns: string[] } | { ok: false; shortages: Array<{ productCode: string; needed: number; available: number }> }> {
+  const items = await loadShipmentItems(storeId, deliveryOrderSns, tx)
+  if (items.length === 0) return { ok: true, trackedSns: [] }
 
-  const productMap = await loadProductMapBySnKey(enterpriseId)
+  const productMap = await loadProductMapBySnKey(enterpriseId, tx)
 
   const shortages: Array<{ productCode: string; needed: number; available: number }> = []
   // 同货号多单合并需求量（按归一化码）
   const needByCode = new Map<string, number>()
+  const trackedSns = new Set<string>()
   for (const item of items) {
     if (!productMap.has(item.snKey)) continue // 未建档货号跳过
+    trackedSns.add(item.deliveryOrderSn)
     needByCode.set(item.snKey, (needByCode.get(item.snKey) ?? 0) + item.qty)
   }
   for (const [snKey, needed] of needByCode) {
@@ -555,7 +578,7 @@ export async function assertShipmentStock(
     const available = await getStockQtyForUpdate(tx, product.id, warehouseId)
     if (available < needed) shortages.push({ productCode: product.code, needed, available })
   }
-  return shortages.length > 0 ? { ok: false, shortages } : { ok: true }
+  return shortages.length > 0 ? { ok: false, shortages } : { ok: true, trackedSns: [...trackedSns] }
 }
 
 /**
@@ -573,12 +596,14 @@ export async function assertShipmentStockAggregated(
 ): Promise<
   { ok: true } | { ok: false; shortages: Array<{ productCode: string; needed: number; available: number }> }
 > {
-  const productMap = await loadProductMapBySnKey(enterpriseId)
+  const productMap = await loadProductMapBySnKey(enterpriseId, tx)
   // 各店待扣单需求按归一化货号合并成总量（跨店同货号累计）
+  const settled = await lockShipmentDeductions(tx, enterpriseId, orders.flatMap((o) => o.sns))
   const needByCode = new Map<string, number>()
   for (const { storeId, sns } of orders) {
-    const items = await loadShipmentItems(storeId, sns)
+    const items = await loadShipmentItems(storeId, sns, tx)
     for (const item of items) {
+      if (settled.has(item.deliveryOrderSn)) continue
       if (!productMap.has(item.snKey)) continue // 未建档货号跳过
       needByCode.set(item.snKey, (needByCode.get(item.snKey) ?? 0) + item.qty)
     }
@@ -600,6 +625,29 @@ function shipDeductLockKey(enterpriseId: string, sn: string): string {
     .digest()
     .readBigInt64BE(0)
     .toString()
+}
+
+export async function getDeductedShipmentSns(
+  enterpriseId: string,
+  sns: string[],
+  reader: Pick<InventoryTx, "select"> = db,
+): Promise<Set<string>> {
+  if (!sns.length) return new Set()
+  const rows = await reader.select({ sn: inventoryMovements.refId }).from(inventoryMovements)
+    .where(and(
+      eq(inventoryMovements.enterpriseId, enterpriseId), eq(inventoryMovements.type, "ship_deduct"),
+      eq(inventoryMovements.refType, "ship_order"), inArray(inventoryMovements.refId, sns),
+    ))
+  return new Set(rows.flatMap(({ sn }) => sn ? [sn] : []))
+}
+
+/** 预检和扣减按同一顺序锁定物理单号，在锁内取得已扣流水。 */
+async function lockShipmentDeductions(tx: InventoryTx, enterpriseId: string, sns: string[]) {
+  const sorted = [...new Set(sns)].sort()
+  for (const sn of sorted) {
+    await tx.execute(sql`select pg_advisory_xact_lock(${shipDeductLockKey(enterpriseId, sn)}::bigint)`)
+  }
+  return getDeductedShipmentSns(enterpriseId, sorted, tx)
 }
 
 /** ship_deduct 幂等唯一索引（inv_mv_ship_deduct_uq，0096）冲突判定（23505+索引名） */
@@ -629,37 +677,32 @@ export async function deductShipmentInventory(
   userId: string | null,
   /** 流水备注（默认「TEMU 装箱发货扣减」；后台发货人工核对同步用不同文案） */
   reason = "TEMU 装箱发货扣减",
+  trackedSns: string[] = [],
 ): Promise<{ deducted: number; error?: string }> {
-  const items = await loadShipmentItems(storeId, deliveryOrderSns)
-  if (items.length === 0) return { deducted: 0 }
-
-  const productMap = await loadProductMapBySnKey(enterpriseId)
-
   try {
     return await db.transaction(async (tx) => {
       // 单号级事务咨询锁（按单号排序取，防并发多单交叉死锁）：并发重复提交同单
       // 在此串行化，后到者等先到方提交后在下方查重看到其流水，整单跳过
-      const sns = [...new Set(items.map((i) => i.deliveryOrderSn))].sort()
-      for (const sn of sns) {
-        await tx.execute(
-          sql`select pg_advisory_xact_lock(${shipDeductLockKey(enterpriseId, sn)}::bigint)`,
-        )
+      const sns = [...new Set([...deliveryOrderSns, ...trackedSns])]
+      const deductedSns = await lockShipmentDeductions(tx, enterpriseId, sns)
+      const outstanding = sns.filter(sn => !deductedSns.has(sn))
+      if (outstanding.length) {
+        // 与官方同步、直发标记的更新串行，在真正写流水的事务里重新判断。
+        await tx.select({ id: temuShipOrders.id }).from(temuShipOrders)
+          .where(and(inArray(temuShipOrders.deliveryOrderSn, outstanding),
+            inArray(temuShipOrders.storeId, tx.select({ id: temuStores.id }).from(temuStores)
+              .where(and(eq(temuStores.enterpriseId, enterpriseId), eq(temuStores.isDemo, false))))))
+          .orderBy(asc(temuShipOrders.id)).for("update")
+        const eligible = await tx.select({ sn: temuShipOrders.deliveryOrderSn }).from(temuShipOrders)
+          .where(and(eq(temuShipOrders.storeId, storeId), inArray(temuShipOrders.deliveryOrderSn, outstanding),
+            shipmentConfirmed(), shipmentAllowsStockDeduction(enterpriseId)))
+        if (eligible.length !== outstanding.length) {
+          return { deducted: 0, error: "发货状态已变化，请刷新核对。退货、取消或工厂直发单无法扣减" }
+        }
       }
-      // 幂等：这些单号已扣过则整单跳过（锁内权威查重）
-      const existing = await tx
-        .select({ refId: inventoryMovements.refId })
-        .from(inventoryMovements)
-        .where(
-          and(
-            eq(inventoryMovements.enterpriseId, enterpriseId),
-            eq(inventoryMovements.type, "ship_deduct"),
-            _inArray(inventoryMovements.refType, ["ship_order"]),
-            _inArray(inventoryMovements.refId, sns),
-          ),
-        )
-      const deductedSns = new Set(existing.map((e) => e.refId))
+      const items = await loadShipmentItems(storeId, deliveryOrderSns, tx)
+      const productMap = await loadProductMapBySnKey(enterpriseId, tx)
       const todo = items.filter((i) => !deductedSns.has(i.deliveryOrderSn) && productMap.has(i.snKey))
-      if (todo.length === 0) return { deducted: 0 }
 
       // 需求量按 (货号×单号) 逐单扣：每单调用一次（流水 refId=单号）；
       // 同货号多单顺序扣减，第二单不足时 InsufficientStockError 上抛
@@ -678,12 +721,27 @@ export async function deductShipmentInventory(
           },
         ])
       }
+      // 同一事务结清有扣减流水的单据；跨店镜像共用企业级单号幂等键。
+      const settled = [...deductedSns, ...todo.map((item) => item.deliveryOrderSn)]
+      if (settled.length) {
+        await tx.update(temuShipOrders)
+          .set({ inventoryReconcileState: null, inventoryReconcileError: null, inventoryReconcileAttempts: null })
+          .where(and(
+            inArray(temuShipOrders.storeId, tx.select({ id: temuStores.id }).from(temuStores)
+              .where(eq(temuStores.enterpriseId, enterpriseId))),
+            inArray(temuShipOrders.deliveryOrderSn, settled),
+            sql`${temuShipOrders.inventoryReconcileState} is not null`,
+          ))
+      }
+      const unresolved = trackedSns.filter((sn) => !settled.includes(sn))
+      if (unresolved.length) {
+        return { deducted: todo.length, error: `请核对发货数量和库存货号档案：${unresolved.join("、")}` }
+      }
       return { deducted: todo.length }
     })
   } catch (err) {
     if (err instanceof InsufficientStockError) {
-      // 理论不可达（装箱前已硬阻断）；并发漏网时不上抛——官方已发货，记 warning 语义
-      return { deducted: 0, error: "库存不足未能扣减（并发变动），请人工核对流水" }
+      return { deducted: 0, error: "预检后库存发生变化，可用数量不足" }
     }
     if (isShipDeductUniqueViolation(err)) {
       // 咨询锁漏网（理论上仅未来绕过本函数的新写入路径）：0096 唯一索引兜底拦截，

@@ -29,6 +29,8 @@ export async function accessibleVideoModels(ctx: UserContext) {
   const allowed = ctx.group?.allowedVideoModels ?? []
   return db.select({
     id: videoModels.id, name: videoModels.name, displayName: videoModels.displayName,
+    description: videoModels.description, badgeText: videoModels.badgeText,
+    badgeColor: videoModels.badgeColor, iconUrl: videoModels.iconUrl,
     protocol: videoModels.protocol, capabilities: videoModels.capabilities, prices: videoModels.prices,
   }).from(videoModels).where(and(
     eq(videoModels.isActive, true),

@@ -5,6 +5,11 @@ import { BeamWrapper } from "./beam-wrapper"
 import { PromptInput, type PromptInputProps } from "@/components/ui/ai-chat-input"
 import { cn } from "@/lib/utils"
 
+export const generationComposerWidths = {
+  newConversation: "max-w-2xl",
+  existingConversation: "max-w-[calc(50%_+_384px)]",
+}
+
 /** 生图、视频和批次编辑器共享输入卡和文件拖放、粘贴交互。 */
 export function GenerationComposer({ onFiles, acceptPaste, status = "ready", children, className, ...props }:
   PromptInputProps & { onFiles: (files: File[]) => void; acceptPaste: (file: File) => boolean }) {

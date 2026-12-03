@@ -161,7 +161,7 @@ beforeAll(async () => {
     .values({
       enterpriseId: entId,
       name: "发货权限组",
-      allowedPages: ["settings", "temu", "temu_ship", "temu_purchase"],
+      allowedPages: ["settings", "temu", "temu_ship", "temu_purchase", "temu_overview"],
     })
     .returning()
   const [noShipGroup] = await db

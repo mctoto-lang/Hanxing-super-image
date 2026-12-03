@@ -45,7 +45,7 @@ function toBjDay(d: Date): string {
   return d.toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" })
 }
 
-export function MovementPanel() {
+export function MovementPanel({ canSyncTemu }: { canSyncTemu: boolean }) {
   const [rows, setRows] = React.useState<InventoryMovementProductRow[]>([])
   const [range, setRange] = React.useState<DateRange | undefined>(() => {
     const t = bjToday()
@@ -191,7 +191,7 @@ export function MovementPanel() {
   )
 
   /** 视图切换下拉：records 时在父级工具栏；temu-sync 时经 headerSlot 下放与筛选/按钮同排 */
-  const viewSelect = (
+  const viewSelect = canSyncTemu ? (
     <Select
       items={[
         { value: "records", label: "出入明细" },
@@ -208,13 +208,13 @@ export function MovementPanel() {
         <SelectItem value="temu-sync">TEMU发货单同步</SelectItem>
       </SelectContent>
     </Select>
-  )
+  ) : null
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-4">
       {/* 标题行仅出入明细视图：TEMU发货单同步视图无标题，工具栏（含视图切换下拉）
           由子面板渲染 */}
-      {view === "records" && (
+      {(!canSyncTemu || view === "records") && (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-base font-normal">
             库存出入
@@ -232,7 +232,7 @@ export function MovementPanel() {
           </div>
         </div>
       )}
-      {view === "temu-sync" ? (
+      {canSyncTemu && view === "temu-sync" ? (
         <MovementTemuSyncPanel headerSlot={viewSelect} />
       ) : (
         <DataTable

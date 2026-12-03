@@ -3,12 +3,7 @@
 import { and, desc, eq, inArray, isNotNull } from "drizzle-orm"
 import { db } from "@/db/client"
 import { temuProducts, temuShipOrders, temuSkuMaps, temuStores } from "@/db/schema"
-import type { ModuleName } from "@/db/schema/_shared"
-import {
-  requireEnterpriseContext,
-  getCurrentEnterpriseScope,
-} from "@/lib/auth/session"
-import { MODULE_LABELS } from "@/lib/modules"
+import { requireTemuStore } from "@/server/services/temu-access"
 import { bjDayRangeToInclusiveMs, lastDaysRange, toBjDay } from "@/lib/temu-bj-day"
 import {
   callTemuApi,
@@ -35,39 +30,9 @@ import {
  * - CN 网关直调（与质检同路径，无需 PA 注册）
  */
 
-/* ─── 公共（与 temu-fulfillment 同款守卫，"use server" 文件仅能导出 async 函数故内联） ─── */
+/* ─── 公共 ─── */
 
 type StoreRow = typeof temuStores.$inferSelect
-
-async function requireTemuStore(
-  storeId: string,
-  requireModule: ModuleName | null,
-): Promise<{ ok: true; store: StoreRow } | { ok: false; error: string }> {
-  let ctx
-  try {
-    ctx = await requireEnterpriseContext()
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message.replace(/^FORBIDDEN: /, "") : String(err),
-    }
-  }
-  if (requireModule && !ctx.canAccess(requireModule)) {
-    return {
-      ok: false,
-      error: `当前账号没有「${MODULE_LABELS[requireModule]}」页面权限，无法执行该操作`,
-    }
-  }
-  const { enterpriseId } = getCurrentEnterpriseScope(ctx)
-  const [store] = await db
-    .select()
-    .from(temuStores)
-    .where(and(eq(temuStores.id, storeId), eq(temuStores.enterpriseId, enterpriseId)))
-    .limit(1)
-  if (!store) return { ok: false, error: "店铺不存在或不属于当前企业" }
-  if (!store.enabled) return { ok: false, error: "店铺已停用" }
-  return { ok: true, store }
-}
 
 async function toWorkbenchError(storeId: string, err: unknown): Promise<string> {
   const message = err instanceof Error ? err.message : String(err)
@@ -246,7 +211,7 @@ export async function getTemuReturnPackagesAction(input: {
   if (!parsed.success) {
     return { ok: false, error: parsed.error.issues[0]?.message ?? "参数错误" }
   }
-  const guard = await requireTemuStore(parsed.data.store, null)
+  const guard = await requireTemuStore(parsed.data.store, "temu_return")
   if (!guard.ok) return guard
   const { store } = guard
   const d = parsed.data
@@ -323,7 +288,7 @@ export async function getTemuReturnPackageDetailAction(input: {
   if (!parsed.success) {
     return { ok: false, error: parsed.error.issues[0]?.message ?? "参数错误" }
   }
-  const guard = await requireTemuStore(parsed.data.store, null)
+  const guard = await requireTemuStore(parsed.data.store, "temu_return")
   if (!guard.ok) return guard
   const { store } = guard
   const supplier = await getStoreSupplierId(store)
@@ -389,7 +354,7 @@ export async function getTemuReturnSkuDetailAction(input: {
   if (!parsed.success) {
     return { ok: false, error: parsed.error.issues[0]?.message ?? "参数错误" }
   }
-  const guard = await requireTemuStore(parsed.data.store, null)
+  const guard = await requireTemuStore(parsed.data.store, "temu_return")
   if (!guard.ok) return guard
   const { store } = guard
   const d = parsed.data

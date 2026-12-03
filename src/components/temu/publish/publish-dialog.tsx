@@ -42,7 +42,7 @@ export function PublishDialog({
 }: {
   template: TemuPublishTemplateRow
   /** 页面右上角选中的目标店铺（全托 + token 有效） */
-  store: TemuStoreBrief
+  store: Pick<TemuStoreBrief, "id" | "name" | "mallName">
   onOpenChange: (v: boolean) => void
 }) {
   const [title, setTitle] = useState(template.defaults.title)

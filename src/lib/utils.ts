@@ -5,6 +5,11 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
+export function toLocalUploadPath(url: string, appUrl: string | undefined): string | undefined {
+  const base = appUrl?.replace(/\/+$/, "")
+  if (base && url.startsWith(base + "/uploads/")) return url.slice(base.length)
+}
+
 /**
  * 将图片 URL 转为可访问的 src（防 SSRF + 加宽高参数）。
  *
@@ -21,6 +26,8 @@ export function toImageSrc(
   if (!url) return ""
   // 本地上传路径（/uploads/...）直接返回
   if (url.startsWith("/uploads/") || url.startsWith("/api/")) return url
+  const localPath = toLocalUploadPath(url, process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000")
+  if (localPath) return localPath
   // data: URL 直接返回
   if (url.startsWith("data:")) return url
   // 腾讯云 COS 双桶域名直连（参考图桶 / 生成图桶均为 *.myqcloud.com）

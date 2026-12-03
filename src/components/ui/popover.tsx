@@ -21,6 +21,7 @@ function PopoverContent({
   sideOffset = 4,
   collisionBoundary,
   collisionPadding,
+  portalContainer,
   ...props
 }: PopoverPrimitive.Popup.Props &
   Pick<
@@ -31,9 +32,9 @@ function PopoverContent({
     | "sideOffset"
     | "collisionBoundary"
     | "collisionPadding"
-  >) {
+  > & { portalContainer?: PopoverPrimitive.Portal.Props["container"] }) {
   return (
-    <PopoverPrimitive.Portal>
+    <PopoverPrimitive.Portal container={portalContainer}>
       <PopoverPrimitive.Positioner
         align={align}
         alignOffset={alignOffset}

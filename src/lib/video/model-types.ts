@@ -1,5 +1,8 @@
 import type { MarketingStyleId, MarketingTool, ReplicateMode } from "./workflows"
 
+export const MAX_VIDEO_CREATION_COUNT = 4
+export const terminalVideoStatuses = new Set(["completed", "failed", "cancelled"])
+
 export type VideoProtocol = "grsai" | "jimeng"
 export type VideoScenario = "create" | "replicate" | "commerce" | "batch"
 export type VideoPrices = Record<string, { input: number; output: number }>

@@ -17,6 +17,10 @@ export const videoModels = pgTable("video_model", {
   enterpriseId: uuid("enterprise_id").references(() => enterprises.id, { onDelete: "cascade" }),
   name: varchar("name", { length: 100 }).notNull(),
   displayName: varchar("display_name", { length: 200 }).notNull(),
+  description: text("description"),
+  badgeText: varchar("badge_text", { length: 30 }),
+  badgeColor: varchar("badge_color", { length: 30 }),
+  iconUrl: text("icon_url"),
   protocol: videoProtocolEnum("protocol").notNull(),
   apiEndpoint: text("api_endpoint").notNull(),
   apiKeyEncrypted: text("api_key_encrypted").notNull(),
@@ -77,6 +81,7 @@ export const videoTasks = pgTable("video_task", {
   estimatedCredits: integer("estimated_credits").notNull(),
   actualCredits: integer("actual_credits").default(0).notNull(),
   resultUrl: text("result_url"),
+  favoritedAt: timestamp("favorited_at", { withTimezone: true }),
   actualSeconds: doublePrecision("actual_seconds"),
   actualResolution: text("actual_resolution"),
   upstreamId: text("upstream_id"),
@@ -98,4 +103,6 @@ export const videoTasks = pgTable("video_task", {
   index("video_task_enterprise_user_created").on(t.enterpriseId, t.userId, t.createdAt),
   index("video_task_enterprise_created").on(t.enterpriseId, t.createdAt),
   index("video_task_model_status").on(t.modelId, t.status),
+  index("video_task_owner_favorites").on(t.enterpriseId, t.userId, t.createdAt)
+    .where(sql`${t.favoritedAt} is not null`),
 ])

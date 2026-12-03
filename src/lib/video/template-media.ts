@@ -7,6 +7,7 @@ import { loadStorageConfig, type StorageConfig } from "@/lib/storage/config"
 import { legacyTemplatePrefix, VIDEO_COS_PREFIX, videoByteRange } from "./media-key"
 import { uploadVideoInput } from "./media"
 import { videoTemplates } from "./templates"
+import { showcaseItem } from "./showcases"
 
 export function templateObject(cfg: StorageConfig, file: string) {
   return { Bucket: cfg.cosBucket, Region: cfg.cosRegion, Key: VIDEO_COS_PREFIX + "templates/" + file }
@@ -51,8 +52,8 @@ async function templateResponse(file: string, request?: Request) {
 }
 
 export async function playTemplate(id: string, req: Request) {
-  const item = videoTemplates.find(row => row.id === id)
-  if (!item) return new Response(null, { status: 404 })
+  const item = showcaseItem(id)
+  if (!item?.file) return new Response(null, { status: 404 })
   return templateResponse(item.file, req)
 }
 

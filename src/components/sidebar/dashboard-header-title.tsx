@@ -32,7 +32,7 @@ const ROUTE_TITLES: { prefix: string; title: string }[] = [
   { prefix: "/inventory/stock", title: "库存数据" },
   { prefix: "/inventory", title: "库存管理" },
   // 视频生成
-  { prefix: "/video/create", title: "视频生成" },
+  { prefix: "/video/create", title: "视频创作" },
   { prefix: "/video/replicate", title: "视频复刻" },
   { prefix: "/video/commerce", title: "营销工具" },
   { prefix: "/video/works", title: "我的作品" },

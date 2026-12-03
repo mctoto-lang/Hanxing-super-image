@@ -42,7 +42,6 @@ import { TableSkeletonRows } from "@/components/temu/table-skeleton"
 export type { ColumnDef }
 
 declare module "@tanstack/react-table" {
-  // eslint-disable-next-line @typescript-eslint/no-empty-object-type
   // TValue 须与 react-table 原声明同名保留（接口合并要求），本增强未用到
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   interface ColumnMeta<TData extends RowData, TValue> {

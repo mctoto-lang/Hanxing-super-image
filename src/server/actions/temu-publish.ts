@@ -15,8 +15,7 @@ import {
   getCurrentEnterpriseScope,
   requireEnterpriseContext,
 } from "@/lib/auth/session"
-import type { ModuleName } from "@/db/schema/_shared"
-import { MODULE_LABELS } from "@/lib/modules"
+import { requireTemuContext, requireTemuStore, temuAccessError } from "@/server/services/temu-access"
 import {
   callTemuApi,
   isTemuPermissionError,
@@ -56,8 +55,7 @@ import {
  * 类目钻取用 parentCatId、属性父子联动、非服饰规格走 spec.create 自建（店铺级幂等）、
  * mainProductSkuSpecReqs 固定零值、素材图 1:1 ≥800×800。
  *
- * 权限：查询 requireEnterpriseContext；模板写与发品校验 temu_publish tab 模块
- * 权限（可查看商品发布页即可创建模板/发品/传素材，2026-10-22 口径）。
+ * 模板和发品共用商品发布页权限。商品编辑及其素材上传使用商品页权限。
  */
 
 /* ─── 公共守卫 ─── */
@@ -65,26 +63,12 @@ import {
 type StoreRow = typeof temuStores.$inferSelect
 type TemplateRow = typeof temuPublishTemplates.$inferSelect
 
-/** 发品链路写操作统一守卫：商品发布页 tab 权限（抛错口径与原 requireEnterpriseAdmin 一致） */
-async function requirePublishAccess() {
-  const ctx = await requireEnterpriseContext()
-  if (!ctx.canAccess("temu_publish")) {
-    throw new Error("当前账号没有「商品发布」页面权限，无法执行该操作")
-  }
-  return ctx
-}
-
 async function requireOwnedTemplate(
   templateId: string,
-  requireModule: ModuleName | null,
 ): Promise<{ ok: true; template: TemplateRow } | { ok: false; error: string }> {
   const ctx = await requireEnterpriseContext()
-  if (requireModule && !ctx.canAccess(requireModule)) {
-    return {
-      ok: false,
-      error: `当前账号没有「${MODULE_LABELS[requireModule]}」页面权限，无法执行该操作`,
-    }
-  }
+  const denied = temuAccessError(ctx, "temu_publish")
+  if (denied) return { ok: false, error: denied }
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const [row] = await db
     .select()
@@ -100,15 +84,9 @@ async function requireOwnedTemplate(
 async function requirePublishStore(
   storeId: string,
 ): Promise<{ ok: true; store: StoreRow } | { ok: false; error: string }> {
-  const ctx = await requirePublishAccess()
-  const { enterpriseId } = getCurrentEnterpriseScope(ctx)
-  const [store] = await db
-    .select()
-    .from(temuStores)
-    .where(and(eq(temuStores.id, storeId), eq(temuStores.enterpriseId, enterpriseId)))
-    .limit(1)
-  if (!store) return { ok: false, error: "店铺不存在或不属于当前企业" }
-  if (!store.enabled) return { ok: false, error: "店铺已停用" }
+  const guard = await requireTemuStore(storeId, "temu_publish")
+  if (!guard.ok) return guard
+  const { store } = guard
   if (store.mallType === "semi") return { ok: false, error: "半托店铺发品暂未接入（M2 一期为全托）" }
   return { ok: true, store }
 }
@@ -302,7 +280,7 @@ export async function listTemuParentSpecsAction(): Promise<
 }
 
 async function currentEnterpriseId(): Promise<string> {
-  const ctx = await requireEnterpriseContext()
+  const ctx = await requireTemuContext("temu_publish")
   return getCurrentEnterpriseScope(ctx).enterpriseId
 }
 
@@ -361,6 +339,8 @@ export async function listPublishTemplatesAction(): Promise<
   { ok: true; rows: TemuPublishTemplateRow[] } | { ok: false; error: string }
 > {
   const ctx = await requireEnterpriseContext()
+  const denied = temuAccessError(ctx, "temu_publish")
+  if (denied) return { ok: false, error: denied }
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const rows = await db
     .select()
@@ -396,7 +376,7 @@ export async function createPublishTemplateAction(
   input: unknown,
 ): Promise<{ ok: true; id: string } | { ok: false; error: string }> {
   try {
-    const ctx = await requirePublishAccess()
+    const ctx = await requireTemuContext("temu_publish")
     const q = temuPublishTemplateSchema.parse(input)
     const { enterpriseId } = getCurrentEnterpriseScope(ctx)
     const [row] = await db
@@ -424,12 +404,12 @@ export async function updatePublishTemplateAction(
   input: unknown,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   try {
-    await requirePublishAccess()
+    await requireTemuContext("temu_publish")
     // 编辑回填的 defaults 不含 PDF 源（列表已剥离 base64、向导不回传）：必须先取库内模板、
     // 在 parse 前注入存量源（sourceUrl/base64/存量 pdfMaterialId），否则 guideFile 的
     // refine「缺少 PDF 源」会先炸
     const rawId = (input as { id?: unknown } | null)?.id
-    const guard = await requireOwnedTemplate(typeof rawId === "string" ? rawId : "", "temu_publish")
+    const guard = await requireOwnedTemplate(typeof rawId === "string" ? rawId : "")
     if (!guard.ok) return guard
     const storedGuide = guard.template.defaults.guideFile
     const raw = input as { defaults?: { guideFile?: Record<string, unknown> } }
@@ -470,7 +450,7 @@ export async function updatePublishTemplateAction(
 export async function deletePublishTemplateAction(
   id: string,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
-  const guard = await requireOwnedTemplate(id, "temu_publish")
+  const guard = await requireOwnedTemplate(id)
   if (!guard.ok) return guard
   await db
     .update(temuPublishTemplates)
@@ -596,7 +576,7 @@ export async function uploadPublishImageAction(
   const q = temuPublishImageSchema.parse(input)
   const kind = input.kind ?? "material"
   try {
-    await requirePublishAccess()
+    await requireTemuContext("temu_publish")
     let buf: Buffer
     let mime: string
     {
@@ -680,7 +660,7 @@ export async function uploadPublishGuideFileAction(
 ): Promise<{ ok: true; pdfMaterialId: number } | { ok: false; error: string }> {
   const q = temuPublishGuideFileSchema.parse(input)
   try {
-    await requirePublishAccess()
+    await requireTemuContext("temu_publish")
     await assertAllowedImageSource(q.sourceUrl)
     const res = await fetch(signUploadToken(q.sourceUrl), { signal: AbortSignal.timeout(20_000) })
     if (!res.ok) return { ok: false, error: `PDF 拉取失败（HTTP ${res.status}）` }
@@ -719,7 +699,7 @@ export async function compressTemuImagesAction(
 ): Promise<{ ok: true; results: TemuCompressedImage[] } | { ok: false; error: string }> {
   const q = temuImageCompressSchema.parse(input)
   try {
-    await requirePublishAccess()
+    await requireTemuContext("temu_publish")
     const r = await callTemuApi<{ results?: Array<Record<string, unknown>> }>(
       "bg.glo.picturecompression.get",
       { urls: q.urls },
@@ -802,7 +782,7 @@ export async function checkTemuDimensionImageAction(
 ): Promise<{ ok: true; result: TemuDimensionCheckResult } | { ok: false; error: string }> {
   const q = temuDimensionCheckSchema.parse(input)
   try {
-    await requirePublishAccess()
+    await requireTemuContext("temu_publish")
     const ctx = await publishCtx()
     const submit = await callTemuApi<{ uniqueId?: string }>(
       "bg.algo.dimension.image.check",
@@ -878,7 +858,7 @@ export async function publishFromTemplateAction(
         // 归属口径：失败记录落「操作者所属企业」。storeGuard/tplGuard 失败时店铺/
         // 模板尚未通过归属校验（templateId 可能是他企业的），若按裸查模板表的
         // enterpriseId 落库会写到他企业名下——跨租户污染他企业的发品记录列表
-        const ctx = await requireEnterpriseContext()
+        const ctx = await requireTemuContext("temu_publish")
         const enterpriseId = getCurrentEnterpriseScope(ctx).enterpriseId
         await db.insert(temuPublishRecords).values({
           enterpriseId,
@@ -903,11 +883,11 @@ export async function publishFromTemplateAction(
   try {
     const q = temuPublishActionSchema.parse(input)
     storeId = q.storeId
-    const access = await requirePublishAccess()
+    const access = await requireTemuContext("temu_publish")
     userId = access.user.id
     const storeGuard = await requirePublishStore(q.storeId)
     if (!storeGuard.ok) return await fail(storeGuard.error)
-    const tplGuard = await requireOwnedTemplate(q.templateId, "temu_publish")
+    const tplGuard = await requireOwnedTemplate(q.templateId)
     if (!tplGuard.ok) return await fail(tplGuard.error)
     const tpl = tplGuard.template
     if (tpl.status === "archived") return await fail("模板已删除")
@@ -1294,6 +1274,8 @@ export async function listPublishRecordsAction(
 ): Promise<{ ok: true; rows: TemuPublishRecordRow[] } | { ok: false; error: string }> {
   const q = temuPublishRecordsQuerySchema.parse(input)
   const ctx = await requireEnterpriseContext()
+  const denied = temuAccessError(ctx, "temu_publish")
+  if (denied) return { ok: false, error: denied }
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const where = q.templateId
     ? and(eq(temuPublishRecords.enterpriseId, enterpriseId), eq(temuPublishRecords.templateId, q.templateId))
@@ -1314,19 +1296,19 @@ export async function listPublishRecordsAction(
       ? db
           .select({ id: temuPublishTemplates.id, name: temuPublishTemplates.name })
           .from(temuPublishTemplates)
-          .where(inArray(temuPublishTemplates.id, tplIds))
+          .where(and(eq(temuPublishTemplates.enterpriseId, enterpriseId), inArray(temuPublishTemplates.id, tplIds)))
       : Promise.resolve([]),
     storeIds.length
       ? db
           .select({ id: temuStores.id, name: temuStores.name })
           .from(temuStores)
-          .where(inArray(temuStores.id, storeIds))
+          .where(and(eq(temuStores.enterpriseId, enterpriseId), inArray(temuStores.id, storeIds)))
       : Promise.resolve([]),
     userIds.length
       ? db
           .select({ id: users.id, name: users.name, username: users.username })
           .from(users)
-          .where(inArray(users.id, userIds))
+          .where(and(eq(users.enterpriseId, enterpriseId), inArray(users.id, userIds)))
       : Promise.resolve([]),
   ])
   const tplMap = new Map(tpls.map((t) => [t.id, t.name]))
@@ -1374,18 +1356,9 @@ export async function submitProductCarouselAction(
   }
   try {
     // 商品信息页（temu tab）可看即可用（同工作台写操作口径）
-    const ctx0 = await requireEnterpriseContext()
-    if (!ctx0.canAccess("temu")) {
-      return { ok: false, error: `当前账号没有「${MODULE_LABELS.temu}」页面权限，无法执行该操作` }
-    }
-    const { enterpriseId } = getCurrentEnterpriseScope(ctx0)
-    const [store] = await db
-      .select()
-      .from(temuStores)
-      .where(and(eq(temuStores.id, q.storeId), eq(temuStores.enterpriseId, enterpriseId)))
-      .limit(1)
-    if (!store) return { ok: false, error: "店铺不存在或无权访问" }
-    if (!store.enabled) return { ok: false, error: "店铺已停用" }
+    const guard = await requireTemuStore(q.storeId, "temu_products")
+    if (!guard.ok) return guard
+    const { store } = guard
     const ctx = await getTemuCallContext(store)
     if ("error" in ctx) return { ok: false, error: ctx.error }
 
@@ -1465,18 +1438,9 @@ export async function getTemuVideoResultAction(
     return { ok: false, error: issue ?? "参数错误" }
   }
   try {
-    const ctx0 = await requireEnterpriseContext()
-    if (!ctx0.canAccess("temu")) {
-      return { ok: false, error: `当前账号没有「${MODULE_LABELS.temu}」页面权限，无法执行该操作` }
-    }
-    const { enterpriseId } = getCurrentEnterpriseScope(ctx0)
-    const [store] = await db
-      .select()
-      .from(temuStores)
-      .where(and(eq(temuStores.id, q.store), eq(temuStores.enterpriseId, enterpriseId)))
-      .limit(1)
-    if (!store) return { ok: false, error: "店铺不存在或无权访问" }
-    if (!store.enabled) return { ok: false, error: "店铺已停用" }
+    const guard = await requireTemuStore(q.store, "temu_products")
+    if (!guard.ok) return guard
+    const { store } = guard
     const ctx = await getTemuCallContext(store)
     if ("error" in ctx) return { ok: false, error: ctx.error }
 
@@ -1537,18 +1501,9 @@ export async function submitProductVideoAction(
     return { ok: false, error: issue ?? "参数错误" }
   }
   try {
-    const ctx0 = await requireEnterpriseContext()
-    if (!ctx0.canAccess("temu")) {
-      return { ok: false, error: `当前账号没有「${MODULE_LABELS.temu}」页面权限，无法执行该操作` }
-    }
-    const { enterpriseId } = getCurrentEnterpriseScope(ctx0)
-    const [store] = await db
-      .select()
-      .from(temuStores)
-      .where(and(eq(temuStores.id, q.storeId), eq(temuStores.enterpriseId, enterpriseId)))
-      .limit(1)
-    if (!store) return { ok: false, error: "店铺不存在或无权访问" }
-    if (!store.enabled) return { ok: false, error: "店铺已停用" }
+    const guard = await requireTemuStore(q.storeId, "temu_products")
+    if (!guard.ok) return guard
+    const { store } = guard
     const ctx = await getTemuCallContext(store)
     if ("error" in ctx) return { ok: false, error: ctx.error }
 

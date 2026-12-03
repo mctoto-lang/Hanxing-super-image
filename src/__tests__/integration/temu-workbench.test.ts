@@ -6,6 +6,10 @@ import { enterprises, permissionGroups } from "@/db/schema"
 import { MODULE_NAMES } from "@/db/schema/_shared"
 import { temuStores, temuProducts, temuSkuMaps, temuAds, temuApps } from "@/db/schema/temu"
 import { encrypt } from "@/lib/crypto"
+import { getTemuOverviewAction, getTemuWorkspaceStoresAction } from "@/server/actions/temu"
+import { getTemuPurchaseOrdersAction } from "@/server/actions/temu-fulfillment"
+import { getTemuSyncShipOrdersAction, syncTemuShipDeductAction } from "@/server/actions/temu-ship"
+import { listPublishTemplatesAction } from "@/server/actions/temu-publish"
 import {
   getTemuPriceReviewsAction,
   getTemuAdjustOrdersAction,
@@ -31,7 +35,8 @@ vi.mock("@/server/services/temu-cache", () => ({
   temuCached: (_key: string, load: () => Promise<unknown>) => load(),
   invalidateTemuCache: () => {},
 }))
-vi.mock("@/lib/temu-api/app-config", () => ({
+vi.mock("@/lib/temu-api/app-config", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/temu-api/app-config")>(),
   getTemuAppCredential: async () => ({
     appKey: "test-app-key",
     appSecret: "test-app-secret",
@@ -138,7 +143,7 @@ beforeAll(async () => {
 
   const [noAdsGroup] = await db
     .insert(permissionGroups)
-    .values({ enterpriseId: entId, name: "无广告权限组", allowedPages: ["settings"] })
+    .values({ enterpriseId: entId, name: "核价和库存权限组", allowedPages: ["settings", "temu", "temu_price", "inventory"] })
     .returning()
   const [adsGroup] = await db
     .insert(permissionGroups)
@@ -218,6 +223,30 @@ afterAll(async () => {
 })
 
 describe("核价单实时拉取", () => {
+  it("核价成员能选择店铺及查询核价，跨标签的明细、全店查询和补扣均受限", async () => {
+    const original = mockSession.userId
+    mockSession.userId = memberNoAdsId
+    const fetchMock = mockWorkbenchFetch()
+    vi.stubGlobal("fetch", fetchMock)
+    try {
+      const workspace = await getTemuWorkspaceStoresAction()
+      expect(workspace.stores.map((s) => s.id)).toContain(storeId)
+      expect(workspace.stores[0]).not.toHaveProperty("lastSyncStatus")
+      expect(workspace.managementStores).toBeNull()
+      await expect(getTemuWorkspaceStoresAction(true)).rejects.toThrow("管理员")
+      expect((await getTemuPriceReviewsAction({ store: storeId })).ok).toBe(true)
+      fetchMock.mockClear()
+      await expect(getTemuOverviewAction(undefined)).rejects.toThrow("销售概览")
+      expect(await getTemuAdPlansAction({ store: storeId })).toMatchObject({ ok: false })
+      expect(await getTemuPurchaseOrdersAction({})).toMatchObject({ ok: false })
+      expect(await listPublishTemplatesAction()).toMatchObject({ ok: false })
+      expect(await getTemuSyncShipOrdersAction({ statusGroup: "reconcile" })).toMatchObject({ ok: false })
+      expect(await syncTemuShipDeductAction({ orders: [{ storeId, sn: "FH1" }] })).toMatchObject({ ok: false })
+      expect(fetchMock).not.toHaveBeenCalled()
+    } finally {
+      mockSession.userId = original
+    }
+  })
   it("映射状态/价差/站点并经 sku_map 反查商品", async () => {
     vi.stubGlobal("fetch", mockWorkbenchFetch())
     const r = await getTemuPriceReviewsAction({ store: storeId, status: "pending" })

@@ -405,7 +405,7 @@ describe("商品信息页仓库库存", () => {
 
     const original = mockSession.userId
     try {
-      for (const allowedPages of [["temu", "temu_products"], ["inventory"]] as const) {
+      for (const allowedPages of [["temu", "temu_products"], ["temu"], ["temu_products"], ["inventory"]] as const) {
         const [group] = await db.insert(permissionGroups).values({
           enterpriseId: entId, name: randomUUID(), allowedPages: [...allowedPages],
         }).returning()
@@ -413,6 +413,10 @@ describe("商品信息页仓库库存", () => {
           enterpriseId: entId, groupId: group!.id, username: "stock-" + randomUUID().slice(0, 12), passwordHash: "fixture",
         }).returning()
         mockSession.userId = user!.id
+        if (allowedPages[1] !== "temu_products") {
+          await expect(load(1)).rejects.toThrow("页面权限")
+          continue
+        }
         const page = await load(1)
         expect(page.rows).toHaveLength(20)
         expect(page.rows.every((row) => !Object.hasOwn(row, "warehouseStockQty"))).toBe(true)

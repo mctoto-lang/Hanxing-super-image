@@ -73,8 +73,10 @@ function toBjDay(d: Date): string {
 }
 
 /** 发货出库筛选（对齐发货页 STATUS_OPTIONS 语义；服务端映射 statusList） */
-const STATUS_GROUP_OPTIONS = [
+type StatusGroup = NonNullable<Parameters<typeof getTemuSyncShipOrdersAction>[0]["statusGroup"]>
+const STATUS_GROUP_OPTIONS: Array<{ value: StatusGroup; label: string }> = [
   { value: "pending", label: "待出库（待仓库收货）" },
+  { value: "reconcile", label: "待对账" },
   { value: "done", label: "已出库已收货" },
   { value: "all", label: "全部" },
 ]
@@ -102,7 +104,7 @@ export function MovementTemuSyncPanel({
     from: bjToday(-1),
     to: bjToday(),
   }))
-  const [statusGroup, setStatusGroup] = React.useState("pending")
+  const [statusGroup, setStatusGroup] = React.useState<StatusGroup>("pending")
   const [onlyUnsynced, setOnlyUnsynced] = React.useState(true)
   const [warehouse, setWarehouse] = React.useState(WAREHOUSE_ALL)
   const [warehouses, setWarehouses] = React.useState<Array<{ id: number; label: string }>>([])
@@ -124,17 +126,18 @@ export function MovementTemuSyncPanel({
 
   const load = React.useCallback((opts?: { fresh?: boolean }) => {
     setError(null)
+    setSelected(new Set())
     const seq = ++loadSeqRef.current
-    startLoading(() => {
-      void getTemuSyncShipOrdersAction({
-        fromDay: range?.from ? toBjDay(range.from) : undefined,
-        toDay: range?.to ? toBjDay(range.to) : undefined,
-        statusGroup:
-          statusGroup === "done" || statusGroup === "all" ? statusGroup : undefined,
-        onlyUnsynced,
-        warehouseId: warehouse !== WAREHOUSE_ALL ? Number(warehouse) : undefined,
-        fresh: opts?.fresh ? true : undefined,
-      }).then((r) => {
+    startLoading(async () => {
+      try {
+        const r = await getTemuSyncShipOrdersAction({
+          fromDay: statusGroup !== "reconcile" && range?.from ? toBjDay(range.from) : undefined,
+          toDay: statusGroup !== "reconcile" && range?.to ? toBjDay(range.to) : undefined,
+          statusGroup,
+          onlyUnsynced,
+          warehouseId: warehouse !== WAREHOUSE_ALL ? Number(warehouse) : undefined,
+          fresh: opts?.fresh ? true : undefined,
+        })
         // 旧响应后到（期间已再查）：丢弃，数据/报错留给最新请求
         if (seq !== loadSeqRef.current) return
         if (r.ok) {
@@ -146,7 +149,6 @@ export function MovementTemuSyncPanel({
             for (const w of r.warehouses) next.set(w.id, w.label)
             return next
           })
-          setSelected(new Set())
           if (r.freshStats && r.freshStats.missing > 0) {
             toast.info(`实时核对：${r.freshStats.missing} 单官方侧已移除，本地已置为「已取消」`)
           }
@@ -154,8 +156,14 @@ export function MovementTemuSyncPanel({
         } else {
           setError(r.error)
           setRows([])
+          setTotal(0)
         }
-      })
+      } catch {
+        if (seq !== loadSeqRef.current) return
+        setError("发货单加载失败，请刷新重试")
+        setRows([])
+        setTotal(0)
+      }
     })
   }, [range, statusGroup, onlyUnsynced, warehouse])
 
@@ -215,13 +223,15 @@ export function MovementTemuSyncPanel({
         toast.success(
           r.deducted > 0
             ? `已同步扣减 ${r.deducted} 张发货单（库存出入流水可查）`
-            : "所选发货单均已扣减过，无需重复同步",
+            : "本次未新增扣减，请核对已有流水或货号档案",
         )
         setConfirming(false)
         load()
       } else {
         toast.error(r.error, { duration: 6000 })
       }
+    } catch {
+      toast.error("未取得补扣结果，请刷新核对流水后再试")
     } finally {
       setSyncing(false)
     }
@@ -231,7 +241,9 @@ export function MovementTemuSyncPanel({
     <div className="relative flex min-h-0 flex-1 flex-col gap-3">
       <div className="flex flex-wrap items-center gap-2">
         {headerSlot}
-        <HistoryDateRangePicker value={range} onChange={setRange} size="sm" className="h-8" />
+        {statusGroup !== "reconcile" && (
+          <HistoryDateRangePicker value={range} onChange={setRange} size="sm" className="h-8" />
+        )}
         <Select
           items={STATUS_GROUP_OPTIONS}
           value={statusGroup}
@@ -264,13 +276,15 @@ export function MovementTemuSyncPanel({
             ))}
           </SelectContent>
         </Select>
-        <label className="flex h-8 items-center gap-1.5 text-xs">
-          <Checkbox checked={onlyUnsynced} onCheckedChange={(v) => setOnlyUnsynced(v === true)} />
-          仅看未同步
-        </label>
+        {statusGroup !== "reconcile" && (
+          <label className="flex h-8 items-center gap-1.5 text-xs">
+            <Checkbox checked={onlyUnsynced} onCheckedChange={(v) => setOnlyUnsynced(v === true)} />
+            仅看未同步
+          </label>
+        )}
         <div className="ml-auto flex items-center gap-2">
           <span className="text-xs text-muted-foreground">
-            共 {total} 张{onlyUnsynced ? "" : ` · 未同步 ${unsyncedRows.length} 张`}
+            共 {total} 张{onlyUnsynced || statusGroup === "reconcile" ? "" : ` · 未同步 ${unsyncedRows.length} 张`}
           </span>
           <Button
             variant="outline"
@@ -285,7 +299,7 @@ export function MovementTemuSyncPanel({
           <Button
             size="sm"
             className="h-8 text-xs"
-            disabled={selectedRows.length === 0}
+            disabled={loading || selectedRows.length === 0}
             onClick={() => setConfirming(true)}
           >
             <Warehouse className="size-3.5" />
@@ -314,7 +328,7 @@ export function MovementTemuSyncPanel({
                 <Checkbox
                   checked={allSelected}
                   onCheckedChange={toggleAll}
-                  disabled={unsyncedRows.length === 0}
+                  disabled={loading || unsyncedRows.length === 0}
                   aria-label="全选未同步"
                 />
               </TableHead>
@@ -342,7 +356,8 @@ export function MovementTemuSyncPanel({
             ) : rows.length === 0 ? (
               <TableRow>
                 <TableCell colSpan={9} className="h-20 text-center text-muted-foreground">
-                  {onlyUnsynced ? "所选条件下没有待同步的发货单" : "所选条件下没有发货单"}
+                  {statusGroup === "reconcile" ? "当前筛选下没有待对账的发货单"
+                    : onlyUnsynced ? "所选条件下没有待同步的发货单" : "所选条件下没有发货单"}
                 </TableCell>
               </TableRow>
             ) : (
@@ -463,6 +478,11 @@ export function MovementTemuSyncPanel({
                         <Badge className="gap-0.5 rounded-[4px] bg-emerald-500/15 text-emerald-700 dark:text-emerald-400">
                           <CircleCheck className="size-3" /> 已扣减
                         </Badge>
+                      ) : r.reconciliationReason ? (
+                        <div className="flex max-w-48 flex-col items-start gap-1 whitespace-normal">
+                          <Badge variant="outline" className="text-amber-700 dark:text-amber-400">待对账</Badge>
+                          <span className="text-xs text-muted-foreground">{r.reconciliationReason}</span>
+                        </div>
                       ) : (
                         <Badge className="gap-0.5 rounded-[4px] bg-amber-500/15 text-amber-700 dark:text-amber-400">
                           <CircleDashed className="size-3" /> 未同步

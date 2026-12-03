@@ -60,7 +60,7 @@ beforeAll(async () => {
   entId = ent!.id
   const [group] = await db
     .insert(permissionGroups)
-    .values({ enterpriseId: entId, name: "演示权限组", allowedPages: ["settings", "temu", "inventory"] })
+    .values({ enterpriseId: entId, name: "演示权限组", allowedPages: ["settings", "temu", "temu_overview", "inventory"] })
     .returning()
   const [user] = await db
     .insert(users)

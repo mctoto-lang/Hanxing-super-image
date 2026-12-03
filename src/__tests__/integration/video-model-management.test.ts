@@ -3,9 +3,11 @@ import { eq, inArray } from "drizzle-orm"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { db } from "@/db/client"
 import { enterprises, users, videoModels } from "@/db/schema"
+import { requireEnterpriseContext } from "@/lib/auth/session"
 import { decrypt, encrypt } from "@/lib/crypto"
 import { getVideoCapabilities } from "@/lib/video/capabilities"
 import { checkJimengCatalogAction, listVideoModelsForAdmin, saveVideoModelAction } from "@/server/actions/video-models"
+import { accessibleVideoModels } from "@/server/services/video-models"
 
 const session = vi.hoisted(() => ({ id: "" }))
 vi.mock("@/lib/auth/config", () => ({ auth: async () => ({ user: { id: session.id } }) }))
@@ -45,10 +47,12 @@ afterAll(async () => {
 describe("企业视频模型设置", () => {
   it("预置只读，企业隔离，密钥加密，关闭自建后拒绝变更", async () => {
     session.id = mine
-    expect((await saveVideoModelAction("enterprise", null, input)).ok).toBe(true)
+    const display = { description: "支持多种参考素材", badgeText: "热门", badgeColor: "blue", iconUrl: "/uploads/config/test.png" }
+    expect((await saveVideoModelAction("enterprise", null, { ...input, ...display })).ok).toBe(true)
     const rows = await listVideoModelsForAdmin("enterprise")
     expect(rows.filter((m) => !m.enterpriseId).map((m) => m.id)).toEqual([shown])
     const model = rows.find((m) => m.enterpriseId === tenant)!
+    expect(model).toMatchObject(display)
     expect(model).not.toHaveProperty("apiKeyEncrypted")
     expect(model.capabilities.resolutions).toEqual(["720p"])
     const [saved] = await db.select().from(videoModels).where(eq(videoModels.id, model.id))
@@ -58,6 +62,13 @@ describe("企业视频模型设置", () => {
     expect((await saveVideoModelAction("enterprise", null, input)).ok).toBe(false)
 
     expect((await saveVideoModelAction("enterprise", model.id, { ...input, apiKey: "", displayName: "已修改" })).ok).toBe(true)
+    const visible = await accessibleVideoModels(await requireEnterpriseContext())
+    expect(visible.find((row) => row.id === model.id)).toMatchObject({ ...display, displayName: "已修改" })
+    expect(visible.find((row) => row.id === shown)).toMatchObject({ description: null, badgeText: null, iconUrl: null })
+    expect((await saveVideoModelAction("enterprise", model.id, { ...input, apiKey: "",
+      description: "", badgeText: "", badgeColor: "", iconUrl: null })).ok).toBe(true)
+    const cleared = (await listVideoModelsForAdmin("enterprise")).find((row) => row.id === model.id)
+    expect(cleared).toMatchObject({ description: null, badgeText: null, badgeColor: null, iconUrl: null })
     expect((await saveVideoModelAction("enterprise", model.id, { ...input, apiKey: "", apiEndpoint: input.apiEndpoint + "/other" })).ok).toBe(false)
     session.id = foreign
     expect((await listVideoModelsForAdmin("enterprise")).some((m) => m.id === model.id)).toBe(false)

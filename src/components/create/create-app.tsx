@@ -4,6 +4,7 @@ import { useRouter, useSearchParams } from "next/navigation"
 import { ConversationList } from "@/components/create/conversation-list"
 import { ConversationDetail } from "@/components/create/conversation-detail"
 import { CreatePromptInput } from "@/components/create/create-prompt-input"
+import { generationComposerWidths } from "@/components/create/generation-composer"
 import { WorkspaceSplit } from "@/components/shared/workspace-split"
 import { Sparkles } from "lucide-react"
 import { type ConversationListItem } from "@/components/create/conversation-list"
@@ -21,12 +22,14 @@ import type { CreateModel } from "@/components/create/types"
  * - 会话模式（c 有效）：右侧显示历史详情 + 底部固定 PromptInput。
  */
 export function CreateApp({
+  userId,
   models,
   conversations,
   conversationTasks,
   userCredits,
   enterpriseCredits,
 }: {
+  userId: string
   models: CreateModel[]
   conversations: ConversationListItem[]
   conversationTasks: TaskDetail[]
@@ -64,6 +67,7 @@ export function CreateApp({
       {/* 内容区（占满剩余；仅内部任务列表可滚，整页不滚动） */}
       {selectedConv ? (
         <ConversationDetail
+          userId={userId}
           conversationId={selectedConv.id}
           tasks={conversationTasks}
           models={models}
@@ -72,7 +76,7 @@ export function CreateApp({
         />
       ) : (
         <div className="flex flex-1 items-center justify-center overflow-auto p-6">
-          <div className="w-full max-w-2xl space-y-6">
+          <div className={"w-full space-y-6 " + generationComposerWidths.newConversation}>
             <div className="text-center">
               <div className="mb-3 inline-flex size-12 items-center justify-center rounded-2xl bg-primary/10">
                 <Sparkles className="size-6 text-primary" />
@@ -84,6 +88,7 @@ export function CreateApp({
             </div>
             {/* 生图输入框 */}
             <CreatePromptInput
+              userId={userId}
               models={models}
               userCredits={userCredits}
               enterpriseCredits={enterpriseCredits}

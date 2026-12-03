@@ -1,5 +1,6 @@
 "use client"
 
+import { generationComposerWidths } from "./generation-composer"
 import { formatDayLabel } from "@/lib/datetime"
 
 import * as React from "react"
@@ -35,12 +36,14 @@ import { usePolling } from "@/hooks/use-polling"
  */
 
 export function ConversationDetail({
+  userId,
   conversationId,
   tasks,
   models,
   userCredits,
   enterpriseCredits,
 }: {
+  userId: string
   conversationId: string
   tasks: TaskDetail[]
   models: CreateModel[]
@@ -258,10 +261,10 @@ export function ConversationDetail({
       >
         {expanded ? (
           <div
-            className="pointer-events-auto mx-auto w-full animate-in fade-in zoom-in-95 duration-200"
-            style={{ maxWidth: "calc(50% + 384px)" }}
+            className={"pointer-events-auto mx-auto w-full animate-in fade-in zoom-in-95 duration-200 " + generationComposerWidths.existingConversation}
           >
             <CreatePromptInput
+              userId={userId}
               models={models}
               userCredits={userCredits}
               enterpriseCredits={enterpriseCredits}

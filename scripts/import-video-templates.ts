@@ -7,13 +7,17 @@ import COS from "cos-nodejs-sdk-v5"
 import { loadStorageConfig } from "@/lib/storage/config"
 import { localTemplateFile, templateObject } from "@/lib/video/template-media"
 import { videoTemplates } from "@/lib/video/templates"
+import { showcaseItems } from "@/lib/video/showcases"
 
 async function main() {
   const folder = process.argv[2]
   if (!folder) throw new Error("请提供已校验原片所在目录")
   const cfg = await loadStorageConfig()
   const cos = cfg.provider === "cos" ? new COS({ SecretId: cfg.cosSecretId, SecretKey: cfg.cosSecretKey }) : null
-  const files = [...new Set(videoTemplates.flatMap(t => [t.file, ...(t.sourceFile ? [t.sourceFile] : [])]))]
+  const files = [...new Set([
+    ...videoTemplates.flatMap(t => t.sourceFile ? [t.file, t.sourceFile] : [t.file]),
+    ...showcaseItems.flatMap(item => item.file ? [item.file] : []),
+  ])]
   async function publish(file: string) {
     const source = path.join(folder, file)
     const hash = createHash("sha256")

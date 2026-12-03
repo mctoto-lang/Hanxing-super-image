@@ -1,10 +1,12 @@
 import { NextResponse } from "next/server"
 import { requireUserContext } from "@/lib/auth/session"
 import { apiError, withRouteHandler } from "@/lib/api/route-helpers"
+import { env } from "@/lib/env"
 import { getStorage } from "@/lib/storage"
 import { safeImageExt } from "@/lib/storage/ext"
 import { sanitizeSvg } from "@/lib/storage/svg"
 import { ALLOWED_IMAGE_TYPES } from "@/lib/upload/limits"
+import { toLocalUploadPath } from "@/lib/utils"
 
 /**
  * 配置图上传端点（模型图标 / logo / 模板图，手册 §3、§10.5）
@@ -82,5 +84,5 @@ export const POST = withRouteHandler(async (request: Request) => {
   const storage = await getStorage()
   const saved = await storage.saveFromBuffer(buffer, enterpriseId, ext, "config")
 
-  return NextResponse.json({ url: saved.url })
+  return NextResponse.json({ url: toLocalUploadPath(saved.url, env.NEXT_PUBLIC_APP_URL) ?? saved.url })
 })

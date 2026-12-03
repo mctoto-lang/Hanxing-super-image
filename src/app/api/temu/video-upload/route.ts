@@ -1,10 +1,6 @@
 import { NextResponse } from "next/server"
-import { and, eq } from "drizzle-orm"
 
-import { db } from "@/db/client"
-import { temuStores } from "@/db/schema/temu"
-import { getCurrentEnterpriseScope, requireEnterpriseContext } from "@/lib/auth/session"
-import { MODULE_LABELS } from "@/lib/modules"
+import { requireTemuStore } from "@/server/services/temu-access"
 import { apiError, withRouteHandler } from "@/lib/api/route-helpers"
 import { callTemuApi, type TemuCallContext } from "@/lib/temu-api/client"
 import { getTemuCallContext } from "@/server/services/temu-sync"
@@ -34,25 +30,6 @@ const DEMO_VIDEO_URL = "https://interactive-examples.mdn.mozilla.net/media/cc0-v
 
 function demoVid() {
   return `demo-vid-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
-}
-
-/** 通用鉴权：登录 + temu 页面权限 + 店铺归属（同换图 action 口径） */
-async function guardStore(
-  storeId: string,
-): Promise<{ ok: false; error: string } | { ok: true; store: typeof temuStores.$inferSelect }> {
-  const ctx0 = await requireEnterpriseContext()
-  if (!ctx0.canAccess("temu")) {
-    return { ok: false, error: `当前账号没有「${MODULE_LABELS.temu}」页面权限，无法执行该操作` }
-  }
-  const { enterpriseId } = getCurrentEnterpriseScope(ctx0)
-  const [store] = await db
-    .select()
-    .from(temuStores)
-    .where(and(eq(temuStores.id, storeId), eq(temuStores.enterpriseId, enterpriseId)))
-    .limit(1)
-  if (!store) return { ok: false, error: "店铺不存在或无权访问" }
-  if (!store.enabled) return { ok: false, error: "店铺已停用" }
-  return { ok: true, store }
 }
 
 /** 取上传 sign（PA 网关 sign.get.global；演示店铺由 demo 拦截层返回虚拟 sign） */
@@ -99,7 +76,7 @@ export const POST = withRouteHandler(async (request: Request) => {
   const op = String(form.get("op") ?? "")
   const storeId = String(form.get("store") ?? "")
 
-  const g = await guardStore(storeId)
+  const g = await requireTemuStore(storeId, "temu_products")
   if (!g.ok) return apiError(g.error, 403)
   const { store } = g
 
