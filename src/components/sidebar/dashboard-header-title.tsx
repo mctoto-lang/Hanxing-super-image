@@ -1,7 +1,9 @@
 "use client"
 
 import * as React from "react"
+import Link from "next/link"
 import { usePathname } from "next/navigation"
+import { ArrowUpRight } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { NAV_DEFAULT_TITLES } from "@/lib/modules"
 
@@ -50,6 +52,7 @@ const ROUTE_TITLES: { prefix: string; title: string }[] = [
   // 模板管理（同上，显示 `${temuTitle}刊登模板`）
   { prefix: "/templates/temu", title: "TEMU刊登模板" },
   { prefix: "/templates", title: "生图提示词模板" },
+  { prefix: "/open-platform/mcp", title: "MCP 工具" },
   // 企业管理（admin）
   { prefix: "/admin", title: "企业管理" },
   { prefix: "/admin/stats", title: "数据看板" },
@@ -105,9 +108,13 @@ export function HeaderTitle({
   const pathname = usePathname()
   const title = matchTitle(pathname, temuTitle)
   if (!title) return null
-  return (
+  return <>
     <h1 className={cn("text-sm font-medium text-foreground truncate", className)}>
       {title}
     </h1>
-  )
+    {pathname === "/open-platform/mcp" && <Link href="/open/docs" target="_blank" rel="noopener noreferrer"
+      className="ml-1 inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-2 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">
+      开发文档<ArrowUpRight className="size-3.5" aria-hidden="true" /><span className="sr-only">（在新标签页打开）</span>
+    </Link>}
+  </>
 }

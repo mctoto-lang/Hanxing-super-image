@@ -31,28 +31,33 @@ export interface PageTabItem {
 }
 
 type PageTabsSize = "default" | "sm"
+type PageTabsStyle = PageTabsSize | "underline"
 
 /** 整条容器：default = TEMU 工作台 tab 同款 h-9；sm = shadcn TabsList 同款 h-8 */
-const BOX: Record<PageTabsSize, string> = {
+const BOX: Record<PageTabsStyle, string> = {
+  underline: "inline-flex min-h-11 items-stretch justify-start gap-1",
   default: "inline-flex h-9 items-center justify-center rounded-lg bg-muted p-1 text-muted-foreground",
   sm: "inline-flex w-fit items-center justify-center rounded-lg p-[3px] text-muted-foreground h-8",
 }
 
 /** 单个 tab：default 照抄 TEMU 内联条；sm 照抄 ui/tabs.tsx 的 TabsTrigger（含 dark 激活态） */
-const ITEM: Record<PageTabsSize, string> = {
+const ITEM: Record<PageTabsStyle, string> = {
+  underline: "inline-flex min-h-11 items-center justify-center gap-1.5 whitespace-nowrap border-b-2 border-transparent px-3 text-sm font-medium text-muted-foreground focus-visible:outline-ring",
   default:
     "inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1 text-sm font-medium whitespace-nowrap transition-all",
   sm: "relative inline-flex h-[calc(100%-1px)] flex-1 items-center justify-center gap-1.5 rounded-md border border-transparent px-3 py-0.5 text-sm font-medium whitespace-nowrap text-foreground/60 transition-all hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-1 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50 dark:text-muted-foreground dark:hover:text-foreground [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
 }
 
 /** 激活态（元素带 data-active 属性时生效，与 TabsTrigger 同构） */
-const ACTIVE_ATTR: Record<PageTabsSize, string> = {
+const ACTIVE_ATTR: Record<PageTabsStyle, string> = {
+  underline: "border-violet-700 text-violet-800 dark:border-violet-400 dark:text-violet-300",
   default: "bg-background text-foreground shadow-sm",
   sm: "data-active:bg-background data-active:text-foreground dark:data-active:border-input dark:data-active:bg-input/30 dark:data-active:text-foreground data-active:shadow-sm",
 }
 
 /** 激活态（无条件生效；折叠态的单 tab 触发器用——它本身恒为当前项） */
-const ACTIVE_ON: Record<PageTabsSize, string> = {
+const ACTIVE_ON: Record<PageTabsStyle, string> = {
+  underline: ACTIVE_ATTR.underline,
   default: ACTIVE_ATTR.default,
   sm: "bg-background text-foreground dark:border-input dark:bg-input/30 dark:text-foreground shadow-sm",
 }
@@ -61,7 +66,9 @@ export function PageTabs({
   tabs,
   value,
   onValueChange,
+  onNavigate,
   size = "default",
+  variant,
   className,
   children,
 }: {
@@ -70,7 +77,9 @@ export function PageTabs({
   value: string
   /** 无 href 的受控模式（同页 state 切换） */
   onValueChange?: (value: string) => void
+  onNavigate?: (href: string, event: { preventDefault: () => void }) => void
   size?: PageTabsSize
+  variant?: "underline"
   /** 追加到整行（如 gap-2 覆盖默认行间距） */
   className?: string
   /** 右侧工具组（参与折叠判定） */
@@ -82,6 +91,7 @@ export function PageTabs({
   const [collapsed, setCollapsed] = React.useState(false)
   const hasTools = React.Children.toArray(children).length > 0
   const active = tabs.find((t) => t.value === value)
+  const style = variant ?? size
 
   const measure = React.useCallback(() => {
     const row = rowRef.current
@@ -125,16 +135,17 @@ export function PageTabs({
           （visibility:hidden 同时移出 Tab 键序与无障碍树） */}
       <div
         ref={barRef}
-        className={cn(BOX[size], collapsed && "invisible pointer-events-none absolute top-0 left-0 w-max")}
+        className={cn(BOX[style], collapsed && "invisible pointer-events-none absolute top-0 left-0 w-max")}
         aria-hidden={collapsed ? true : undefined}
       >
         {tabs.map((t) => {
           const isActive = t.value === value
-          const itemCls = cn(ITEM[size], isActive ? ACTIVE_ATTR[size] : "hover:text-foreground")
+          const itemCls = cn(ITEM[style], isActive ? ACTIVE_ATTR[style] : "hover:text-foreground")
           return t.href ? (
             <Link
               key={t.value}
               href={t.href}
+              onNavigate={onNavigate && (event => onNavigate(t.href!, event))}
               className={itemCls}
               // sm 变体的激活样式是 data-active: 变体（与 TabsTrigger 同构），链接与按钮都须带该属性
               data-active={isActive ? "" : undefined}
@@ -163,10 +174,10 @@ export function PageTabs({
       {collapsed && (
         <DropdownMenu>
           <DropdownMenuTrigger
-            className={cn(BOX[size], "cursor-pointer")}
+            className={cn(BOX[style], "cursor-pointer")}
             aria-label={`切换页面（当前：${active?.label ?? "功能"}）`}
           >
-            <span className={cn(ITEM[size], ACTIVE_ON[size])}>
+            <span className={cn(ITEM[style], ACTIVE_ON[style])}>
               {active?.icon}
               {active?.label ?? "功能"}
               <ChevronDown className="size-4 text-muted-foreground" />
@@ -178,7 +189,7 @@ export function PageTabs({
               return (
                 <DropdownMenuItem
                   key={t.value}
-                  render={t.href ? <Link href={t.href} /> : undefined}
+                  render={t.href ? <Link href={t.href} onNavigate={onNavigate && (event => onNavigate(t.href!, event))} /> : undefined}
                   className={cn("cursor-pointer", isActive && "bg-accent text-accent-foreground")}
                   onClick={t.href ? undefined : () => onValueChange?.(t.value)}
                 >

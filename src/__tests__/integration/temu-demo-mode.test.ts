@@ -235,14 +235,14 @@ describe("callTemuApi 虚拟拦截层", () => {
 
     // 调价虚拟数据：字段对齐真实接口（list/priceOrderSn），服务端过滤生效
     const adjust = await callTemuApi<{ total: number; list: Array<{ priceOrderSn: string }> }>(
-      "bg.full.adjust.price.page.query",
+      "bg.glo.full.adjust.price.page.query",
       { pageNo: 1, pageSize: 20, status: 1 },
       ctx,
     )
     expect(adjust.result.total).toBe(20)
     expect(adjust.result.list[0]?.priceOrderSn).toBe("DEMOAJ0001")
     const adjustF = await callTemuApi<{ total: number }>(
-      "bg.full.adjust.price.page.query",
+      "bg.glo.full.adjust.price.page.query",
       { pageNo: 1, pageSize: 20, status: 1, extCodes: ["B031"], extCodeType: 1 },
       ctx,
     )

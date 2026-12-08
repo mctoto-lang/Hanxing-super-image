@@ -13,6 +13,7 @@ import { listPublishTemplatesAction } from "@/server/actions/temu-publish"
 import {
   getTemuPriceReviewsAction,
   getTemuAdjustOrdersAction,
+  batchApproveTemuAdjustAction,
   getTemuAdPlansAction,
   listTemuAdProductsAction,
   createTemuAdsAction,
@@ -105,7 +106,7 @@ function mockWorkbenchFetch(overrides: FetchOverrides = {}, permissionDenied = f
         ? overrides[body.type]
         : body.type === "bg.price.review.page.query"
           ? PRICE_REVIEWS
-          : body.type === "bg.full.adjust.price.page.query"
+          : body.type === "bg.glo.full.adjust.price.page.query"
             ? ADJUST_ORDERS
             : {}
     return {
@@ -317,7 +318,8 @@ describe("调价单实时拉取", () => {
         string,
         unknown
       >
-      expect(reqBody).toMatchObject({ status: 0, pageNo: 1, pageSize: 50, ...expectParams })
+      expect(fetchMock.mock.calls[0]?.[0]).toBe("https://openapi-b-partner.temu.com/openapi/router")
+      expect(reqBody).toMatchObject({ type: "bg.glo.full.adjust.price.page.query", status: 0, pageNo: 1, pageSize: 50, ...expectParams })
     }
   })
 
@@ -338,6 +340,31 @@ describe("调价单实时拉取", () => {
       expect(reqBody.extCodes).toBeUndefined()
       expect(reqBody.productName).toBeUndefined()
     }
+  })
+
+  it("人工批量确认使用 PA，未授权时返回店铺重新授权提示", async () => {
+    const input = { store: storeId, priceOrderSns: ["TP-1", "TP-2"] }
+    const fetchMock = mockWorkbenchFetch()
+    vi.stubGlobal("fetch", fetchMock)
+    expect(await batchApproveTemuAdjustAction(input)).toEqual({ ok: true })
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(url).toBe("https://openapi-b-partner.temu.com/openapi/router")
+    expect(JSON.parse(String(init?.body))).toMatchObject({
+      type: "bg.glo.full.adjust.price.batch.review",
+      adjustList: [{ result: 1, priceOrderSn: "TP-1" }, { result: 1, priceOrderSn: "TP-2" }],
+    })
+
+    const denied = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ success: false, errorCode: 7000022, errorMsg: "no scope" }),
+    }))
+    vi.stubGlobal("fetch", denied)
+    const approval = await batchApproveTemuAdjustAction(input)
+    const query = await getTemuAdjustOrdersAction({ store: storeId, status: "pending" })
+    for (const result of [approval, query]) {
+      expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/7000022.*重新授权/) })
+    }
+    expect(denied).toHaveBeenCalledTimes(2)
   })
 })
 

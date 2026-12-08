@@ -215,12 +215,12 @@ export default async function TemuPage({
           />
         )}
         {/* 多主体切换（应用 ≤1 时隐藏；「全部主体」不筛选） */}
-        {apps.length > 1 && (
+        {apps.length > 1 && activeTab !== "ship" && (
           <TemuAppSelect tab={activeTab} current={validApp} apps={apps} />
         )}
         {/* 核价/质检/发布/退货工作台按单店 token 调官方接口，不提供「全部店铺」；
             概览/商品信息为本地聚合、备货/广告为逐店扇出合并——支持全店 */}
-        <TemuStoreSelect
+        {activeTab !== "ship" && <TemuStoreSelect
           tab={activeTab}
           current={effectiveStore}
           allowAll={
@@ -234,7 +234,7 @@ export default async function TemuPage({
             id: s.id,
             name: s.isDemo ? `${s.name}（演示）` : s.name,
           }))}
-        />
+        />}
       </PageTabs>
 
       {/* 演示模式提示条（未配置 TEMU 应用：官方沙箱数据） */}
@@ -291,8 +291,13 @@ export default async function TemuPage({
         {activeTab === "return" && <TemuReturnPanel store={effectiveStore} />}
         {activeTab === "ship" && (
           <TemuShipPanel
+            app={validApp}
+            apps={apps}
             store={effectiveStore}
-            storeName={enabledStores.find((s) => s.id === effectiveStore)?.name}
+            shops={stores.filter(s => s.enabled).map(s => ({
+              id: s.id, appId: s.appId, name: s.isDemo ? s.name + "（演示）" : s.name,
+              appName: apps.find(a => a.id === s.appId)?.name ?? "演示店铺", isShippingMain: s.isShippingMain,
+            }))}
           />
         )}
         {"managementStores" in data && data.managementStores && (
@@ -433,6 +438,7 @@ async function ProductsTab({
       <CardHeader className="flex flex-wrap items-center justify-between gap-3">
         <CardTitle className="text-base">商品（{total}）</CardTitle>
         <TemuProductsSaleFilter
+          app={query.app}
           current={query.sale}
           saleAll={saleAll}
           store={query.store}

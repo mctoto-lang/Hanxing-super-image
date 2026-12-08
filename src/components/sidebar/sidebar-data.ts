@@ -28,6 +28,7 @@ const MODULE_NAV: Record<ModuleName, { title: string; url: string; icon: string 
   weartry: { title: NAV_DEFAULT_TITLES.weartry, url: "/weartry", icon: "shirt" },
   mockup: { title: NAV_DEFAULT_TITLES.mockup, url: "/mockup", icon: "mockup" },
   inventory: { title: NAV_DEFAULT_TITLES.inventory, url: "/inventory", icon: "inventory" },
+  open_platform: { title: "开放平台", url: "/open-platform/mcp", icon: "plug" },
   video: { title: NAV_DEFAULT_TITLES.video, url: "/video", icon: "video" },
   selection: { title: NAV_DEFAULT_TITLES.selection, url: "/selection", icon: "selection" },
   temu: { title: NAV_DEFAULT_TITLES.temu, url: "/temu", icon: "temu" },
@@ -220,10 +221,18 @@ export function buildNavMain(ctx: UserContext): NavItem[] {
     }
   }
 
-  if (
-    ctx.user.enterpriseRole === "owner" ||
-    ctx.user.enterpriseRole === "admin"
-  ) {
+  const isAdmin = ctx.user.enterpriseRole === "owner" || ctx.user.enterpriseRole === "admin"
+  if (isAdmin && accessible.has("open_platform")) {
+    groups.push({
+      ...MODULE_NAV.open_platform,
+      items: [
+        { title: "MCP 工具", url: "/open-platform/mcp" },
+        { title: "开放文档", url: "/open/docs" },
+      ],
+    })
+  }
+
+  if (isAdmin) {
     groups.push({
       title: "企业管理",
       url: "/admin",

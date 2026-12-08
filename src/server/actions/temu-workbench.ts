@@ -86,6 +86,9 @@ async function toWorkbenchError(storeId: string, err: unknown): Promise<string> 
     return "access_token 已过期，请在店铺管理重新录入"
   }
   if (isTemuPermissionError(err)) {
+    if (err.apiType.startsWith("bg.glo.full.adjust.price.")) {
+      return `全托调价 PA 接口未授权（${err.errorCode}）。请确认自研应用已获调价权限，再由该店铺重新授权并更新 token。`
+    }
     return "店铺 token 未授权该接口组（卖家中心授权勾选或自研专属接口未开通）"
   }
   return message.slice(0, 300) || "官方接口调用失败"
@@ -358,7 +361,7 @@ export interface TemuAdjustOrderRow {
   skuItems: { skuId: string; price: number | null; skuExtCode: string | null; spec: string | null }[]
 }
 
-/** 调价单列表（bg.full.adjust.price.page.query，实时 + 30s 缓存；status 必填） */
+/** 调价单列表（bg.glo.full.adjust.price.page.query，实时 + 30s 缓存；status 必填） */
 export async function getTemuAdjustOrdersAction(input: {
   store: string
   status: string
@@ -412,7 +415,7 @@ async function loadAdjustOrders(
   try {
     for (let pageNo = 1; pageNo <= 4; pageNo += 1) {
       const envelope = await callTemuApi<{ list?: unknown }>(
-        "bg.full.adjust.price.page.query",
+        "bg.glo.full.adjust.price.page.query",
         { status, pageNo, pageSize: 50, ...filter },
         built.ctx,
       )
@@ -498,7 +501,7 @@ async function loadAdjustOrders(
   return { ok: true, rows }
 }
 
-/** 批量通过调价单（bg.full.adjust.price.batch.review；官方仅支持通过，需核价调价页权限） */
+/** 批量通过调价单（bg.glo.full.adjust.price.batch.review；官方仅支持通过，需核价调价页权限） */
 export async function batchApproveTemuAdjustAction(
   input: unknown,
 ): Promise<{ ok: boolean; error?: string }> {
@@ -509,7 +512,7 @@ export async function batchApproveTemuAdjustAction(
   if (!built.ok) return { ok: false, error: built.error }
   try {
     await callTemuApi(
-      "bg.full.adjust.price.batch.review",
+      "bg.glo.full.adjust.price.batch.review",
       { adjustList: q.priceOrderSns.map((sn) => ({ result: 1, priceOrderSn: sn })) },
       built.ctx,
     )

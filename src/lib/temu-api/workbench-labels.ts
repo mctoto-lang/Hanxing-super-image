@@ -17,7 +17,7 @@ export const PRICE_REVIEW_STATUS: Record<number, string> = {
   5: "价格同步中",
 }
 
-/** 调价单状态（bg.full.adjust.price.page.query status） */
+/** 调价单状态（bg.glo.full.adjust.price.page.query status） */
 export const ADJUST_ORDER_STATUS: Record<number, string> = {
   0: "待调价",
   1: "待供应商确认",

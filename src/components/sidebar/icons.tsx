@@ -8,6 +8,7 @@ import {
   LibraryBig,
   MessageSquareText,
   Package,
+  Plug,
   Box,
   Bot,
   Clapperboard,
@@ -45,6 +46,7 @@ export const lucideIconMap: Record<string, LucideIcon> = {
   shield: ShieldCheck,
   building: Building2,
   library: LibraryBig,
+  plug: Plug,
 }
 
 export function NavIcon({ name }: { name?: string }) {

@@ -57,6 +57,7 @@ import {
 import { formatDateTime as fmtMs } from "@/lib/datetime"
 import { openShipBarcodePrint } from "./ship-packing"
 import { AutoCreateShipDialog } from "./ship-auto-create-dialog"
+import { overseasPackageWarning } from "@/lib/temu-api/ship-packages"
 
 /**
  * 发货台 + 创建发货单（对齐官方卖家后台两页）：
@@ -310,6 +311,7 @@ function AdjustPackagesSheet({
   const sumOf = (id: number) => pkgs.reduce((acc, p) => acc + (p[id] ?? 0), 0)
   const totalNums = skuIds.reduce((acc, id) => acc + (nums[id] ?? 0), 0)
   const allOk = skuIds.every((id) => sumOf(id) === (nums[id] ?? 0))
+  const packageWarning = st?.inventoryRegion === 2 && overseasPackageWarning(pkgs)
 
   const setNum = (id: number, raw: number) => {
     const max = maxOf(id) ?? 9999
@@ -558,6 +560,7 @@ function AdjustPackagesSheet({
         </div>
 
         <SheetFooter className="flex-row flex-wrap items-center justify-between gap-2 border-t">
+          {packageWarning && <p className="w-full text-xs text-amber-700 dark:text-amber-400">{packageWarning}</p>}
           <p className={`text-[11px] ${allOk ? "text-muted-foreground" : "text-red-600 dark:text-red-400"}`}>
             {allOk ? "各包裹货量合计 = 实际发货数" : "存在 SKU 分箱合计 ≠ 实际发货数，请先调整"}
           </p>
@@ -985,6 +988,7 @@ export function ShipStaging({
 
                   {g.orders.map((o, oi) => {
                     const st = stagingBySn.get(o.sn)
+                    const packageWarning = st?.inventoryRegion === 2 && overseasPackageWarning(o.packages)
                     const skuIds = Object.keys(o.deliverNums).map(Number)
                     const remain =
                       st?.purchaseQuantity != null
@@ -996,6 +1000,7 @@ export function ShipStaging({
                       !!st && Object.entries(defaultNumsOf(st)).every(([id, n]) => o.deliverNums[Number(id)] === n)
                     return (
                       <div key={o.sn} className="space-y-2.5">
+                        {packageWarning && <p className="text-xs text-amber-700 dark:text-amber-400">{packageWarning}</p>}
                         <div className="flex flex-nowrap items-center gap-3 rounded-md bg-background py-2.5 pl-3 shadow-xs">
                           {/* 备货单信息（图 + 单号 + 货号 + SKC/标签 + 创建时间，官方图1 卡片口径） */}
                           <div className="flex min-w-52 flex-1 items-center gap-2.5">

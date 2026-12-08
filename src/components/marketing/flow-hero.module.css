@@ -1,0 +1,35 @@
+.hero {
+  --flow-base: #04121c;
+  --flow-wave: #157fad;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  width: 100%;
+  background: var(--flow-base);
+  color: white;
+}
+.hero[data-tone="violet"] {
+  --flow-base: #1b0b32;
+  --flow-wave: #8c45c8;
+}
+.hero[data-tone="neutral"] {
+  --flow-base: #111;
+  --flow-wave: #444;
+}
+.background {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse at 78% 0%, var(--flow-wave), transparent 56%),
+    radial-gradient(ellipse at 18% 110%, var(--flow-wave), transparent 63%),
+    var(--flow-base);
+  background-size: 150% 180%;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .background[data-animated="false"] { animation: stream 9s ease-in-out infinite alternate; }
+}
+@keyframes stream {
+  from { background-position: 5% 12%; }
+  to { background-position: 92% 70%; }
+}

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { overseasPackageWarning } from "@/lib/temu-api/ship-packages"
 import {
   MAX_PACKAGES_PER_ORDER,
   packageTotals,
@@ -31,6 +32,22 @@ describe("splitPackages（定长拆箱：前包满装、尾包裹余数）", () 
   it("超过 10 包返回 null（官方上限，调用方阻断）", () => {
     expect(splitPackages({ 1: 101 }, 10)).toBeNull()
     expect(splitPackages({ 1: MAX_PACKAGES_PER_ORDER * 10 }, 10)).toHaveLength(MAX_PACKAGES_PER_ORDER)
+  })
+
+  it("海外备货逐 SKU 调整尾箱，保持总数、箱容、箱数，允许 5、6 件及某箱不装该 SKU", () => {
+    const packages = splitPackages({ 11: 21, 22: 6 }, 10, true)
+    expect(packages).toEqual([{ 11: 10, 22: 6 }, { 11: 6 }, { 11: 5 }])
+    expect(overseasPackageWarning(packages!)).toBeNull()
+    expect(overseasPackageWarning([{ 11: 0, 22: 5 }, { 11: 6 }])).toBeNull()
+    expect(splitPackages({ 11: 21 }, 10)).toEqual([{ 11: 10 }, { 11: 10 }, { 11: 1 }])
+  })
+
+  it("箱容或备货数不足时保留原数量并指出具体分箱，混装不会掩盖某个 SKU 的不足", () => {
+    const packages = splitPackages({ 11: 6, 22: 4 }, 5, true)
+    expect(packages).toEqual([{ 11: 5, 22: 4 }, { 11: 1 }])
+    expect(overseasPackageWarning(packages!)).toContain("第 1 包的 SKU 22 为 4 件")
+    expect(splitPackages({ 11: 4 }, null, true)).toEqual([{ 11: 4 }])
+    expect(splitPackages({ 11: 101 }, 10, true)).toBeNull()
   })
 })
 

@@ -17,6 +17,7 @@ import {
 } from "@/db/schema/temu"
 import { syncStore, syncStorePreflight, syncDueStores, verifyStoreToken } from "@/server/services/temu-sync"
 import { encrypt } from "@/lib/crypto"
+import { productSyncIssues } from "@/server/services/temu-sync-issues"
 
 /**
  * TEMU 官方 API 同步集成测试（真库写读 + mock fetch 按 type 分发）
@@ -272,6 +273,87 @@ afterAll(async () => {
 })
 
 describe("syncStore 全源链路", () => {
+  it("同一链接跨价格批次部分失败时保留原价，主图与价格分别恢复", { timeout: 30_000 }, async () => {
+    const [app] = await db.select().from(temuApps).where(eq(temuApps.enterpriseId, entId))
+    const [shop] = await db.insert(temuStores).values({ enterpriseId: entId, appId: app.id, name: "价格批次",
+      syncEnabled: false, mallType: "semi", accessTokenEncrypted: encrypt("price-fixture") }).returning()
+    const old = new Date("2026-11-01T03:00:00Z")
+    const [product] = await db.insert(temuProducts).values({ storeId: shop.id, productSkcId: "710",
+      supplierPrice: 1050, priceDataAt: old, mainImageUrl: "https://img.kwcdn.com/new.jpg",
+      mainImageCosUrl: "old.jpg", mainImageCosSource: "old-source", imageDataAt: old }).returning()
+    await db.insert(temuSkuMaps).values(Array.from({ length: 51 }, (_, i) =>
+      ({ storeId: shop.id, skcId: "710", skuId: String(8000+i), supplierPrice: 1050 })))
+    let fail = true
+    storageMock.saveFromUrl.mockRejectedValueOnce(new Error("图片下载超时"))
+    vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+      const b = JSON.parse(init.body)
+      const ids: number[] = b.productSkuIds ?? []
+      const denied = fail && b.type === "bg.glo.goods.price.list.get" && ids.includes(8050)
+      return Response.json({ success: !denied, errorCode: denied ? 230016701 : 1000000,
+        errorMsg: denied ? "has no permission" : "", result: { productSkuSupplierPriceList: ids.map(id => ({
+          productSkuId: id, productSkcId: 710, supplierPrice: 3000,
+        })) } })
+    }))
+    await syncStore(shop.id)
+    const issues = (await productSyncIssues(entId, [product.id])).get(product.id)!
+    expect(issues.map(i => i.source)).toEqual(["api-price-list","product-image-mirror"])
+    expect(issues.every(i => i.dataAt === old.toISOString())).toBe(true)
+    const read = () => db.select().from(temuProducts).where(eq(temuProducts.id, product.id))
+    expect((await read())[0].supplierPrice).toBe(1050)
+    fail = false
+    await syncStore(shop.id)
+    expect((await productSyncIssues(entId, [product.id])).size).toBe(0)
+    expect((await read())[0].supplierPrice).toBe(3000)
+    await db.delete(temuStores).where(eq(temuStores.id, shop.id))
+    storageMock.saveFromUrl.mockClear()
+  })
+
+  it("广告整店失败、半托跳过、按商品失败和零行恢复分别更新对应提示", { timeout: 100_000 }, async () => {
+    const [app] = await db.select().from(temuApps).where(eq(temuApps.enterpriseId, entId))
+    const [shop] = await db.insert(temuStores).values({ enterpriseId: entId, appId: app.id, name: "范围验证",
+      syncEnabled: false, mallType: "full", accessTokenEncrypted: encrypt("scope-fixture") }).returning()
+    const old = new Date("2026-11-11T10:00:00Z")
+    await db.insert(temuAdsDailies).values({ storeId: shop.id, date: "2026-11-10", updatedAt: old })
+    const products = await db.insert(temuProducts).values(["11","12","13"].map((id,i) => ({
+      storeId: shop.id, productSkcId: id, productId: id, skcStatus: i === 2 ? 0 : 1,
+    }))).returning()
+    let phase: "mall" | "detail" | "goods" | "healthy" = "mall"
+    vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+      const b = JSON.parse(init.body)
+      const denied = (phase === "mall" && b.type.endsWith("reports.mall.query")) ||
+        (phase === "goods" && b.type.endsWith("reports.goods.query") && Number(b.productId) === 11) ||
+        (phase === "detail" && b.type.endsWith("ad.detail.query"))
+      const result = b.type.endsWith("ad.detail.query") ? { adsDetail: [{ productId: 11 },{ productId: 12 }] }
+        : b.type.includes(".reports.") ? { reportInfo: { reportsItemList: [] } } : {}
+      return Response.json({ success: !denied, errorCode: denied ? 230016701 : 1000000,
+        errorMsg: denied ? "has no permission" : "", result })
+    }))
+    const issues = () => productSyncIssues(entId, products.map(p => p.id))
+    await syncStore(shop.id)
+    expect([...(await issues()).values()].every(list => list.length === 1 && list[0].dataAt === old.toISOString())).toBe(true)
+    await db.update(temuStores).set({ mallType: "semi" }).where(eq(temuStores.id, shop.id))
+    await syncStore(shop.id)
+    expect((await issues()).size).toBe(3)
+    await db.update(temuStores).set({ mallType: "full" }).where(eq(temuStores.id, shop.id))
+    phase = "goods"
+    expect((await syncStore(shop.id)).status?.sources["api-ads-reports"].ok).toBe(false)
+    const partial = await issues()
+    expect([...partial.keys()]).toEqual([products[0].id])
+    expect(partial.get(products[0].id)?.[0]).toMatchObject({ source:"ads-goods", hasData:false, dataAt:null })
+    phase = "detail"
+    await syncStore(shop.id)
+    const batch = await issues()
+    expect(batch.get(products[0].id)?.map(i=>i.source)).toEqual(["ads-detail","ads-goods"])
+    expect(batch.get(products[1].id)?.map(i=>i.source)).toEqual(["ads-detail"])
+    expect(batch.has(products[2].id)).toBe(false)
+    phase = "healthy"
+    await syncStore(shop.id)
+    expect((await issues()).size).toBe(0)
+    const [daily] = await db.select().from(temuAdsDailies).where(eq(temuAdsDailies.storeId, shop.id))
+    expect(daily.updatedAt.toISOString()).toBe(old.toISOString())
+    await db.delete(temuStores).where(eq(temuStores.id, shop.id))
+  })
+
   it("upsert 四张表 + 主图转存并落审计与状态", { timeout: 60_000 }, async () => {
     vi.stubGlobal("fetch", mockTemuFetch())
     const outcome = await syncStore(storeId)

@@ -113,7 +113,7 @@ export async function openShipBoxMarkPage(store: string, sns: string[]): Promise
  *  条码；SKU id 是主体内精确键，服务端自动路由同企业已授权店铺 token），与箱唧同款
  *  同步开窗模式，10min 单次有效；跨主体批次会返回多个打印页（按主体分组各一页）。
  *  返回是否成功打开打印页（true=已跳转官方页，调用方据此标「已打印」绿勾）。 */
-export async function openShipBarcodePrint(store: string, skuIds: Array<number | null | undefined>): Promise<boolean> {
+export async function openShipBarcodePrint(store: string, skuIds: Array<number | null | undefined>, onlyThisStore = false): Promise<boolean> {
   const ids = [...new Set(skuIds.filter((v): v is number => v != null && v > 0))]
   if (ids.length === 0) {
     toast.error("所选单据缺少 SKU 明细，无法打印商品条码")
@@ -121,7 +121,7 @@ export async function openShipBarcodePrint(store: string, skuIds: Array<number |
   }
   const w = window.open("", "_blank")
   try {
-    const r = await getShipBarcodePrintUrlAction({ store, productSkuIds: ids })
+    const r = await getShipBarcodePrintUrlAction({ store, productSkuIds: ids, onlyThisStore })
     if (!r.ok) {
       w?.close()
       toast.error(r.error, { duration: 8000 })

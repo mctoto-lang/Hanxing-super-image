@@ -15,8 +15,10 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import type { WaybillChange } from "@/lib/logistics"
 import { registerFactoryShipAction, type ProductionOrderRow } from "@/server/actions/inventory-production"
 import { todayStr } from "./shared"
+import { WaybillFields } from "./waybill-fields"
 
 /** 登记工厂发货弹窗（转「工厂已发（待入库）」） */
 
@@ -32,6 +34,7 @@ export function FactoryShipDialog({
   const [boxQty, setBoxQty] = React.useState("")
   const [shipDate, setShipDate] = React.useState(todayStr())
   const [pending, startSubmit] = React.useTransition()
+  const [logistics, setLogistics] = React.useState<WaybillChange>()
 
   React.useEffect(() => {
     if (order) {
@@ -72,6 +75,7 @@ export function FactoryShipDialog({
             />
           </div>
         </div>
+        {order && <WaybillFields orderId={order.id} disabled={pending} onChange={setLogistics} />}
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={pending}>
             取消
@@ -90,6 +94,7 @@ export function FactoryShipDialog({
                   orderId: order.id,
                   boxQty: boxN,
                   shipDate,
+                  logistics,
                 })
                 if (r.ok) {
                   toast.success("已登记工厂发货")

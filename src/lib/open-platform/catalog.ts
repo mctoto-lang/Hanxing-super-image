@@ -1,0 +1,125 @@
+import { z } from "zod"
+import { temuActions } from "./temu-catalog"
+import { openOperationResult } from "./temu-write-catalog"
+
+export const platformPaths = {
+  admin: "/open-platform/mcp",
+  docs: "/open/docs",
+  agent: "/open/docs/agent.md",
+  schema: "/open/docs/openapi.json",
+  connector: "/open/docs/mcp-stdio.mts",
+  rest: "/api/open/v1",
+  mcp: "/api/open/mcp",
+} as const
+
+export function stdioClientConfig(endpoint: string) {
+  return JSON.stringify({
+    mcpServers: {
+      starchart: {
+        command: "node",
+        args: ["C:/Agent/mcp-stdio.mts"],
+        env: { STARCHART_MCP_URL: endpoint, STARCHART_API_KEY: "<ENTERPRISE_KEY>" },
+      },
+    },
+  }, null, 2)
+}
+
+export const stockReadScope = "inventory.read"
+export const inventoryScopeOptions = [
+  { value: stockReadScope, label: "查询库存" },
+  { value: "inventory.inbound", label: "登记入库" },
+  { value: "inventory.outbound", label: "登记出库" },
+  { value: "inventory.stocktake", label: "盘点过账" },
+] as const
+export const receiptScope = "operations.read"
+export const connectionLimit = 120
+const productCode = z.string().trim().min(1).max(32).describe("本企业已建档的货号，按原值匹配")
+const stockRow = z.object({
+  productCode: z.string(),
+  name: z.string(),
+  quantity: z.number().int().describe("主仓当前件数，已建档且尚无库存流水时为 0"),
+})
+const warehouse = z.object({ id: z.uuid(), name: z.string() })
+const scope = z.object({
+  name: z.string(),
+  permissions: z.array(z.string()),
+  warehouse: warehouse.nullable(),
+  stores: z.array(z.object({ id: z.uuid(), name: z.string(), actions: z.array(z.string()) })),
+})
+const stockPage = z.object({ warehouse, items: z.array(stockRow), nextCursor: z.string().nullable() })
+const quantity = z.number().int().min(1).max(2147483647).describe("变动件数，正整数")
+const operationId = z.uuid().describe("客户端生成的 UUID。同一笔操作的所有重试均使用原编号和原参数")
+const changeFields = { operationId, productCode, reason: z.string().trim().min(1).max(255).describe("本次库存变动的原因") }
+export const stockReceiptSchema = z.object({
+  operationId: z.uuid(), productCode: z.string(), warehouseId: z.uuid(), before: z.number().int(),
+  after: z.number().int(), change: z.number().int(), movementId: z.uuid().nullable(),
+})
+
+export const openActions = {
+  access_get_scope: {
+    method: "GET",
+    group: "连接授权",
+    title: "查看连接授权",
+    description: "查看当前连接的有效权限。获授任一库存动作时返回本企业主仓。",
+    path: "/access",
+    permission: null,
+    input: z.strictObject({}),
+    output: scope,
+  },
+  inventory_get_stock: {
+    method: "GET",
+    group: "主仓库存",
+    title: "查询货号库存",
+    description: "按货号读取本企业主仓当前余额。库存取自业务库，未知货号返回未找到。",
+    path: "/inventory/stock",
+    permission: stockReadScope,
+    input: z.strictObject({ productCode }),
+    output: z.object({ warehouse, item: stockRow }),
+  },
+  inventory_list_stock: {
+    method: "GET",
+    group: "主仓库存",
+    title: "浏览主仓库存",
+    description: "按货号分页浏览本企业主仓的库存。使用上一页的 nextCursor 读取下一页。",
+    path: "/inventory/stocks",
+    permission: stockReadScope,
+    input: z.strictObject({
+      cursor: productCode.optional().describe("上一页返回的 nextCursor"),
+      limit: z.number().int().min(1).max(100).optional().describe("每页数量，默认 50，最多 100"),
+    }),
+    output: stockPage,
+  },
+  inventory_inbound: {
+    method: "POST", group: "主仓库存", title: "登记主仓入库", path: "/inventory/inbound", permission: "inventory.inbound",
+    description: "增加指定货号的主仓库存并记录流水。重复提交相同操作编号和参数会返回原回执。",
+    input: z.strictObject({ ...changeFields, quantity }), output: stockReceiptSchema,
+  },
+  inventory_outbound: {
+    method: "POST", group: "主仓库存", title: "登记主仓出库", path: "/inventory/outbound", permission: "inventory.outbound",
+    description: "扣减指定货号的主仓库存并记录流水。余额不足时拒绝出库。",
+    input: z.strictObject({ ...changeFields, quantity }), output: stockReceiptSchema,
+  },
+  inventory_stocktake: {
+    method: "POST", group: "主仓库存", title: "主仓盘点过账", path: "/inventory/stocktake", permission: "inventory.stocktake",
+    description: "将主仓数量调至实盘件数。库存已偏离预期时拒绝过账。实盘与账面一致时回执中的变动量为 0。",
+    input: z.strictObject({ ...changeFields, expectedQuantity: z.int32().describe("先前读取的账面余额"),
+      countedQuantity: z.int32().nonnegative().describe("本次实际盘点件数") }), output: stockReceiptSchema,
+  },
+  operations_get_receipt: {
+    method: "GET", group: "操作回执", title: "查询操作回执", path: "/operations/receipt", permission: receiptScope,
+    description: "回查本连接发起的库存或 TEMU 写入。TEMU 回执须保有原店铺和动作授权。结果未确认时先查回执。",
+    input: z.strictObject({ operationId }), output: openOperationResult,
+  },
+  ...temuActions,
+} as const
+
+export type OpenAction = keyof typeof openActions
+export const actionNames = Object.keys(openActions) as OpenAction[]
+
+export function isOpenAction(name: string): name is OpenAction {
+  return Object.hasOwn(openActions, name)
+}
+
+export function outputSchema(name: OpenAction) {
+  return z.object({ requestId: z.uuid(), data: openActions[name].output })
+}

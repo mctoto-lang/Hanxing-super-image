@@ -85,7 +85,7 @@ async function main() {
   // 4) 调价单（待调价）
   try {
     const r = await callTemuApi<{ total?: number; list?: unknown[] }>(
-      "bg.full.adjust.price.page.query",
+      "bg.glo.full.adjust.price.page.query",
       { status: 0, pageNo: 1, pageSize: 5 },
       ctx,
     )

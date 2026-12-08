@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { phoneVerificationSchema, waybillChangeSchema } from "@/lib/logistics"
 
 /**
  * 库存管理域入参 schema（zod；action 层统一 parse）
@@ -112,8 +113,10 @@ export const productionOrderCreateSchema = z.object({
 })
 export type ProductionOrderCreateInput = z.infer<typeof productionOrderCreateSchema>
 
-/** 编辑（仅未完结前可用：数量/日期/工厂/辅料/包装/备注） */
-export const productionOrderUpdateSchema = productionOrderCreateSchema
+/** 编辑进行中的生产单，可同时登记或更正工厂成品运单。 */
+export const productionOrderUpdateSchema = productionOrderCreateSchema.extend({
+  logistics: waybillChangeSchema.optional(),
+})
 export type ProductionOrderUpdateInput = z.infer<typeof productionOrderUpdateSchema>
 
 /** 发材料（待出材料 → 生产中，可顺带改辅料勾选） */
@@ -130,6 +133,11 @@ export const productionFactoryShipSchema = z.object({
   orderId: z.string().uuid(),
   boxQty: z.number().int().positive("箱数须为正整数").optional().nullable(),
   shipDate: dateStr,
+  logistics: waybillChangeSchema.optional(),
+})
+
+export const productionLogisticsQuerySchema = z.object({
+  orderId: z.uuid(), version: z.uuid(), phone: phoneVerificationSchema.optional(),
 })
 
 /** 直发登记（一单多次；箱+件双输入件数为准） */

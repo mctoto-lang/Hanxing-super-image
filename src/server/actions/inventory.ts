@@ -10,6 +10,8 @@ import {
   inventorySettings,
   inventoryStocks,
   inventoryWarehouses,
+  openConnections,
+  openOperations,
   users,
 } from "@/db/schema"
 import {
@@ -26,7 +28,7 @@ import {
   blendedDailySales,
   getMainWarehouseId,
   getInventoryStatusConfig,
-  getStockQtyForUpdate,
+  lockStockBalance,
   InsufficientStockError,
   loadDailySalesBySn,
   loadTemuNetStockBySn,
@@ -497,7 +499,7 @@ export async function adjustStockAction(input: unknown) {
 
   try {
     return await db.transaction(async (tx) => {
-      const current = await getStockQtyForUpdate(tx, q.data.productId, mainWhId)
+      const { qty: current } = await lockStockBalance(tx, { enterpriseId: g.enterpriseId, productId: q.data.productId, warehouseId: mainWhId })
       const diff = q.data.targetQty - current
       if (diff === 0) {
         return { ok: false as const, error: `目标库存与当前库存一致（${current} 件），无需调整` }
@@ -562,11 +564,17 @@ export async function getProductDetailAction(productId: string) {
         reason: inventoryMovements.reason,
         refType: inventoryMovements.refType,
         refId: inventoryMovements.refId,
+        connectionName: openConnections.name,
+        operationId: openOperations.operationId,
         createdAt: inventoryMovements.createdAt,
       })
       .from(inventoryMovements)
       .innerJoin(inventoryWarehouses, eq(inventoryMovements.warehouseId, inventoryWarehouses.id))
-      .where(eq(inventoryMovements.productId, productId))
+      .leftJoin(openOperations, and(eq(inventoryMovements.refType, "open_platform"),
+        eq(openOperations.enterpriseId, inventoryMovements.enterpriseId),
+        sql`${openOperations.id}::text = ${inventoryMovements.refId}`))
+      .leftJoin(openConnections, and(eq(openConnections.id, openOperations.connectionId), eq(openConnections.enterpriseId, g.enterpriseId)))
+      .where(and(eq(inventoryMovements.productId, productId), eq(inventoryMovements.enterpriseId, g.enterpriseId)))
       .orderBy(desc(inventoryMovements.createdAt))
       .limit(20),
     db

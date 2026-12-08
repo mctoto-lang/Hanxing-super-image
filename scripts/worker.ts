@@ -250,10 +250,12 @@ void (async () => {
     }
 
     const { runVideoQueue } = await import("@/lib/queue/video-processor")
+    const { processOpenTemuQueueOnce } = await import("@/server/services/open-platform/temu-write-worker")
     await Promise.all([
       runVideoQueue(() => running, interval),
       processQueueContinuous({ isRunning: () => running }),
       runLoop("chat", processChatQueueOnce),
+      runLoop("open-temu", processOpenTemuQueueOnce),
       runLoop("workspace-agent", processWorkspaceAgentQueueOnce),
       workspaceAgentRecoveryLoop(),
       runLoop("mockup", async () => {

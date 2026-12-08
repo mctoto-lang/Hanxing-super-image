@@ -7,9 +7,17 @@
 - StarChart 瀚星星图是多租户 AI 图片工作台。当前技术栈为 Next.js 16.3 / React 19 / TypeScript、PostgreSQL 16 + Drizzle、Redis、Auth.js v5、Base UI + Tailwind CSS v4、pnpm 11；生产使用 Docker Compose。页面在 `src/app/`，Server Actions 在 `src/server/actions/`，业务服务在 `src/server/services/`，Schema 在 `src/db/schema/`，独立消费者入口为 `scripts/worker.ts`。
 - 业务读写必须携带企业作用域；角色、企业开通模块和权限组共同决定访问权。`src/proxy.ts` 只做粗粒度路由守卫，页面和 Action 仍须用当前上下文做模块及租户校验。模块键以 [`MODULE_NAMES`](src/db/schema/_shared.ts) 为准；新增键时还要检查存量企业 `enabled_modules` 的迁移回填，不能只添加导航和权限组表单。
 - TEMU 工作台使用官方开放接口，店铺关联应用主体；跨店查询、同步和聚合必须保留店铺及企业作用域。无真实应用的企业可进入内置演示模式，演示店和真实同步、库存要隔离。TEMU 业务操作按对应 tab 模块权限守卫，店铺管理另需企业管理员权限。接口未授权或参数无法确认时，不展示无法使用的功能；先在 [TEMU 接口文档](docs/temu-openapi-guide.md) 记录状态和恢复条件。
+- 全托调价查询和人工确认使用 PA 的 `bg.glo.full.adjust.price.page.query`、`bg.glo.full.adjust.price.batch.review`。旧接口于 2026-11-30 停用。工作台沿用原有店铺权限、查询过滤和 30 秒缓存。2026-12-04 指定全托试点的官方只读查询返回 `7000022`。需核对自研应用权限、店铺重新授权及本站凭证，再验证同一接口。该调价查询暂缓向 Agent 开放。[官方迁移说明](https://agentpartner.temu.com/document?cataId=875198836203&docId=929750644349)
+- TEMU 对部分海外备货单的建单和改包执行单 SKU 单包最低 5 件，可省略该 SKU 表示 0 件。仓区用于提醒和自动分箱建议，具体是否强制由 TEMU 业务回执判定。自动分箱保留各 SKU 总数和箱容。通用码 `2000000` 需结合数量、标签等官方原文处理。单据和 SKU 均可唯一确认时，服务端短时复用明确的最低件数回执以拦截同条件重试。[官方分箱公告](https://agentpartner.temu.com/announcement-detail?announcementId=32517817806)
 - TEMU 广告族接口按应用主体共享限速，不能只按店铺分桶；`src/lib/temu-api/ad-params.ts` 已集中处理。广告详情接口的 `230012000` 还可能由混入其他 mall 的商品 ID 引起，排障时同时核对店铺归属与入参。
 - 库存业务当前按**主仓单仓**操作，底层表仍保留 `warehouse_id`；早期「多仓调拨」方案已被后续改动取代。库存与飞书表格没有在线同步。系统内装箱发货在官方 `packing.send` 成功后扣库存，不在创建发货单时预占；工厂直发和未建档货号有独立处理。改动前核对 `src/server/services/inventory-core.ts` 与 `src/server/actions/temu-ship.ts`。
 - 选品工具已有数据任务、发现、市场、监控及评论链路，抓取由 Apify 和 worker 处理；不可沿用旧记忆里「全部仍为占位页」的描述。旧 `/agent` 工坊已移除，`/workspace` 的工作台 Agent 仍在；`src/server/services/agent/` 中的共享文件仍被后者依赖，不能按旧工坊残留直接清理。
+
+- 企业开放平台默认关闭，由超管逐企业开通。企业管理员在「开放平台 → MCP 工具」创建连接。权限矩阵可按主仓或 TEMU 自研应用对比连接，只提交改动的授权项。应用授权覆盖其已启用的真实店铺，旧逐店授权在明确调整前保留原范围。密钥撤销可在「连接与密钥」操作，业务审计可在「调用记录」查询。主仓按整仓分别授权查询、入库、出库和盘点。写入的 `operationId` 在企业和连接内唯一，重复提交返回原回执。`requestId` 对应一次 HTTP 或 MCP 请求。主仓库存、流水和操作回执在同一事务落库，盘点校验预期余额。[动作目录](src/lib/open-platform/catalog.ts) · [库存事务](src/server/services/open-platform/stock-operations.ts)
+- TEMU 开放查询按企业、连接、店铺和具体动作授权，凭证保存在网站。具备主仓读取权限时才能取得商品的主仓余额。公开文档以可搜索、按模块筛选的工具目录为入口，详情提供 MCP、HTTP 和回执示例。网页、Agent 指南和 OpenAPI 共用动作目录，仅使用虚构示例。开放文档与更新日志共用顶部流动组件，文档主题为紫色。[店铺动作](src/lib/open-platform/temu-catalog.ts) · [开放文档](src/app/open/docs/page.tsx)
+- 开放平台 v1.3 支持 TEMU 备货申报、加入发货台、建发货单、装箱发货、模板发新品、换轮播图和挂载已转码视频。店铺及动作按连接授权。写入经 0121 操作队列交给 worker，向 TEMU 发送前复核授权，同一店铺的 MCP 写入串行。HTTP 202 表示已登记，通过原操作号回查，超时或证据不足时标待核实。确认发货沿用站内库存检查和扣减，箱唛在站内打印。全托已有商品标题在已核对的官方更新接口中没有公开字段。发新品时支持设置标题。[写入目录](src/lib/open-platform/temu-write-catalog.ts) · [队列](src/server/services/open-platform/temu-write-worker.ts) · [TEMU 接口说明](docs/temu-openapi-guide.md)
+
+- 站内和开放平台装箱共用企业与发货单号的提交记录。整个批次认领成功后才发送。官方明确拒绝可重新提交。官方已受理或结果待核实时，换店铺也会阻止重复提交，先核对官方发货单状态。[装箱提交记录](src/server/services/temu-packing-submissions.ts)
 
 ## 开发与验证约定
 
@@ -23,6 +31,7 @@
 - 截至上述基线，`drizzle/meta/` 的快照只到 **0063**，而 `drizzle/` 已有 **0000–0109 共 110 个 SQL 迁移**。`pnpm db:generate` 会拿旧快照与当前 Schema 做错误差异，当前迁移链应按既有方式手写 SQL 并同步追加 [`_journal.json`](drizzle/meta/_journal.json)；`when` 必须严格大于上一条。README 和 Dockerfile 中仍提到 generate，不能据此直接运行。
 - Drizzle 会在全新数据库中以同一事务执行整条待迁移链。新枚举值在该事务提交前不能按普通枚举字面量比较或赋值；迁移 SQL 中使用 `col::text = 'value'` 比较、`'value'::text::enum_type` 赋值，并以全新库迁移验证，不能只依赖已升级的本地库。
 - 迁移命令返回成功仍需核对数据库实际迁移记录及本次表、列、数据变化；执行前检查是否有 `DROP` 或数据搬迁，并在生产迁移前备份。不要把旧记忆中的迁移条数或某次部署状态当作线上现状。
+- 0125 兼容早期环境的 0123/0124 台账，补齐 TEMU 同步状态和开放平台应用授权。0126 增加跨店装箱提交记录。
 - 长耗时同步和抓取交给 worker：TEMU 手动同步由 Action 快速登记请求，再由 worker 优先认领；选品任务按预扣、实际结果结算，认领和退款需幂等。新增可能超过反代超时的操作时，沿用队列/认领模式，不在 HTTP Action 内等待整轮任务完成。Apify Actor 的 API 路径用 `~` 分隔账号与名称，`/` 仅是商店展示形式；转换已在 `src/lib/apify/client.ts`。入口见 `scripts/worker.ts`、`src/server/services/temu-sync.ts` 和 `src/server/services/selection-task-service.ts`。
 
 ## UI 与存储易错点
@@ -40,6 +49,9 @@
 - `.env*` 被 Git 忽略；记忆和日志均不得记录真实凭证、店铺账号、密钥或私有连接串。存储使用本地模式时，worker 与 app 的上传目录是否共享必须一并核对。
 
 ## 待跟进与待核实
+
+- **2026-12-04 接口目录核对。** 备货及发货组新增 `bg.glo.purchaseorder.get`、`bg.glo.shiporder.staging.add`、`bg.glo.purchaseorder.edit`、`bg.glo.purchaseorder.cancel`、`bg.glo.purchaseorder.apply`。销售组新增 `bg.glo.goods.sales.get`。这六项目前只收录文档。采购 V2 继续使用 30 秒缓存，销售 V2 继续提供同步快照。[项目 TEMU 接口说明](docs/temu-openapi-guide.md)
+- **汽配车型等待官方生效。** 2026-11-28 公告覆盖 147 个指定类目，新建商品属性 `1459` 选择 `118290` 时需填写具体车型，选择 `128070` 时可选。截至 2026-12-04 官方标注待发布。待官方确认生效，再核对企业在用模板并接入车型录入和发布校验。[官方公告与类目清单](https://agentpartner.temu.com/announcement-detail?announcementId=37761257212)
 
 以下是 **2026-11-28 旧审核记录**与 **2026-11-30 仓库核对**的交集，仅表示仓库侧现状；线上是否已另行处理需在执行前确认。
 

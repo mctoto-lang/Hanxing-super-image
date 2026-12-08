@@ -1,6 +1,6 @@
 import Link from "next/link"
 import { ArrowLeft, ShieldX } from "lucide-react"
-import { Button } from "@/components/ui/button"
+import { buttonVariants } from "@/components/ui/button"
 
 /**
  * 统一"无权访问"页面（各业务模块权限守卫共用）
@@ -25,10 +25,10 @@ export function NoPermission({
         <h2 className="text-lg font-semibold">无权访问「{module}」</h2>
         <p className="text-sm text-muted-foreground">{description}</p>
       </div>
-      <Button variant="outline" nativeButton={false} render={<Link href="/create" />}>
+      <Link href="/create" className={buttonVariants({ variant: "outline" })}>
         <ArrowLeft className="size-4" />
         返回自由创作
-      </Button>
+      </Link>
     </div>
   )
 }

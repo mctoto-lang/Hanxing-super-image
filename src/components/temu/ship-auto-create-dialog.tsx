@@ -44,6 +44,7 @@ import {
   isOfficiallyUndeliverable,
 } from "./ship-auto-create-default"
 import { packageTotals, parsePerPackage, splitPackages } from "./ship-package-split"
+import { overseasPackageWarning } from "@/lib/temu-api/ship-packages"
 import { GROUP_TD, GROUP_TH, WarehouseGroupCard } from "./ship-warehouse-group"
 
 /**
@@ -209,6 +210,7 @@ export function AutoCreateShipDialog({
       const packages = splitPackages(
         deliverNums,
         row.skcExtCode ? parsePerPackage(perByCode[row.skcExtCode]) : null,
+        row.inventoryRegion === 2,
       )
       return { packages, count: packages?.length ?? 0 }
     },
@@ -341,7 +343,7 @@ export function AutoCreateShipDialog({
         <DialogHeader>
           <DialogTitle>自动创建发货（{rows.length} 单）</DialogTitle>
           <DialogDescription>
-            发货数默认取官方可发上限（可改）；每包件数默认读库存档案「装箱数」（可改，空=整单一包），定长装箱拆包裹（尾包裹余数）；按收货仓分组创建、全部组共用所选发货仓库。
+            发货数默认取官方可发上限，每包件数默认取库存档案的装箱数，留空时整单一包。海外备货会在箱容允许时调匀尾箱。系统按收货仓分组创建，各组共用所选发货仓库。
           </DialogDescription>
         </DialogHeader>
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto scrollbar-hide">
@@ -408,6 +410,7 @@ export function AutoCreateShipDialog({
                       <tbody className="divide-y">
                         {gRows.map((r) => {
                           const plan = planOf(r.subPurchaseOrderSn)
+                          const packageWarning = r.inventoryRegion === 2 && plan.packages && overseasPackageWarning(plan.packages)
                           const undeliverable = r.skus.some(isOfficiallyUndeliverable)
                           const blocked = plan.packages == null || undeliverable
                           return (
@@ -522,6 +525,7 @@ export function AutoCreateShipDialog({
                                         {n}
                                       </span>
                                     ))}
+                                    {packageWarning && <p className="w-full text-xs text-amber-700 dark:text-amber-400">{packageWarning}</p>}
                                   </div>
                                 )}
                               </td>

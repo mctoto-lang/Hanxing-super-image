@@ -3,6 +3,16 @@ import { db } from "@/db/client"
 import { TEMU_TAB_MODULES, temuStores, type TemuTabModule } from "@/db/schema"
 import { getCurrentEnterpriseScope, requireEnterpriseContext, type UserContext } from "@/lib/auth/session"
 import { MODULE_LABELS } from "@/lib/modules"
+import { currentOpenTemuQuery } from "./temu-query-scope"
+import { authorizedTemuMutation } from "./temu-mutation-scope"
+import type { TemuWriteAction } from "@/lib/open-platform/temu-write-catalog"
+
+export async function temuReportScope(storeId: string | undefined, tab: TemuTabModule) {
+  const query = currentOpenTemuQuery(storeId, tab)
+  if (query) return { enterpriseId: query.store.enterpriseId, warehouseRead: query.warehouseRead, demo: query.store.isDemo }
+  const ctx = await requireTemuContext(tab)
+  return { enterpriseId: getCurrentEnterpriseScope(ctx).enterpriseId, warehouseRead: ctx.canAccess("inventory"), demo: undefined }
+}
 
 /** 共用查询可由任一对应标签使用，每个标签都需要 TEMU 入口权限。 */
 export function temuAccessError(ctx: UserContext, ...tabs: TemuTabModule[]): string | null {
@@ -25,6 +35,18 @@ export async function requireTemuContext(...tabs: TemuTabModule[]) {
 }
 
 export async function requireTemuStore(storeId: string, tab: TemuTabModule) {
+  const query = currentOpenTemuQuery(storeId, tab)
+  if (query) return { ok: true as const, store: query.store }
+  return requireTemuStoreForUser(storeId, tab)
+}
+
+export async function requireTemuWriteStore(storeId: string, tab: TemuTabModule, action: TemuWriteAction) {
+  const mutation = authorizedTemuMutation(action, storeId)
+  if (mutation) return { ok: true as const, store: mutation.store }
+  return requireTemuStoreForUser(storeId, tab)
+}
+
+async function requireTemuStoreForUser(storeId: string, tab: TemuTabModule) {
   let ctx: UserContext
   try {
     ctx = await requireTemuContext(tab)

@@ -16,8 +16,10 @@ import {
   productionDeleteSchema,
   productionDirectShipSchema,
   productionFactoryShipSchema,
+  productionLogisticsQuerySchema,
   productionListQuerySchema,
   productionOrderCreateSchema,
+  productionOrderUpdateSchema,
   productionReceiptSchema,
   productionSendMaterialsSchema,
 } from "@/server/schemas/inventory"
@@ -28,6 +30,7 @@ import {
 } from "@/server/services/inventory-core"
 import type { DbTx } from "@/server/services/credits-service"
 import { temuDayStr } from "@/server/services/temu-time"
+import { readOrderLogistics, refreshOrderWaybill, saveOrderWaybill } from "@/server/services/production-logistics"
 
 /**
  * 生产规划 action 层：工厂档案 + 生产单五态流转 + 直发（先行扣量）+ 分批入库 +
@@ -237,62 +240,44 @@ export async function createProductionOrderAction(input: unknown) {
 export async function updateProductionOrderAction(orderId: string, input: unknown) {
   const g = await requireInventory()
   if (!g.ok) return { ok: false as const, error: g.error }
-  const q = productionOrderCreateSchema.safeParse(input)
+  const q = productionOrderUpdateSchema.safeParse(input)
   if (!q.success) return { ok: false as const, error: q.error.issues[0]?.message ?? "参数错误" }
-  const order = await loadOrder(g.enterpriseId, orderId)
-  if (!order) return { ok: false as const, error: "生产单不存在" }
-  if (!OPEN_STATUSES.includes(order.status as OrderStatus)) {
-    return { ok: false as const, error: "已入库/已结束的生产单不可编辑" }
-  }
-  // 余量不可为负：数量下限 = Σ直发+Σ入库（否则后续直发/入库全被超余量拦截）
-  if (q.data.quantity < order.directQty + order.shippedQty) {
-    return {
-      ok: false as const,
-      error: `数量不可低于已直发+已入库累计 ${order.directQty + order.shippedQty} 件`,
+  const { logistics, ...data } = q.data
+  const scope = and(eq(inventoryProductionOrders.id, orderId), eq(inventoryProductionOrders.enterpriseId, g.enterpriseId))
+  return db.transaction(async (tx) => {
+    const [order] = await tx.select({
+      status: inventoryProductionOrders.status,
+      directQty: inventoryProductionOrders.directQty,
+      shippedQty: inventoryProductionOrders.shippedQty,
+    }).from(inventoryProductionOrders).where(scope).for("update")
+    if (!order) return { ok: false as const, error: "生产单不存在" }
+    if (!OPEN_STATUSES.includes(order.status)) {
+      return { ok: false as const, error: "已入库/已结束的生产单不可编辑" }
     }
-  }
-  const [product] = await db
-    .select({ id: inventoryProducts.id, leadTimeDays: inventoryProducts.leadTimeDays })
-    .from(inventoryProducts)
-    .where(
-      and(
-        eq(inventoryProducts.id, q.data.productId),
-        eq(inventoryProducts.enterpriseId, g.enterpriseId),
-      ),
-    )
-    .limit(1)
-  if (!product) return { ok: false as const, error: "商品档案不存在" }
-  const [factory] = await db
-    .select({ id: inventoryFactories.id })
-    .from(inventoryFactories)
-    .where(
-      and(
-        eq(inventoryFactories.id, q.data.factoryId),
-        eq(inventoryFactories.enterpriseId, g.enterpriseId),
-      ),
-    )
-    .limit(1)
-  if (!factory) return { ok: false as const, error: "工厂不存在" }
+    const fulfilledQty = order.directQty + order.shippedQty
+    if (data.quantity < fulfilledQty) {
+      return { ok: false as const, error: `数量不可低于已直发+已入库累计 ${fulfilledQty} 件` }
+    }
+    const [product] = await tx.select({ leadTimeDays: inventoryProducts.leadTimeDays })
+      .from(inventoryProducts)
+      .where(and(eq(inventoryProducts.id, data.productId), eq(inventoryProducts.enterpriseId, g.enterpriseId)))
+    if (!product) return { ok: false as const, error: "商品档案不存在" }
+    const [factory] = await tx.select({ id: inventoryFactories.id }).from(inventoryFactories)
+      .where(and(eq(inventoryFactories.id, data.factoryId), eq(inventoryFactories.enterpriseId, g.enterpriseId)))
+    if (!factory) return { ok: false as const, error: "工厂不存在" }
 
-  const [row] = await db
-    .update(inventoryProductionOrders)
-    .set({
-      productId: q.data.productId,
-      factoryId: q.data.factoryId,
-      quantity: q.data.quantity,
-      productionDate: q.data.productionDate,
-      packaged: q.data.packaged,
-      auxBarcode: q.data.auxBarcode,
-      auxManual: q.data.auxManual,
-      auxBubble: q.data.auxBubble,
-      auxWarn: q.data.auxWarn,
-      expectedDate: addDays(q.data.productionDate, product?.leadTimeDays ?? null),
-      note: q.data.note ?? null,
+    if (logistics) {
+      const error = await saveOrderWaybill(tx, g.enterpriseId, orderId, logistics.version, logistics.waybill)
+      if (error) return { ok: false as const, error }
+    }
+    const [row] = await tx.update(inventoryProductionOrders).set({
+      ...data,
+      expectedDate: addDays(data.productionDate, product.leadTimeDays),
+      note: data.note ?? null,
       updatedAt: new Date(),
-    })
-    .where(eq(inventoryProductionOrders.id, orderId))
-    .returning()
-  return { ok: true as const, order: row! }
+    }).where(scope).returning()
+    return { ok: true as const, order: row! }
+  })
 }
 
 // ---------- 状态流转 ----------
@@ -328,21 +313,52 @@ export async function registerFactoryShipAction(input: unknown) {
   if (!g.ok) return { ok: false as const, error: g.error }
   const q = productionFactoryShipSchema.safeParse(input)
   if (!q.success) return { ok: false as const, error: q.error.issues[0]?.message ?? "参数错误" }
-  const order = await loadOrder(g.enterpriseId, q.data.orderId)
-  if (!order) return { ok: false as const, error: "生产单不存在" }
-  if (order.status !== "producing" && order.status !== "factory_shipped") {
-    return { ok: false as const, error: "仅「生产中」状态可登记工厂发货" }
-  }
-  await db
-    .update(inventoryProductionOrders)
-    .set({
+  const { orderId, logistics } = q.data
+  const scope = and(eq(inventoryProductionOrders.id, orderId), eq(inventoryProductionOrders.enterpriseId, g.enterpriseId))
+  return db.transaction(async (tx) => {
+    const [order] = await tx.select({ status: inventoryProductionOrders.status })
+      .from(inventoryProductionOrders).where(scope).for("update")
+    if (!order) return { ok: false as const, error: "生产单不存在" }
+    if (order.status !== "producing" && order.status !== "factory_shipped") {
+      return { ok: false as const, error: "仅生产中或工厂已发的生产单可登记工厂出货" }
+    }
+    if (logistics) {
+      const error = await saveOrderWaybill(tx, g.enterpriseId, orderId, logistics.version, logistics.waybill)
+      if (error) return { ok: false as const, error }
+    }
+    await tx.update(inventoryProductionOrders).set({
       status: "factory_shipped",
       factoryBoxQty: q.data.boxQty ?? null,
       factoryShipDate: q.data.shipDate,
       updatedAt: new Date(),
-    })
-    .where(eq(inventoryProductionOrders.id, q.data.orderId))
-  return { ok: true as const }
+    }).where(scope)
+    return { ok: true as const }
+  })
+}
+
+export async function getProductionLogisticsAction(orderId: string) {
+  const g = await requireInventory()
+  if (!g.ok) return { ok: false as const, error: g.error }
+  if (!productionLogisticsQuerySchema.shape.orderId.safeParse(orderId).success) {
+    return { ok: false as const, error: "生产单编号无效" }
+  }
+  const order = await loadOrder(g.enterpriseId, orderId)
+  if (!order) return { ok: false as const, error: "生产单不存在" }
+  return { ok: true as const, logistics: await readOrderLogistics(g.enterpriseId, orderId) }
+}
+
+export async function queryProductionLogisticsAction(input: FormData) {
+  const g = await requireInventory()
+  if (!g.ok) return { ok: false as const, error: g.error }
+  if (!(input instanceof FormData)) return { ok: false as const, error: "查询表单无效" }
+  const q = productionLogisticsQuerySchema.safeParse({
+    orderId: input.get("orderId"), version: input.get("version"),
+    phone: input.has("tail") ? { kind: input.get("kind"), tail: input.get("tail") } : undefined,
+  })
+  if (!q.success) return { ok: false as const, error: q.error.issues[0].message }
+  const order = await loadOrder(g.enterpriseId, q.data.orderId)
+  if (!order) return { ok: false as const, error: "生产单不存在" }
+  return refreshOrderWaybill(g.enterpriseId, order.id, q.data.version, q.data.phone)
 }
 
 /** 完结：已入库 → 已结束 */
@@ -761,7 +777,8 @@ export async function getProductionOrderDetailAction(orderId: string) {
     .from(inventoryFactories)
     .where(eq(inventoryFactories.id, order.factoryId))
     .limit(1)
-  const [ships, movements] = await Promise.all([
+  const [logistics, ships, movements] = await Promise.all([
+    readOrderLogistics(g.enterpriseId, orderId),
     db
       .select()
       .from(inventoryDirectShips)
@@ -805,7 +822,7 @@ export async function getProductionOrderDetailAction(orderId: string) {
       .orderBy(desc(inventoryMovements.createdAt)),
   ])
 
-  return { ok: true as const, order, product: product!, factory: factory!, ships, movements }
+  return { ok: true as const, order, product: product!, factory: factory!, ships, movements, logistics }
 }
 
 /** 生产规划统计条四卡 */

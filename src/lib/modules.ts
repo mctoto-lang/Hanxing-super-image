@@ -18,6 +18,7 @@ export const MODULE_LABELS: Record<ModuleName, string> = {
   weartry: "穿戴图片",
   mockup: "样机渲染",
   inventory: "库存管理",
+  open_platform: "开放平台",
   video: "视频生成",
   selection: "选品工具",
   temu: "TEMU",
@@ -45,6 +46,7 @@ export const BASE_MODULE_OPTIONS: ModuleOption[] = [
   { value: "weartry", label: MODULE_LABELS.weartry },
   { value: "mockup", label: MODULE_LABELS.mockup },
   { value: "inventory", label: MODULE_LABELS.inventory },
+  { value: "open_platform", label: MODULE_LABELS.open_platform },
   { value: "video", label: MODULE_LABELS.video },
   { value: "selection", label: MODULE_LABELS.selection },
 ]

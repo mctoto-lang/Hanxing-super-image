@@ -6,6 +6,7 @@ import { format } from "date-fns"
 import { CalendarIcon } from "lucide-react"
 import { DashRing } from "@/components/ui/dash-ring"
 import { zhCN } from "react-day-picker/locale"
+import type { WaybillChange } from "@/lib/logistics"
 
 import { Button } from "@/components/ui/button"
 import { Calendar } from "@/components/ui/calendar"
@@ -40,6 +41,7 @@ import {
 } from "@/server/actions/inventory-production"
 import { ProductPicker, type PickedProduct } from "../product-picker"
 import { todayStr, type Factory } from "./shared"
+import { WaybillFields } from "./waybill-fields"
 
 /** 建单/编辑生产单弹窗（编辑仅限进行中前三态） */
 
@@ -64,10 +66,12 @@ export function OrderFormDialog({
   const [packaged, setPackaged] = React.useState(true)
   const [aux, setAux] = React.useState({ barcode: false, manual: false, bubble: false, warn: false })
   const [note, setNote] = React.useState("")
+  const [logistics, setLogistics] = React.useState<WaybillChange>()
   const [pending, startSubmit] = React.useTransition()
 
   React.useEffect(() => {
     if (!open) return
+    setLogistics(undefined)
     if (editing) {
       setProduct({
         id: editing.productId,
@@ -91,8 +95,7 @@ export function OrderFormDialog({
       setAux({ barcode: false, manual: false, bubble: false, warn: false })
       setNote("")
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open])
+  }, [open, editing])
 
   const submit = () => {
     if (!editing && !product) {
@@ -131,7 +134,7 @@ export function OrderFormDialog({
     }
     startSubmit(async () => {
       const r = editing
-        ? await updateProductionOrderAction(editing.id, payload)
+        ? await updateProductionOrderAction(editing.id, { ...payload, logistics })
         : await createProductionOrderAction(payload)
       if (r.ok) {
         toast.success(editing ? "生产单已更新" : "生产单已创建（待出材料）")
@@ -264,6 +267,9 @@ export function OrderFormDialog({
               ))}
             </div>
           </div>
+          {open && editing && (
+            <WaybillFields key={editing.id} orderId={editing.id} disabled={pending} showAddButton onChange={setLogistics} />
+          )}
           <div className="grid gap-1.5">
             <Label htmlFor="of-note">备注</Label>
             <Textarea

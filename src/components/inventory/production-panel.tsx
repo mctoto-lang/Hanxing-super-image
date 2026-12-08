@@ -553,7 +553,7 @@ export function ProductionPanel() {
       <SendMaterialsDialog order={materialsFor} onOpenChange={(o) => !o && setMaterialsFor(null)} onDone={load} />
 
       {/* 登记工厂发货 */}
-      <FactoryShipDialog order={shipFor} onOpenChange={(o) => !o && setShipFor(null)} onDone={load} />
+      <FactoryShipDialog key={shipFor?.id ?? "closed"} order={shipFor} onOpenChange={(o) => !o && setShipFor(null)} onDone={load} />
 
       {/* 直发登记 */}
       <DirectShipDialog

@@ -11,6 +11,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet"
 import { getProductionOrderDetailAction } from "@/server/actions/inventory-production"
+import { LogisticsSection } from "./logistics-section"
 import { cn } from "@/lib/utils"
 import { formatDateTime } from "@/lib/datetime"
 import { InvBadge } from "../inv-badge"
@@ -32,7 +33,7 @@ export function OrderDetailSheet({
   orderId: string | null
   onOpenChange: (open: boolean) => void
 }) {
-  const [data, setData] = React.useState<Awaited<
+  const [loaded, setData] = React.useState<Awaited<
     ReturnType<typeof getProductionOrderDetailAction>
   > | null>(null)
   const [, startLoad] = React.useTransition()
@@ -42,14 +43,21 @@ export function OrderDetailSheet({
       setData(null)
       return
     }
+    let active = true
+    setData(null)
     startLoad(async () => {
-      const r = await getProductionOrderDetailAction(orderId)
-      if (r.ok) setData(r)
-      else toast.error(r.error)
+      try {
+        const r = await getProductionOrderDetailAction(orderId)
+        if (!active) return
+        if (r.ok) setData(r)
+        else toast.error(r.error)
+      } catch { if (active) toast.error("读取生产单详情失败") }
     })
+    return () => { active = false }
   }, [orderId])
 
-  const order = data?.ok ? data.order : null
+  const data = loaded?.ok && loaded.order.id === orderId ? loaded : null
+  const order = data?.order ?? null
   const remain = order ? order.quantity - order.directQty - order.shippedQty : 0
 
   return (
@@ -93,6 +101,7 @@ export function OrderDetailSheet({
         </SheetHeader>
 
         <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-5 py-4 scrollbar-hide">
+          {data && <LogisticsSection key={data.order.id} orderId={data.order.id} initial={data.logistics} />}
           <section>
             <h4 className="mb-2 text-xs font-normal text-muted-foreground">直发记录</h4>
             <div className="space-y-1.5">

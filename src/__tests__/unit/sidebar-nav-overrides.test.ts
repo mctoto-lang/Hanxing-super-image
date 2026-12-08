@@ -84,6 +84,18 @@ describe("resolveNavTitle 优先级", () => {
 })
 
 describe("buildNavMain 应用映射", () => {
+  it("开通企业的管理员在模板管理下方看到开放平台，成员与未开通企业隐藏入口", () => {
+    const modules: ModuleName[] = ["workspace", "open_platform"]
+    for (const role of ["admin", "owner"] as const) {
+      const groups = buildNavMain(mkCtx({ modules, role }))
+      expect(groups[groups.findIndex(group => group.title === "模板管理") + 1]).toMatchObject({
+        title: "开放平台",
+        items: [{ title: "MCP 工具", url: "/open-platform/mcp" }, { title: "开放文档", url: "/open/docs" }],
+      })
+    }
+    expect(titlesOf(mkCtx({ modules })).map(t => t.title)).not.toContain("开放平台")
+    expect(titlesOf(mkCtx({ modules: ["workspace"], role: "admin" })).map(t => t.title)).not.toContain("开放平台")
+  })
   it("只有同时开通 TEMU 和商品发布时才显示刊登模板", () => {
     for (const modules of [["temu"], ["temu_publish"]] as ModuleName[][]) {
       expect(titlesOf(mkCtx({ modules })).map((t) => t.title)).not.toContain("TEMU刊登模板")

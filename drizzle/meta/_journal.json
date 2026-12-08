@@ -827,6 +827,69 @@
       "when": 1796092800007,
       "tag": "0117_temu_ship_reconcile_attempts",
       "breakpoints": true
+    },
+    {
+      "idx": 118,
+      "version": "7",
+      "when": 1796342400000,
+      "tag": "0118_open_platform",
+      "breakpoints": true
+    },
+    {
+      "idx": 119,
+      "version": "7",
+      "when": 1796342400001,
+      "tag": "0119_open_platform_operations",
+      "breakpoints": true
+    },
+    {
+      "idx": 120,
+      "version": "7",
+      "when": 1796342400002,
+      "tag": "0120_open_platform_store_grants",
+      "breakpoints": true
+    },
+    {
+      "idx": 121,
+      "version": "7",
+      "when": 1796428800000,
+      "tag": "0121_open_platform_temu_writes",
+      "breakpoints": true
+    },
+    {
+      "idx": 122,
+      "version": "7",
+      "when": 1796601600000,
+      "tag": "0122_production_waybills",
+      "breakpoints": true
+    },
+    {
+      "idx": 123,
+      "version": "7",
+      "when": 1796688000000,
+      "tag": "0123_temu_sync_shipping",
+      "breakpoints": true
+    },
+    {
+      "idx": 124,
+      "version": "7",
+      "when": 1796688000001,
+      "tag": "0124_open_platform_temu_app_grants",
+      "breakpoints": true
+    },
+    {
+      "idx": 125,
+      "version": "7",
+      "when": 1796774400000,
+      "tag": "0125_temu_sync_and_open_grants_compat",
+      "breakpoints": true
+    },
+    {
+      "idx": 126,
+      "version": "7",
+      "when": 1796774400001,
+      "tag": "0126_temu_packing_submissions",
+      "breakpoints": true
     }
   ]
 }

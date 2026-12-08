@@ -1,6 +1,10 @@
 "use client"
 
+import { overseasPackageWarning } from "@/lib/temu-api/ship-packages"
+
 import * as React from "react"
+import { useRouter, useSearchParams } from "next/navigation"
+import { TemuAppSelect } from "./app-select"
 import { toast } from "sonner"
 import { Printer, PrinterCheck, RefreshCw, TriangleAlert, Zap } from "lucide-react"
 import { DashRing } from "@/components/ui/dash-ring"
@@ -62,6 +66,7 @@ import {
 } from "@/lib/temu-api/workbench-labels"
 import { formatDateTime as fmtTs } from "@/lib/datetime"
 import { ShipStaging, PackageSplitTable, type ShipPackageDraft } from "./ship-staging"
+import { ShipStorePicker, type ShipStoreOption } from "./ship-store-picker"
 import {
   PackingDialog,
   openShipBarcodePrint,
@@ -317,9 +322,67 @@ function PrintedMark({ at }: { at: string }) {
   )
 }
 
-export function TemuShipPanel({ store, storeName }: { store?: string; storeName?: string | null }) {
-  const [view, setView] = React.useState<"orders" | "staging">("staging")
-  const [statusPreset, setStatusPreset] = React.useState("pending")
+export function TemuShipPanel({ store: initial, shops, app, apps }: {
+  store?: string
+  shops: ShipStoreOption[]
+  app?: string
+  apps: { id: string; name: string; storeCount: number }[]
+}) {
+  const params = useSearchParams()
+  const router = useRouter()
+  const lastQueryRef = React.useRef<string | null>(null)
+  const view = params.get("shipView") === "orders" ? "orders" : "staging"
+  const statusPreset = STATUS_OPTIONS.find(o => o.value === params.get("shipStatus"))?.value ?? "pending"
+  const multi = view === "orders" && (statusPreset === "pending" || statusPreset === "shipping")
+  const inApp = React.useMemo(() => app ? shops.filter(s => s.appId === app) : shops, [shops, app])
+  const single = inApp.find(s => s.id === initial)?.id ?? inApp[0]?.id
+  const savedStores = params.get("shipStores")
+  const ids = React.useMemo(() => {
+    if (!multi || savedStores === null) return single ? [single] : []
+    const saved = new Set(savedStores.split(","))
+    return shops.filter(s => saved.has(s.id)).map(s => s.id)
+  }, [multi, savedStores, shops, single])
+  const operator = params.get("shipOperator")
+  const store = multi && operator && ids.includes(operator) ? operator : ids[0]
+  function updateFilters(changes: Record<string, string | null>, navigate = false) {
+    const url = new URL(window.location.href)
+    for (const [key, value] of Object.entries(changes)) {
+      if (value === null) url.searchParams.delete(key)
+      else url.searchParams.set(key, value)
+    }
+    if (navigate) router.push(url.pathname + url.search, { scroll: false })
+    else window.history.replaceState(null, "", url.pathname + url.search)
+  }
+  const viewSwitch = <Select items={VIEW_OPTIONS} value={view} onValueChange={v => {
+    if (v === "orders" || v === "staging") updateFilters({ shipView: v })
+  }}>
+    <SelectTrigger className="h-8 w-32 text-xs" aria-label="切换视图"><SelectValue /></SelectTrigger>
+    <SelectContent>{VIEW_OPTIONS.map(o => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}</SelectContent>
+  </Select>
+  return <div className="flex h-full min-h-0 flex-col">
+    <div className="mb-2 flex flex-wrap items-center gap-2">
+      {!multi && apps.length > 1 && <TemuAppSelect tab="ship" current={app} apps={apps} />}
+      <ShipStorePicker shops={multi ? shops : inApp} ids={ids} operator={store} multi={multi}
+        onChange={next => {
+          if (!next.length) lastQueryRef.current = null
+          updateFilters({ shipStores: next.join(","), shipOperator: store && next.includes(store) ? store : null })
+        }}
+        onOperator={id => multi ? updateFilters({ shipOperator: id })
+          : updateFilters({ store: id, shipStores: null, shipOperator: null }, true)} />
+    </div>
+    {store ? <ShipWorkspace key={store + ids.join(",")} store={store} ids={ids} shops={shops}
+      view={view} viewSwitch={viewSwitch} statusPreset={statusPreset} setStatusPreset={v => updateFilters({ shipStatus: v })}
+      lastQueryRef={lastQueryRef} onCreated={() => updateFilters({
+        shipView: "orders", shipStatus: "pending", shipStores: store, shipOperator: store,
+      })} />
+      : <Card><CardHeader>{viewSwitch}<p className="text-sm text-muted-foreground">请选择要查看的店铺。</p></CardHeader></Card>}
+  </div>
+}
+
+function ShipWorkspace({ store, ids, shops, view, viewSwitch, statusPreset, setStatusPreset, lastQueryRef, onCreated }: {
+  store: string; ids: string[]; shops: ShipStoreOption[]; view: "orders" | "staging"; viewSwitch: React.ReactNode
+  statusPreset: string; setStatusPreset: (v: string) => void; lastQueryRef: React.RefObject<string | null>; onCreated: () => void
+}) {
   const [page, setPage] = React.useState(1)
   const [pageSize, setPageSize] = React.useState(20)
   /** 共享搜索条（按钮/回车触发提交；空关键词=清除筛选）——draft 两态防逐键重查 */
@@ -331,12 +394,13 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
   })
   /** 发货仓库筛选（null=全部；addrId=卖家发货地址 id）与选项（随店拉取） */
   const [warehouseId, setWarehouseId] = React.useState<number | null>(null)
+  const [warehouseStore, setWarehouseStore] = React.useState<string | undefined>()
   /** 预约取货时间筛选（仅待仓库收货视图；默认今日，清空=全部；北京日界半开区间） */
   const [pickupRange, setPickupRange] = React.useState<DateRange | undefined>(() => ({
     from: bjToday(),
     to: bjToday(),
   }))
-  const [warehouseOptions, setWarehouseOptions] = React.useState<Array<{ id: number; label: string }>>([])
+  const [warehouseOptions, setWarehouseOptions] = React.useState<Array<{ store: string; id: number; label: string }>>([])
   /** 物流商筛选（null=全部；expressCompanyId 精确）与按当前筛选上下文计数的选项 */
   const [expressCompanyId, setExpressCompanyId] = React.useState<number | null>(null)
   const [expressOptions, setExpressOptions] = React.useState<Array<{ id: number; name: string; count: number }>>([])
@@ -357,7 +421,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
   // 行内操作
   const [cancelingSn, setCancelingSn] = React.useState<string | null>(null)
   const [cancelPending, setCancelPending] = React.useState(false)
-  const [pkgEdit, setPkgEdit] = React.useState<{ sn: string; skuIds: number[]; deliverNums: Record<number, number>; packages: ShipPackageDraft[] } | null>(null)
+  const [pkgEdit, setPkgEdit] = React.useState<{ sn: string; inventoryRegion: number | null; skuIds: number[]; deliverNums: Record<number, number>; packages: ShipPackageDraft[] } | null>(null)
   const [pkgPending, startPkgPending] = React.useTransition()
   /** 更换物流弹窗（自动预约式，仅平台推荐物流）：批次全部行 */
   const [changeLogisticsRows, setChangeLogisticsRows] = React.useState<TemuShipOrderRow[] | null>(null)
@@ -389,6 +453,8 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
         try {
           const r = await getTemuShipOrdersAction({
             store,
+            stores: ids,
+            warehouseStore,
             page,
             pageSize,
             statusPreset,
@@ -430,18 +496,18 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
         }
       })
     })
-  }, [store, page, pageSize, statusPreset, appliedSearch, warehouseId, expressCompanyId, pickupRange])
+  }, [store, ids, page, pageSize, statusPreset, appliedSearch, warehouseId, warehouseStore, expressCompanyId, pickupRange])
 
   // 进入「发货单列表」即拉实时单（action 内：裸查最新一页落库 + 当前页单号核对；
   // 待装箱等新单无须等 15 分钟同步）；此后视图内翻页/状态筛选/仓库筛选/搜索提交与切店
   // 靠 load 身份变化触发本地重查（不打官方）。装箱/自动预约/换物流/改包裹/打印成功后的
   // 回调直调 load({ fresh: true })——等价于点「刷新」，官方侧变更即时回列表
-  const prevViewRef = React.useRef<"orders" | "staging" | null>(null)
   React.useEffect(() => {
-    const opts = shipListLoadOpts(prevViewRef.current, view)
-    prevViewRef.current = view
+    const key = ids.join(",")
+    const opts = shipListLoadOpts(lastQueryRef.current === key ? "orders" : null, view)
+    lastQueryRef.current = view === "orders" ? key : null
     if (opts) void load(opts)
-  }, [load, view])
+  }, [load, view, ids, lastQueryRef])
 
   // 切状态/店铺/视图清空勾选
   React.useEffect(() => {
@@ -457,38 +523,46 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
       setBarcodeSns(new Set())
       return
     }
-    void getShipOrdersNeedingBarcodeAction({ sns }).then((r) => {
-      if (r.ok) setBarcodeSns(new Set(r.sns))
+    let active = true
+    void getShipOrdersNeedingBarcodeAction({ sns, stores: ids }).then((r) => {
+      if (active && r.ok) setBarcodeSns(new Set(r.sns))
     })
-  }, [rows])
+    return () => { active = false }
+  }, [rows, ids])
 
   // 发货仓库筛选选项（随店拉取；切店重置选中仓库，避免跨店残留无效 addrId）
   React.useEffect(() => {
     setWarehouseId(null)
-    if (!store) {
+    if (view !== "orders") {
       setWarehouseOptions([])
       return
     }
     let cancelled = false
-    void getShipWarehouseOptionsAction({ store }).then((r) => {
-      if (!cancelled) setWarehouseOptions(r.ok ? r.rows : [])
+    void Promise.all(ids.map(async id => {
+      const r = await getShipWarehouseOptionsAction({ store: id })
+      return r.ok ? r.rows.map(o => ({ ...o, store: id,
+        label: ids.length > 1 ? (shops.find(s => s.id === id)?.name ?? "") + " · " + o.label : o.label })) : []
+    })).then(groups => {
+      if (!cancelled) setWarehouseOptions(groups.flat())
     })
     return () => {
       cancelled = true
     }
-  }, [store])
+  }, [ids, shops, view])
 
   // 物流商筛选选项（切店重置选择；计数按当前 状态/预约日期/仓库 筛选上下文联动刷新——
   // 「按结果显示数量」口径，用户改筛选后徽标数随之变化）
   React.useEffect(() => {
     setExpressCompanyId(null)
-    if (!store) {
+    if (view !== "orders") {
       setExpressOptions([])
       return
     }
     let cancelled = false
     void getShipExpressOptionsAction({
       store,
+      stores: ids,
+      warehouseStore,
       statusPreset,
       pickupFrom:
         statusPreset === "shipping" && pickupRange?.from ? toBjDay(pickupRange.from) : undefined,
@@ -503,57 +577,29 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
     return () => {
       cancelled = true
     }
-  }, [store, statusPreset, pickupRange, warehouseId])
+  }, [store, ids, view, statusPreset, pickupRange, warehouseId, warehouseStore])
 
-  if (!store) {
-    return (
-      <Card>
-        <CardHeader>
-          <p className="text-sm font-medium">发货单</p>
-          <p className="text-sm text-muted-foreground">请在右上角选择具体店铺后操作（发货接口按店铺 token 调用）。</p>
-        </CardHeader>
-      </Card>
-    )
-  }
-
-  const viewSwitch = (
-    <Select
-      items={VIEW_OPTIONS}
-      value={view}
-      onValueChange={(v) => {
-        if (v === "staging" || v === "orders") setView(v)
-      }}
-    >
-      <SelectTrigger className="h-8 w-32 text-xs" aria-label="切换视图">
-        <SelectValue />
-      </SelectTrigger>
-      <SelectContent>
-        {VIEW_OPTIONS.map((o) => (
-          <SelectItem key={o.value} value={o.value}>
-            {o.label}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
-  )
 
   if (view === "staging") {
     return (
       <ShipStaging
         store={store}
-        storeName={storeName}
+        storeName={shops.find(s => s.id === store)?.name}
         viewSwitch={viewSwitch}
       onCreated={() => {
         // 切到列表视图即触发一次实时拉取（shipListLoadOpts：进入视图 fresh）
-        setView("orders")
-        setStatusPreset("pending")
+        onCreated()
         setPage(1)
       }}
       />
     )
   }
 
-  const selectedRows = rows.filter((r) => selSns.has(r.deliveryOrderSn))
+  const ownRows = rows.filter(r => r.storeId === store)
+  const selectedRows = ownRows.filter(r => selSns.has(r.deliveryOrderSn))
+  const sources = (row: TemuShipOrderRow) => ids.length > 1 && (
+    <p className="mb-1 text-xs font-medium">{row.sourceStoreIds.map(id => shops.find(s => s.id === id)?.name).join(" / ")}</p>
+  )
   const selWarehouses = new Set(selectedRows.map((r) => r.subWarehouseId ?? 0))
   const mixedWarehouse = selWarehouses.size > 1
   const isPendingView = statusPreset === "pending"
@@ -564,8 +610,8 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
   const clusterView = !isPendingView
   /** 勾选列与批量条只在待装箱/待仓库收货出现（官方两视图才有批量操作） */
   const selectable = isPendingView || isShippingView
-  const allPageSelected = rows.length > 0 && rows.every((r) => selSns.has(r.deliveryOrderSn))
-  const somePageSelected = rows.some((r) => selSns.has(r.deliveryOrderSn))
+  const allPageSelected = ownRows.length > 0 && ownRows.every((r) => selSns.has(r.deliveryOrderSn))
+  const somePageSelected = ownRows.some((r) => selSns.has(r.deliveryOrderSn))
 
   /** 聚簇视图（已发货后各状态）：按物流批次聚簇（保持首现顺序、组内原顺序；无批次号
    *  行各自成组——「全部状态」里的待装箱单也走此兜底）。同批次多行时「发货批次/
@@ -576,7 +622,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
     const groups: TemuShipOrderRow[][] = []
     const byKey = new Map<string, TemuShipOrderRow[]>()
     for (const r of rows) {
-      const key = r.expressBatchSn ?? `__single__:${r.deliveryOrderSn}`
+      const key = r.storeId + "/" + (r.expressBatchSn ?? `__single__:${r.deliveryOrderSn}`)
       let list = byKey.get(key)
       if (!list) {
         list = []
@@ -595,7 +641,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
     if (!isPendingView) return []
     const groups: Array<{ key: string; from: string; to: string; sns: string[] }> = []
     const byKey = new Map<string, { from: string; to: string; sns: string[] }>()
-    for (const r of rows) {
+    for (const r of ownRows) {
       const key = `${r.deliveryAddressId ?? 0}-${r.subWarehouseId ?? 0}`
       let g = byKey.get(key)
       if (!g) {
@@ -665,7 +711,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
       }
       return draft
     })
-    setPkgEdit({ sn: row.deliveryOrderSn, skuIds: Object.keys(deliverNums).map(Number), deliverNums, packages: packages.length > 0 ? packages : [{}] })
+    setPkgEdit({ sn: row.deliveryOrderSn, inventoryRegion: row.inventoryRegion, skuIds: Object.keys(deliverNums).map(Number), deliverNums, packages: packages.length > 0 ? packages : [{}] })
   }
 
   const pkgSumValid =
@@ -673,6 +719,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
     pkgEdit.skuIds.every(
       (id) => pkgEdit.packages.reduce((acc, p) => acc + (p[id] ?? 0), 0) === pkgEdit.deliverNums[id],
     )
+  const packageWarning = pkgEdit?.inventoryRegion === 2 && overseasPackageWarning(pkgEdit.packages)
 
   const submitPkgEdit = () => {
     if (!pkgEdit) return
@@ -708,7 +755,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
     const expressBatchSn = row.expressBatchSn
     /** 失败回落：当前页命中行（跨页批次成员不在页内时至少带上入口行） */
     const fallbackRows = () => {
-      const batchRows = rows.filter((r) => r.expressBatchSn === expressBatchSn)
+      const batchRows = ownRows.filter((r) => r.expressBatchSn === expressBatchSn)
       return batchRows.length > 0 ? batchRows : [row]
     }
     startLoading(async () => {
@@ -814,7 +861,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
 
   /** 打开官方商品条码打印页（skuIds 所属单号由调用方传入；成功打开才标绿勾） */
   const printBarcodePage = async (skuIds: number[], sns: string[]) => {
-    if (await openShipBarcodePrint(store, skuIds)) {
+    if (await openShipBarcodePrint(store, skuIds, ids.length > 1)) {
       markPrinted("barcode", sns)
       void load({ fresh: true })
     }
@@ -831,7 +878,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
       const done = new Set<number>()
       for (let i = 0; i < ids.length; i += 200) {
         const batch = ids.slice(i, i + 200)
-        if (await openShipBarcodePrint(store, batch)) batch.forEach((id) => done.add(id))
+        if (await openShipBarcodePrint(store, batch, ids.length > 1)) batch.forEach((id) => done.add(id))
       }
       const marked = contrib
         .filter((r) => r.productSkuIds.filter((v) => v > 0).every((id) => done.has(id)))
@@ -925,7 +972,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
       toast.error("勾选了多个收货仓的单据；官方按同收货地址合并发货，请分批装箱", { duration: 8000 })
       return
     }
-    const sel = rows.filter((r) => selSns.has(r.deliveryOrderSn))
+    const sel = selectedRows
     if (sel.length === 0) return
     if (sel.some((r) => r.status !== 0)) {
       toast.error("仅「待装箱发货」状态的单据可装箱发货")
@@ -944,7 +991,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
   /** 自动预约发货入口：仅拦「须为待装箱」。可跨收货仓多选（弹窗内按收货仓分组逐组合并发货）；
    *  未打印箱唛的单不在入口锁定——确认发货后由向导先请求打印（件数锁定）再发货 */
   const openAutoReserve = () => {
-    const sel = rows.filter((r) => selSns.has(r.deliveryOrderSn))
+    const sel = selectedRows
     if (sel.length === 0) return
     if (sel.some((r) => r.status !== 0)) {
       toast.error("仅「待装箱发货」状态的单据可装箱发货")
@@ -984,11 +1031,13 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
           <Select
             items={[
               { value: "__all__", label: "全部仓库" },
-              ...warehouseOptions.map((o) => ({ value: String(o.id), label: o.label })),
+              ...warehouseOptions.map((o) => ({ value: o.store + "/" + o.id, label: o.label })),
             ]}
-            value={warehouseId != null ? String(warehouseId) : "__all__"}
+            value={warehouseId != null ? warehouseStore + "/" + warehouseId : "__all__"}
             onValueChange={(v) => {
-              setWarehouseId(v && v !== "__all__" ? Number(v) : null)
+              const choice = warehouseOptions.find(o => o.store + "/" + o.id === v)
+              setWarehouseStore(choice?.store)
+              setWarehouseId(choice?.id ?? null)
               setPage(1)
             }}
           >
@@ -998,7 +1047,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
             <SelectContent>
               <SelectItem value="__all__">全部仓库</SelectItem>
               {warehouseOptions.map((o) => (
-                <SelectItem key={o.id} value={String(o.id)}>
+                <SelectItem key={o.store + "/" + o.id} value={o.store + "/" + o.id}>
                   {o.label}
                 </SelectItem>
               ))}
@@ -1184,6 +1233,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
                     {selectable && (
                       <TableHead className="w-8">
                         <Checkbox
+                          disabled={ownRows.length === 0}
                           checked={allPageSelected}
                           indeterminate={!allPageSelected && somePageSelected}
                           // 部分勾选（半选「-」态）或全选时点击 = 取消全部；
@@ -1192,7 +1242,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
                             setSelSns((s) => {
                               if (allPageSelected || somePageSelected) return new Set()
                               const n = new Set(s)
-                              rows.forEach((r) => n.add(r.deliveryOrderSn))
+                              ownRows.forEach((r) => n.add(r.deliveryOrderSn))
                               return n
                             })
                           }
@@ -1240,6 +1290,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
                                     const someIn = groupSns.some((sn) => selSns.has(sn))
                                     return (
                                       <Checkbox
+                                        disabled={head.storeId !== store}
                                         checked={allIn}
                                         indeterminate={!allIn && someIn}
                                         onCheckedChange={() =>
@@ -1307,7 +1358,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
                             )}
                             {/* 续行首格显式左边线：rowSpan 合并后 :not(:first-child) 边线选择器会漏画 */}
                             <TableCell className={isFirst ? undefined : "border-l border-border"}>
-                              <SnTimelineCell row={r} />
+                              {sources(r)}<SnTimelineCell row={r} />
                             </TableCell>
                             <TableCell>
                               <ProductInfoCell
@@ -1326,7 +1377,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
                             </TableCell>
                             <TableCell>
                               {/* 行级操作：打包标签=单单补打（件数已在首打锁定，直接开官方页）+ 行级条码 */}
-                              <div className="flex flex-col items-start gap-0.5">
+                              <fieldset disabled={r.storeId !== store} className="flex flex-col items-start gap-0.5 disabled:opacity-50">
                                 {r.status !== 4 && r.status !== 5 && (
                                   <LinkButton onClick={() => void printBoxMarkPage([r.deliveryOrderSn])}>
                                     打印商品打包标签
@@ -1340,12 +1391,12 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
                                   打印商品条码
                                   {r.barcodePrintedAt && <PrintedMark at={r.barcodePrintedAt} />}
                                 </LinkButton>
-                              </div>
+                              </fieldset>
                             </TableCell>
                             {isFirst && (
                               /* 组级物流操作：打包标签多单合并一页 / 运单标签按批次快递单号 / 更换物流按批次 */
                               <TableCell rowSpan={group.length} className="align-middle">
-                                <div className="flex flex-col items-start gap-0.5">
+                                <fieldset disabled={head.storeId !== store} className="flex flex-col items-start gap-0.5 disabled:opacity-50">
                                   <LinkButton
                                     onClick={() =>
                                       void printBoxMarkPage(group.map((g) => g.deliveryOrderSn))
@@ -1370,7 +1421,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
                                   {head.status !== 5 && head.expressBatchSn && (
                                     <LinkButton onClick={() => openChange(head)}>更换物流</LinkButton>
                                   )}
-                                </div>
+                                </fieldset>
                               </TableCell>
                             )}
                           </TableRow>
@@ -1383,6 +1434,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
                         {selectable && (
                           <TableCell>
                             <Checkbox
+                              disabled={r.storeId !== store}
                               checked={selSns.has(r.deliveryOrderSn)}
                               onCheckedChange={() => toggleSelRow(r.deliveryOrderSn)}
                               aria-label={`选择 ${r.deliveryOrderSn}`}
@@ -1390,7 +1442,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
                           </TableCell>
                         )}
                         <TableCell>
-                          <SnTimelineCell row={r} />
+                          {sources(r)}<SnTimelineCell row={r} />
                         </TableCell>
                         <TableCell>
                           <ProductInfoCell
@@ -1408,7 +1460,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
                           <StatusBadge status={r.status} />
                         </TableCell>
                         <TableCell>
-                          <div className="flex flex-col items-start gap-0.5">
+                          <fieldset disabled={r.storeId !== store} className="flex flex-col items-start gap-0.5 disabled:opacity-50">
                             {r.status !== 4 && r.status !== 5 && (
                               <LinkButton onClick={() => setBoxMarkConfirm({ sns: [r.deliveryOrderSn] })}>
                                 打印商品打包标签
@@ -1430,7 +1482,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
                             {r.status !== 5 && r.expressBatchSn && (
                               <LinkButton onClick={() => openChange(r)}>更换物流</LinkButton>
                             )}
-                          </div>
+                          </fieldset>
                         </TableCell>
                       </TableRow>
                     ))
@@ -1575,7 +1627,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
                   true,
                   then
                     ? (freshRows) => {
-                        const picked = pickPrintLockedRows(freshRows, sns)
+                        const picked = pickPrintLockedRows(freshRows.filter(row => row.storeId === store), sns)
                         if (picked.rows.length === 0) {
                           toast.error("打印锁定后未找到可继续的发货单（可能已被取消或移出当前页），请刷新后重试", { duration: 8000 })
                           return
@@ -1648,6 +1700,7 @@ export function TemuShipPanel({ store, storeName }: { store?: string; storeName?
                   setPkgEdit((p) => (p ? { ...p, packages: p.packages.filter((_, k) => k !== pi) } : p))
                 }
               />
+              {packageWarning && <p className="text-xs text-amber-700 dark:text-amber-400">{packageWarning}</p>}
             </div>
           )}
           <DialogFooter className="gap-2">

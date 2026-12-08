@@ -341,6 +341,20 @@ export class InsufficientStockError extends Error {
   }
 }
 
+/** 同一货号首次入账时也要与其他写方串行。冲突插入会等待已有事务，再锁定已提交的余额。 */
+export async function lockStockBalance(tx: InventoryTx, scope: Pick<MovementInput, "enterpriseId" | "productId" | "warehouseId">) {
+  const lock = () => tx.select({ id: inventoryStocks.id, qty: inventoryStocks.qty }).from(inventoryStocks)
+    .where(and(eq(inventoryStocks.enterpriseId, scope.enterpriseId), eq(inventoryStocks.productId, scope.productId),
+      eq(inventoryStocks.warehouseId, scope.warehouseId))).for("update")
+  const [existing] = await lock()
+  if (existing) return existing
+  await tx.insert(inventoryStocks).values({ enterpriseId: scope.enterpriseId, productId: scope.productId, warehouseId: scope.warehouseId, qty: 0 })
+    .onConflictDoNothing({ target: [inventoryStocks.productId, inventoryStocks.warehouseId] })
+  const [created] = await lock()
+  if (!created) throw new Error("未能锁定企业库存明细")
+  return created
+}
+
 /**
  * 统一变动入口。items 内多条变动同事务原子提交（调拨=两条、批量=多条）。
  * 任一条不足整批回滚（InsufficientStockError）。
@@ -350,19 +364,8 @@ export async function applyMovements(tx: InventoryTx, items: MovementInput[]): P
     if (!Number.isInteger(m.qtyChange) || m.qtyChange === 0) {
       throw new Error(`变动数量必须为非零整数：${m.productId}`)
     }
-    // 行锁读当前量（无行视作 0，同时锁住「插入位」由唯一约束兜底并发首插）
-    const [row] = await tx
-      .select({ qty: inventoryStocks.qty })
-      .from(inventoryStocks)
-      .where(
-        and(
-          eq(inventoryStocks.productId, m.productId),
-          eq(inventoryStocks.warehouseId, m.warehouseId),
-        ),
-      )
-      .for("update")
-
-    const before = row?.qty ?? 0
+    const row = await lockStockBalance(tx, m)
+    const before = row.qty
     const after = before + m.qtyChange
     if (after < 0 && !m.allowNegative) {
       throw new InsufficientStockError(
@@ -373,24 +376,8 @@ export async function applyMovements(tx: InventoryTx, items: MovementInput[]): P
       )
     }
 
-    if (row) {
-      await tx
-        .update(inventoryStocks)
-        .set({ qty: after, updatedAt: new Date() })
-        .where(
-          and(
-            eq(inventoryStocks.productId, m.productId),
-            eq(inventoryStocks.warehouseId, m.warehouseId),
-          ),
-        )
-    } else {
-      await tx.insert(inventoryStocks).values({
-        enterpriseId: m.enterpriseId,
-        productId: m.productId,
-        warehouseId: m.warehouseId,
-        qty: after,
-      })
-    }
+    await tx.update(inventoryStocks).set({ qty: after, updatedAt: new Date() })
+      .where(and(eq(inventoryStocks.id, row.id), eq(inventoryStocks.enterpriseId, m.enterpriseId)))
 
     await tx.insert(inventoryMovements).values({
       enterpriseId: m.enterpriseId,
@@ -756,11 +743,15 @@ export async function deductShipmentInventory(
 }
 
 /** 主仓 id（默认发货仓；企业无仓时返回 null=库存未初始化，联动降级跳过） */
-export async function getMainWarehouseId(enterpriseId: string): Promise<string | null> {
+export async function getMainWarehouse(enterpriseId: string) {
   const [row] = await db
-    .select({ id: _invWarehouses.id })
+    .select({ id: _invWarehouses.id, name: _invWarehouses.name })
     .from(_invWarehouses)
     .where(and(eq(_invWarehouses.enterpriseId, enterpriseId), eq(_invWarehouses.code, "main")))
     .limit(1)
-  return row?.id ?? null
+  return row ?? null
+}
+
+export async function getMainWarehouseId(enterpriseId: string): Promise<string | null> {
+  return (await getMainWarehouse(enterpriseId))?.id ?? null
 }

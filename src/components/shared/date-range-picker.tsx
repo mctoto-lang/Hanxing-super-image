@@ -26,6 +26,7 @@ export function DateRangePicker({
   className,
   placeholder = "日期范围",
   resetOnSelect = false,
+  allowOpenEnded = false,
 }: {
   value: DateRange | undefined
   onChange: (range: DateRange | undefined) => void
@@ -38,6 +39,8 @@ export function DateRangePicker({
    *  （两步模型，先点起始日再点结束日）；默认 false=在现有范围上延长/截短。
    *  有截断上限的场景（如退货 SKU 明细 31 天满窗）不开会锁死窗口挪不动 */
   resetOnSelect?: boolean
+  /** 筛选允许单边日期时，在日历内提供分别清除两个端点的操作。 */
+  allowOpenEnded?: boolean
 }) {
   // 受控 + 关闭时整体卸载内容：避免退场动画结束后 Portal 残留悬浮日历
   const [open, setOpen] = useState(false)
@@ -49,11 +52,12 @@ export function DateRangePicker({
   }, [])
   const dayLabel = (d: Date) =>
     format(d, !now || isSameYear(d, now) ? "MM/dd" : "yyyy/MM/dd")
+  const hasValue = Boolean(value?.from || value?.to)
   const label = value?.from
     ? value.to
       ? `${dayLabel(value.from)} - ${dayLabel(value.to)}`
       : `${dayLabel(value.from)} 起`
-    : placeholder
+    : value?.to ? `截至 ${dayLabel(value.to)}` : placeholder
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -76,10 +80,25 @@ export function DateRangePicker({
             mode="range"
             selected={value}
             onSelect={onChange}
+            defaultMonth={allowOpenEnded ? value?.from ?? value?.to : undefined}
             numberOfMonths={1}
             locale={zhCN}
             autoFocus
             resetOnSelect={resetOnSelect}
+            footer={allowOpenEnded && hasValue && (
+              <div className="mt-2 flex justify-end gap-1 border-t pt-2">
+                {value?.from && (
+                  <Button type="button" variant="ghost" size="xs" onClick={() => onChange(value.to ? { from: undefined, to: value.to } : undefined)}>
+                    清除开始日期
+                  </Button>
+                )}
+                {value?.to && (
+                  <Button type="button" variant="ghost" size="xs" onClick={() => onChange(value.from ? { from: value.from } : undefined)}>
+                    清除结束日期
+                  </Button>
+                )}
+              </div>
+            )}
           />
         </PopoverContent>
       )}

@@ -15,7 +15,8 @@ import {
   getCurrentEnterpriseScope,
   requireEnterpriseContext,
 } from "@/lib/auth/session"
-import { requireTemuContext, requireTemuStore, temuAccessError } from "@/server/services/temu-access"
+import { requireTemuContext, requireTemuStore, requireTemuWriteStore, temuAccessError } from "@/server/services/temu-access"
+import { authorizedTemuMutation } from "@/server/services/temu-mutation-scope"
 import {
   callTemuApi,
   isTemuPermissionError,
@@ -70,6 +71,10 @@ async function requireOwnedTemplate(
   const denied = temuAccessError(ctx, "temu_publish")
   if (denied) return { ok: false, error: denied }
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
+  return loadOwnedTemplate(templateId, enterpriseId)
+}
+
+async function loadOwnedTemplate(templateId: string, enterpriseId: string): Promise<{ ok: true; template: TemplateRow } | { ok: false; error: string }> {
   const [row] = await db
     .select()
     .from(temuPublishTemplates)
@@ -83,8 +88,9 @@ async function requireOwnedTemplate(
 
 async function requirePublishStore(
   storeId: string,
+  authorizedStore?: StoreRow,
 ): Promise<{ ok: true; store: StoreRow } | { ok: false; error: string }> {
-  const guard = await requireTemuStore(storeId, "temu_publish")
+  const guard = authorizedStore ? { ok: true as const, store: authorizedStore } : await requireTemuStore(storeId, "temu_publish")
   if (!guard.ok) return guard
   const { store } = guard
   if (store.mallType === "semi") return { ok: false, error: "半托店铺发品暂未接入（M2 一期为全托）" }
@@ -834,6 +840,7 @@ export interface TemuPublishResult {
 export async function publishFromTemplateAction(
   input: { templateId: string; storeId: string; overrides?: Record<string, unknown> },
 ): Promise<TemuPublishResult> {
+  const mutation = authorizedTemuMutation("temu_publish_from_template", input?.storeId ?? "")
   let storeId = ""
   /** 已组装的 goods.add 请求（失败记录快照用） */
   let builtBody: Record<string, unknown> | null = null
@@ -852,6 +859,7 @@ export async function publishFromTemplateAction(
     error: string,
     errorCode: number | null = null,
   ): Promise<TemuPublishResult> => {
+    if (mutation) return { ok: false, error }
     try {
       const parsed = temuPublishActionSchema.safeParse(input)
       if (parsed.success) {
@@ -883,14 +891,14 @@ export async function publishFromTemplateAction(
   try {
     const q = temuPublishActionSchema.parse(input)
     storeId = q.storeId
-    const access = await requireTemuContext("temu_publish")
-    userId = access.user.id
-    const storeGuard = await requirePublishStore(q.storeId)
+    if (!mutation) userId = (await requireTemuContext("temu_publish")).user.id
+    const storeGuard = await requirePublishStore(q.storeId, mutation?.store)
     if (!storeGuard.ok) return await fail(storeGuard.error)
-    const tplGuard = await requireOwnedTemplate(q.templateId)
+    const tplGuard = mutation ? await loadOwnedTemplate(q.templateId, mutation.store.enterpriseId) : await requireOwnedTemplate(q.templateId)
     if (!tplGuard.ok) return await fail(tplGuard.error)
     const tpl = tplGuard.template
     if (tpl.status === "archived") return await fail("模板已删除")
+    if (mutation && tpl.status !== "active") return await fail("模板尚不可用于发品")
 
     // 默认层 + 覆盖合并（锁定层字段不受覆盖影响）
     const d = tpl.defaults
@@ -1060,7 +1068,7 @@ export async function publishFromTemplateAction(
       storeId: q.storeId,
       userId,
       overrides: q.overrides ?? {},
-      status: "success",
+      status: mutation && !productId ? "pending" : "success",
       productId,
       productTitle: effTitle,
       imageUrls: effImageUrls,
@@ -1356,7 +1364,7 @@ export async function submitProductCarouselAction(
   }
   try {
     // 商品信息页（temu tab）可看即可用（同工作台写操作口径）
-    const guard = await requireTemuStore(q.storeId, "temu_products")
+    const guard = await requireTemuWriteStore(q.storeId, "temu_products", "temu_update_carousel")
     if (!guard.ok) return guard
     const { store } = guard
     const ctx = await getTemuCallContext(store)
@@ -1501,7 +1509,7 @@ export async function submitProductVideoAction(
     return { ok: false, error: issue ?? "参数错误" }
   }
   try {
-    const guard = await requireTemuStore(q.storeId, "temu_products")
+    const guard = await requireTemuWriteStore(q.storeId, "temu_products", "temu_update_video")
     if (!guard.ok) return guard
     const { store } = guard
     const ctx = await getTemuCallContext(store)

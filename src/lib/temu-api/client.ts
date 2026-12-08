@@ -4,10 +4,10 @@ import { DEMO_APP_KEY, demoApiEnvelope } from "./demo-api"
 /**
  * TEMU 开放平台 API 客户端（网关路由 / 公共参数 / 错误码 / 频控 / 翻页）
  *
- * 网关路由依据《PA网关调用说明》迁移表（2026-05 版）：凡已迁移接口
+ * 网关路由依据《PA网关调用说明》迁移表：凡已迁移接口
  * 用新 type 走 PA 网关，未迁移接口走 CN 网关；同一 app_key/secret/token
  * 配套同区使用。仍走 CN 网关的接口（bg.mall.info.get、bg.goods.salesv2.get、
- * 全托核价 bg.price.review 系列、全托调价 bg.full.adjust.price 系列、备货发货
+ * 全托核价 bg.price.review 系列、备货发货
  * bg.purchaseorder 与 bg.shiporder 系列、寄样质检退货等）无需登记，默认 CN。
  */
 
@@ -18,7 +18,7 @@ export const TEMU_PA_GATEWAY =
 
 export type TemuGateway = "CN" | "PA"
 
-/** PA 网关接口登记（依据《PA网关调用说明》2025-06 ~ 2026-05 各迁移批次 + 广告组） */
+/** PA 网关接口登记（依据《PA网关调用说明》及各业务组迁移公告） */
 const PA_API_TYPES = new Set<string>([
   // 基础（2025-06）
   "bg.open.accesstoken.info.get.global",
@@ -95,6 +95,9 @@ const PA_API_TYPES = new Set<string>([
   "bg.semi.price.review.reject.order",
   "bg.semi.adjust.price.page.query.order",
   "bg.semi.adjust.price.batch.review.order",
+  // 全托调价（旧接口于 2026-11-30 停用，需自研权限及店铺重新授权）
+  "bg.glo.full.adjust.price.page.query",
+  "bg.glo.full.adjust.price.batch.review",
   // 申报价（2025-09，仅自研应用）
   "bg.glo.goods.price.list.get",
   // 活动（2025-09，仅自研应用）
@@ -374,7 +377,16 @@ export interface TemuCallContext {
   signal?: AbortSignal
   /** 测试注入 */
   fetchImpl?: typeof fetch
+  mutation?: {
+    apiType: string
+    onEvent: (event: TemuMutationEvent) => Promise<void>
+  }
 }
+
+export type TemuMutationEvent =
+  | { state: "sending" }
+  | { state: "accepted"; requestId?: string; result: unknown }
+  | { state: "rejected" | "uncertain"; requestId?: string; errorCode?: number }
 
 const DEFAULT_TIMEOUT_MS = 15_000
 
@@ -499,9 +511,23 @@ export async function callTemuApi<T = unknown>(
 ): Promise<TemuEnvelope<T>> {
   // 演示模式虚拟接口层：demo 凭证标记（is_demo 店铺）直接返回确定性虚拟响应，
   // 不发网络、不限速、不落库（本地表数据由 ensureDemoStores 预先写入）
-  if (ctx.appKey === DEMO_APP_KEY) return demoApiEnvelope<T>(type, params)
+  const monitor = ctx.mutation?.apiType === type ? ctx.mutation : undefined
+  if (ctx.appKey === DEMO_APP_KEY) {
+    await monitor?.onEvent({ state: "sending" })
+    const reply = demoApiEnvelope<T>(type, params)
+    await monitor?.onEvent(reply.success ? { state: "accepted", requestId: reply.requestId, result: reply.result }
+      : { state: "rejected", requestId: reply.requestId, errorCode: reply.errorCode })
+    return reply
+  }
 
   await takeRateToken(ctx.rateKey ?? ctx.accessToken, ctx.qps ?? 3)
+
+  async function recordFailure(err: unknown) {
+    await monitor?.onEvent({
+      state: isDefiniteTemuRejection(err) ? "rejected" : "uncertain",
+      ...(err instanceof TemuApiError ? { requestId: err.requestId, errorCode: err.errorCode } : {}),
+    })
+  }
 
   let attempt = 0
   // 装箱写入可能已生效。丢失响应后重发会让第二次的拒绝掩盖首次受理。
@@ -510,32 +536,39 @@ export async function callTemuApi<T = unknown>(
     attempt += 1
     const body = buildBody(type, params, ctx)
     const gateway = gatewayForType(type)
+    await monitor?.onEvent({ state: "sending" })
     let envelope: TemuEnvelope<T>
     try {
       envelope = (await postOnce<T>(type, body, ctx)).envelope
     } catch (err) {
       // 网络层失败（连接重置/DNS 抖动/超时中止）与瞬时错误码同等对待：
       // 首次延迟 1.5s 重试一次吸收瞬时网络抖动；持续断网快速失败不受影响
-      if (!packing && err instanceof TemuNetworkError && attempt === 1) {
+      if (!monitor && !packing && err instanceof TemuNetworkError && attempt === 1) {
         await new Promise((r) => setTimeout(r, 1500))
         continue
       }
+      await recordFailure(err)
       throw err
     }
     // 双层 envelope 解包（仅广告接口，见 unwrapNestedEnvelope 注释）后再校验/重试/抛错
     envelope = unwrapNestedEnvelope(envelope, type)
-    if (envelope.success) return envelope
+    if (envelope.success) {
+      await monitor?.onEvent({ state: "accepted", requestId: envelope.requestId, result: envelope.result })
+      return envelope
+    }
     // 7000010/11 时间戳漂移：重取时间戳重签重试一次；
     // 瞬时错误码：延迟 1.5s 重试一次（官方口径 please try again later）
     const drift =
       envelope.errorCode === 7000010 || envelope.errorCode === 7000011
     const transient =
       envelope.errorCode !== undefined && RETRYABLE_ERROR_CODES.has(envelope.errorCode)
-    if (attempt === 1 && (drift || (transient && !packing))) {
+    if (!monitor && attempt === 1 && (drift || (transient && !packing))) {
       if (transient && !drift) await new Promise((r) => setTimeout(r, 1500))
       continue
     }
-    throw toApiError(envelope, type, gateway)
+    const error = toApiError(envelope, type, gateway)
+    await recordFailure(error)
+    throw error
   }
 }
 

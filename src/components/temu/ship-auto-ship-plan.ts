@@ -7,6 +7,7 @@ import { packageTotals, splitPackages } from "./ship-package-split"
 /** 计划所需的发货单字段（TemuShipOrderRow 的子集） */
 export interface AutoShipPlanRow {
   deliveryOrderSn: string
+  inventoryRegion?: number | null
   skcExtCode: string | null
   deliverSkcNum: number | null
   isPrintBoxMark: boolean | null
@@ -92,7 +93,7 @@ export function groupRowsByWarehouse<
  *  返回每包总件数序列（如 [10, 10, 5]）；超 10 包（官方上限）返回 null。
  *  已打印单不推算——包裹号与件数已由官方锁定，直接读包裹数据 */
 export function planPackageTotals(
-  row: Pick<AutoShipPlanRow, "deliverSkcNum" | "skuQtys">,
+  row: Pick<AutoShipPlanRow, "deliverSkcNum" | "skuQtys" | "inventoryRegion">,
   cartonQty: number | null | undefined,
 ): number[] | null {
   const perSku: Record<number, number> = {}
@@ -101,7 +102,7 @@ export function planPackageTotals(
   }
   // 无 SKU 明细（旧行 / 同步缺口）：按整单件数当作一个 SKU
   if (Object.keys(perSku).length === 0) perSku[0] = row.deliverSkcNum ?? 0
-  const packages = splitPackages(perSku, cartonQty != null && cartonQty > 0 ? cartonQty : null)
+  const packages = splitPackages(perSku, cartonQty ?? null, row.inventoryRegion === 2)
   // 不经 packageTotals(null)→[] 的转换：null（超上限）必须原样透出给界面
   return packages ? packageTotals(packages) : null
 }

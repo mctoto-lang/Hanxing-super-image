@@ -50,6 +50,8 @@ export type TemuListQuery = z.infer<typeof temuListQuerySchema>
 
 export const temuShipListQuerySchema = z.object({
   store: z.string().uuid(),
+  stores: z.array(z.string().uuid()).max(100).optional(),
+  warehouseStore: z.string().uuid().optional(),
   page: z.coerce.number().int().min(1).max(500).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(20),
   /** 状态预设：pending 待装箱(0) / shipping 待仓库收货(1) / done 已收货入库(2,3) /
@@ -99,6 +101,8 @@ export const temuShipBatchRowsQuerySchema = z.object({
  *  与列表查询同款条件），返回 {id, name, count} 供下拉徽标展示 */
 export const temuShipExpressOptionsSchema = z.object({
   store: z.string().uuid(),
+  stores: z.array(z.string().uuid()).max(100).optional(),
+  warehouseStore: z.string().uuid().optional(),
   statusPreset: z
     .enum(["pending", "shipping", "done", "partial", "closed", "all"])
     .optional(),
@@ -154,6 +158,7 @@ export const temuShipBarcodePrintSchema = z.union([
   z.object({
     store: z.string().uuid(),
     productSkuIds: z.array(z.number().int().positive()).min(1).max(200, "单次最多 200 个 SKU"),
+    onlyThisStore: z.boolean().optional(),
   }),
   z.object({
     store: z.string().uuid(),
@@ -359,7 +364,8 @@ export type TemuShipPackingSendInput = z.infer<typeof temuShipPackingSendSchema>
 
 export const temuShipSendActionSchema = z.object({
   store: z.string().uuid(),
-  deliveryOrderSns: z.array(z.string().min(1).max(64)).min(1).max(50, "单次最多 50 个发货单号"),
+  deliveryOrderSns: z.array(z.string().trim().min(1).max(64)).min(1).max(50, "单次最多 50 个发货单号")
+    .refine(sns => new Set(sns).size === sns.length, "发货单号不能重复"),
   deliveryAddressId: z.number().int(),
   predictPackageVolume: z.string().max(32).optional(),
   /** 工厂直发单：跳过库存硬阻断且不扣库存（货从工厂直发 TEMU）；常规单单仓制固定主仓联动 */
@@ -422,20 +428,18 @@ export function refineShipPackageSum(order: {
   deliverOrderDetailInfos: Array<{ productSkuId: number; deliverSkuNum: number }>
   packageInfos: Array<{ packageDetailSaveInfos: Array<{ productSkuId: number; skuNum: number }> }>
 }): string | null {
-  for (const d of order.deliverOrderDetailInfos) {
-    const sum = order.packageInfos.reduce(
-      (acc, p) => acc + (p.packageDetailSaveInfos.find((s) => s.productSkuId === d.productSkuId)?.skuNum ?? 0),
-      0,
-    )
-    if (sum !== d.deliverSkuNum) {
-      return `SKU ${d.productSkuId} 分箱合计 ${sum} ≠ 发货数 ${d.deliverSkuNum}`
-    }
-  }
-  // 分箱里出现发货明细之外的 SKU 也算不匹配
   const detailIds = new Set(order.deliverOrderDetailInfos.map((d) => d.productSkuId))
+  const totals = new Map<number, number>()
   for (const p of order.packageInfos) {
     for (const s of p.packageDetailSaveInfos) {
       if (!detailIds.has(s.productSkuId)) return `分箱包含发货明细之外的 SKU ${s.productSkuId}`
+      totals.set(s.productSkuId, (totals.get(s.productSkuId) ?? 0) + s.skuNum)
+    }
+  }
+  for (const d of order.deliverOrderDetailInfos) {
+    const sum = totals.get(d.productSkuId) ?? 0
+    if (sum !== d.deliverSkuNum) {
+      return `SKU ${d.productSkuId} 分箱合计 ${sum} ≠ 发货数 ${d.deliverSkuNum}`
     }
   }
   return null
@@ -519,13 +523,13 @@ export const temuPriceReviewRejectSchema = z.object({
     .max(20),
 })
 
-/** 调价单状态（bg.full.adjust.price.page.query status） */
+/** 调价单状态（bg.glo.full.adjust.price.page.query status） */
 export const temuAdjustOrderStatusSchema = z.enum(["pending", "supplier", "success", "failed"])
 
 export const temuAdjustOrderQuerySchema = z.object({
   store: z.string().uuid(),
   status: temuAdjustOrderStatusSchema,
-  /** 服务端过滤（2026-11-12 探针实证 CN 版入参即可用）：sn→priceOrderSn、ext→extCodes+extCodeType=1、
+  /** PA 调价查询的服务端过滤：sn→priceOrderSn、ext→extCodes+extCodeType=1、
    * name→productName（模糊包含）；all+关键词不传参（前端客户端兜底过滤，官方无跨字段搜索） */
   searchField: z.enum(["all", "sn", "ext", "name"]).optional(),
   searchKeyword: z.string().trim().max(100).optional(),

@@ -15,6 +15,7 @@ import { encrypt } from "@/lib/crypto"
 import { createHash } from "node:crypto"
 import { manualMovementAction } from "@/server/actions/inventory"
 import { upsertShipOrderRows } from "@/server/services/temu-sync"
+import { deductShipmentInventory } from "@/server/services/inventory-core"
 import {
   getShipInventoryRefAction,
   getShipOrdersNeedingBarcodeAction,
@@ -277,6 +278,17 @@ describe("装箱发货 × 库存联动", () => {
       .where(and(eq(temuShipOrders.storeId, storeId), eq(temuShipOrders.deliveryOrderSn, snOf("PASS"))))
     expect(order?.factoryDirect).toBe(false)
     expect(order?.sourceWarehouseId).toBe(mainWhId)
+
+    const [memberStore] = await db.insert(temuStores).values({ enterpriseId: entId, name: "合并发货成员店" }).returning()
+    await db.insert(temuShipOrders).values({ ...order!, id: randomUUID(), storeId: memberStore.id })
+    const duplicate = await deductShipmentInventory(entId, memberStore.id, [snOf("PASS")], mainWhId, userId)
+    expect(duplicate).toEqual({ deducted: 0 })
+    expect(await getMainStock(product!.id)).toBe(20)
+    expect(await db.select({ id: inventoryMovements.id }).from(inventoryMovements).where(and(
+      eq(inventoryMovements.enterpriseId, entId), eq(inventoryMovements.type, "ship_deduct"),
+      eq(inventoryMovements.refId, snOf("PASS")),
+    ))).toHaveLength(1)
+    await db.delete(temuStores).where(eq(temuStores.id, memberStore.id))
   })
 
   it("工厂直发单：跳过校验与扣减，回写直发标记", async () => {
@@ -569,26 +581,42 @@ describe("装箱发货 × 库存联动", () => {
     }
   })
 
-  it("同单另一请求结果未知时，明确拒绝只撤销本次意图", async () => {
+  it("跨店镜像并发或结果未知时只提交一次；冲突批次未发送的单仍可提交", async () => {
     const sn = snOf("TWOPACKS")
+    const otherSn = snOf("UNCLAIMED")
+    const [other] = await db.insert(temuStores).values({
+      enterpriseId: entId, name: "并发镜像店", accessTokenEncrypted: encrypt("test-mirror"), tokenState: "active", mallType: "full",
+    }).returning()
     await insertShipRow(sn, "B9001", 1)
+    await insertShipRow(sn, "B9001", 1, other!.id)
+    await insertShipRow(otherSn, "B9001", 1, other!.id)
     const row = async () => (await db.select().from(temuShipOrders)
       .where(and(eq(temuShipOrders.storeId, storeId), eq(temuShipOrders.deliveryOrderSn, sn))))[0]!
-    const send = () => sendPackingAction({ store: storeId, deliveryOrderSns: [sn], ...SEND_PAYLOAD })
+    const send = (store: string, deliveryOrderSns = [sn]) => sendPackingAction({ store, deliveryOrderSns, ...SEND_PAYLOAD })
     const callsBefore = packingCalls
-    vi.stubGlobal("fetch", mockLinkFetch(async () => { throw new Error("connection closed") }))
+    const started = Promise.withResolvers<void>()
+    const finish = Promise.withResolvers<void>()
+    vi.stubGlobal("fetch", mockLinkFetch(async () => {
+      started.resolve()
+      await finish.promise
+      throw new Error("connection closed")
+    }))
+    const first = send(storeId)
     try {
-      expect(await send()).toMatchObject({ ok: false, error: expect.stringContaining("发货结果待确认") })
+      await Promise.race([started.promise, first.then(() => { throw new Error("装箱未进入模拟网关") })])
+      expect(await send(other!.id, [sn, otherSn])).toMatchObject({ ok: false, code: "shipment_already_submitted" })
+      finish.resolve()
+      expect(await first).toMatchObject({ ok: false, error: expect.stringContaining("发货结果待确认") })
+      expect(await send(other!.id)).toMatchObject({ ok: false, code: "shipment_already_submitted" })
       expect(packingCalls - callsBefore).toBe(1)
-      const unknown = await row()
-      expect(unknown.inventoryReconcileAttempts).toHaveLength(1)
-      vi.stubGlobal("fetch", mockLinkFetch(async () => {
-        expect((await row()).inventoryReconcileAttempts).toHaveLength(2)
-        return Response.json({ success: false, errorCode: 2000000, errorMsg: "物流参数错误" })
-      }))
-      expect(await send()).toMatchObject({ ok: false, error: expect.stringContaining("物流参数错误") })
-      expect(await row()).toMatchObject({ inventoryReconcileState: "submitted", inventoryReconcileAttempts: unknown.inventoryReconcileAttempts })
-    } finally { vi.stubGlobal("fetch", fetchMock) }
+      expect(await row()).toMatchObject({ inventoryReconcileState: "submitted", inventoryReconcileAttempts: [expect.any(String)] })
+      vi.stubGlobal("fetch", fetchMock)
+      expect(await send(other!.id, [otherSn])).toMatchObject({ ok: true })
+    } finally {
+      finish.resolve()
+      await first
+      vi.stubGlobal("fetch", fetchMock)
+    }
   })
 
   it("其他企业的同号直发和退货记录不阻止本企业出库", async () => {

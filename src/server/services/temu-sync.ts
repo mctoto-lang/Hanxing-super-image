@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { and, eq, isNull, isNotNull, lt, or, sql } from "drizzle-orm"
+import { and, eq, inArray, isNull, isNotNull, lt, or, sql } from "drizzle-orm"
 import { db } from "@/db/client"
 import {
   temuAdsDailies,
@@ -12,6 +12,7 @@ import {
   temuShipPackages,
   temuSkuMaps,
   temuStores,
+  temuSyncSourceStates,
   temuApps,
   type TemuSyncStatus,
 } from "@/db/schema"
@@ -28,7 +29,9 @@ import { adsRateCtx, toAdProductIdList } from "@/lib/temu-api/ad-params"
 import { DEMO_APP_KEY } from "@/lib/temu-api/demo-api"
 import { getStorage } from "@/lib/storage"
 import { invalidateTemuCache } from "@/server/services/temu-cache"
+import { temuMutationMonitor } from "@/server/services/temu-mutation-scope"
 import { temuDayOfTs, temuDayStr } from "@/server/services/temu-time"
+import { recordSyncResult, syncErrorText } from "./temu-sync-issues"
 
 /**
  * TEMU 官方 API 数据同步
@@ -43,7 +46,7 @@ import { temuDayOfTs, temuDayStr } from "@/server/services/temu-time"
  * - api-ads-reports     bg.glo.searchrec.ad.reports.mall/goods.query（PA，全托）→ 广告日报两表
  * - api-ship-orders     bg.shiporderv2.get（CN，全托）→ temu_ship_order/package 发货单落库
  *
- * 核价/调价/活动工作台为实时拉取（bg.price.review.* / bg.full.adjust.price.* /
+ * 核价/调价/活动工作台为实时拉取（bg.price.review.* / bg.glo.full.adjust.price.* /
  * bg.marketing.activity.*），不经本同步落库。
  *
  * 每源独立 try/catch 记 temu_ingest_log 与 lastSyncStatus；token 过期（7000007）
@@ -130,6 +133,7 @@ async function upsertGoodsBatch(storeId: string, items: Record<string, unknown>[
       cat1Name: cat1,
       // 站点状态（响应 skcSiteStatus；查询侧入参叫 skcTopStatus）
       skcStatus: num(it.skcSiteStatus),
+      goodsDataAt: new Date(),
       // 官方字段 createdAt（毫秒；2026-11-16 起商品页展示口径为「创建时间」，
       // 接入时曾对照后台标为上架时间，原样存档不做换算）
       skcCreatedAt: num(it.createdAt),
@@ -162,6 +166,7 @@ async function upsertGoodsBatch(storeId: string, items: Record<string, unknown>[
           leafCategoryName: sql`excluded.leaf_category_name`,
           cat1Name: sql`excluded.cat1_name`,
           skcStatus: sql`excluded.skc_status`,
+          goodsDataAt: sql`now()`,
           skcCreatedAt: sql`coalesce(excluded.skc_created_at, ${temuProducts.skcCreatedAt})`,
           lastSeenAt: sql`now()`,
         },
@@ -199,7 +204,7 @@ export async function mirrorProductImages(
     .limit(1)
   if (!store) return 0
   const pending = await db
-    .select({ id: temuProducts.id, mainImageUrl: temuProducts.mainImageUrl })
+    .select({ id: temuProducts.id, skc: temuProducts.productSkcId, mainImageUrl: temuProducts.mainImageUrl })
     .from(temuProducts)
     .where(
       and(
@@ -218,6 +223,8 @@ export async function mirrorProductImages(
   const failures: string[] = []
   for (const row of pending) {
     const source = row.mainImageUrl!
+    const observedAt = new Date()
+    const subjects = ["skc:" + row.skc]
     try {
       const saved = await storage.saveFromUrl(
         source,
@@ -225,15 +232,18 @@ export async function mirrorProductImages(
         "temu",
         TEMU_IMAGE_HOST_HINTS,
       )
-      await db
+      const updated = await db
         .update(temuProducts)
-        .set({ mainImageCosUrl: saved.url, mainImageCosSource: source })
-        .where(eq(temuProducts.id, row.id))
+        .set({ mainImageCosUrl: saved.url, mainImageCosSource: source, imageDataAt: new Date() })
+        .where(and(eq(temuProducts.id, row.id), eq(temuProducts.mainImageUrl, source)))
+        .returning({ id: temuProducts.id })
+      if (!updated.length) continue
+      await recordSyncResult(storeId, "product-image-mirror", subjects, observedAt, null)
       done++
     } catch (err) {
-      failures.push(
-        `${source.slice(0, 120)}: ${err instanceof Error ? err.message.slice(0, 180) : String(err)}`,
-      )
+      const reason = syncErrorText(err)
+      await recordSyncResult(storeId, "product-image-mirror", subjects, observedAt, reason)
+      failures.push(`SKC ${row.skc}: ${reason}`)
     }
   }
   if (failures.length > 0) {
@@ -281,6 +291,7 @@ async function upsertLifecycleBatch(storeId: string, items: Record<string, unkno
         productId,
         // selectStatus：平台「选中」语义（核价通过被选中上架）；原值留档
         hasSkcSelected: selectStatus === 1,
+        lifecycleDataAt: new Date(),
       })
       // SKU 映射：bg.glo.product.search 行顶层无 skuList（实测 20/20 行键仅
       // skcList/productId），真身嵌在 skcList[].skuList——skcId 即所在 skc 项
@@ -303,6 +314,7 @@ async function upsertLifecycleBatch(storeId: string, items: Record<string, unkno
         set: {
           productId: sql`coalesce(excluded.product_id, ${temuProducts.productId})`,
           hasSkcSelected: sql`excluded.has_skc_selected`,
+          lifecycleDataAt: sql`now()`,
           lastSeenAt: sql`now()`,
         },
       })
@@ -413,6 +425,7 @@ async function upsertSalesBatch(
       ],
       set: {
         capturedAt: sql`excluded.captured_at`,
+        receivedAt: sql`now()`,
         productName: sql`excluded.product_name`,
         category: sql`excluded.category`,
         productSn: sql`excluded.product_sn`,
@@ -524,22 +537,41 @@ async function syncSoldout(storeId: string, ctx: TemuCallContext): Promise<numbe
  *  SKU 供货价写入 temu_product.supplierPrice。 */
 async function syncPriceList(storeId: string, ctx: TemuCallContext): Promise<number> {
   const skuRows = await db
-    .select({ skuId: temuSkuMaps.skuId })
+    .select({ skuId: temuSkuMaps.skuId, skcId: temuSkuMaps.skcId })
     .from(temuSkuMaps)
     .where(eq(temuSkuMaps.storeId, storeId))
   const skuIds = skuRows.map((r) => Number(r.skuId)).filter((v) => Number.isFinite(v))
   if (skuIds.length === 0) return 0
 
   let updated = 0
+  const observedAt = new Date()
+  const skcs = new Map(skuRows.map(r => [Number(r.skuId), r.skcId]))
+  const covered = new Set<string>()
+  const failed = new Set<string>()
+  const pages: Record<string, unknown>[][] = []
   const BATCH = 50
   for (let i = 0; i < skuIds.length; i += BATCH) {
     const batch = skuIds.slice(i, i + BATCH)
-    const envelope = await callTemuApi<{
-      productSkuSupplierPriceList?: unknown
-    }>("bg.glo.goods.price.list.get", { productSkuIds: batch }, ctx)
-    const list = Array.isArray(envelope.result?.productSkuSupplierPriceList)
-      ? (envelope.result.productSkuSupplierPriceList as Record<string, unknown>[])
-      : []
+    const batchSkcs = batch.map(id => skcs.get(id)).filter((s): s is string => !!s)
+    for (const skc of batchSkcs) covered.add(skc)
+    let envelope
+    try {
+      envelope = await callTemuApi<{ productSkuSupplierPriceList?: unknown }>(
+        "bg.glo.goods.price.list.get", { productSkuIds: batch }, ctx,
+      )
+    } catch (err) {
+      for (const skc of batchSkcs) failed.add(skc)
+      await recordSyncResult(storeId, "api-price-list", batchSkcs.map(skc => "skc:" + skc), observedAt, syncErrorText(err))
+      if (isTemuTokenExpired(err)) throw err
+      continue
+    }
+    if (Array.isArray(envelope.result?.productSkuSupplierPriceList)) {
+      pages.push(envelope.result.productSkuSupplierPriceList as Record<string, unknown>[])
+    }
+  }
+  // 同一 SKC 的 SKU 可能分散在多个批次。任一批失败时保留该链接原有价格及写入时间。
+  for (const page of pages) {
+    const list = page.filter(it => !failed.has(String(it.productSkcId)))
     // SKU 级价格落 sku_map（salesv2 SKU 明细的 supplierPrice 实测已不返回，
     // 展开 SKU 子表的价格源）；官方价格变动即时覆盖
     const skuPrices = list
@@ -578,18 +610,21 @@ async function syncPriceList(storeId: string, ctx: TemuCallContext): Promise<num
           storeId,
           productSkcId: skcId,
           supplierPrice,
+          priceDataAt: new Date(),
         })),
       )
       .onConflictDoUpdate({
         target: [temuProducts.storeId, temuProducts.productSkcId],
         set: {
           supplierPrice: sql`coalesce((select min(m.supplier_price) from ${temuSkuMaps} m where m.store_id = ${storeId} and m.skc_id = ${temuProducts.productSkcId}), ${temuProducts.supplierPrice})`,
+          priceDataAt: sql`now()`,
           lastSeenAt: sql`now()`,
         },
       })
       .returning({ id: temuProducts.id })
     updated += rows.length
   }
+  await recordSyncResult(storeId, "api-price-list", [...covered].filter(skc => !failed.has(skc)).map(skc => "skc:" + skc), observedAt, null)
   return updated
 }
 
@@ -674,14 +709,33 @@ async function syncAdsReports(storeId: string, ctx: TemuCallContext): Promise<nu
   // 名单为空时整体重试一轮（单独时段调用全部正常：58 在投/每商品 31 天行）
   await new Promise((r) => setTimeout(r, 8000))
   const { startTs, endTs } = adsReportWindow(ADS_REPORT_WINDOW_DAYS)
+  const observedAt = new Date()
+  let mallCount: number
+  try {
+    mallCount = await syncMallAdsReport(storeId, ctx, startTs, endTs)
+  } catch (err) {
+    await recordSyncResult(storeId, "api-ads-reports", [""], observedAt, syncErrorText(err))
+    throw err
+  }
+  await recordSyncResult(storeId, "api-ads-reports", [""], observedAt, null)
+  try {
+    const count = await syncProductAdsReports(storeId, ctx, startTs, endTs)
+    await recordSyncResult(storeId, "ads-products", [""], observedAt, null)
+    return mallCount + count
+  } catch (err) {
+    await recordSyncResult(storeId, "ads-products", [""], observedAt, syncErrorText(err))
+    throw err
+  }
+}
 
+async function syncMallAdsReport(storeId: string, ctx: TemuCallContext, startTs: number, endTs: number) {
   // —— 店铺级：mall.query 天级行 → temu_ads_daily ——
   // 广告组频控比常规组紧（实测背靠背两次调用即 4000004 限频），
   // mall 与 goods 之间停顿削峰
   const mall = await callTemuApi<AdsReportResult>(
     "bg.glo.searchrec.ad.reports.mall.query",
     { startTs, endTs },
-    ctx,
+    adsRateCtx(ctx),
   )
   const mallItems = (Array.isArray(mall.result?.reportInfo?.reportsItemList)
     ? (mall.result.reportInfo.reportsItemList as Record<string, unknown>[])
@@ -720,6 +774,10 @@ async function syncAdsReports(storeId: string, ctx: TemuCallContext): Promise<nu
       })
   }
 
+  return mallItems.length
+}
+
+async function syncProductAdsReports(storeId: string, ctx: TemuCallContext, startTs: number, endTs: number) {
   // 广告组限频削峰（见上），两接口间隔 1.5s 再发
   await new Promise((r) => setTimeout(r, 1500))
 
@@ -756,6 +814,8 @@ async function syncAdsReports(storeId: string, ctx: TemuCallContext): Promise<nu
     for (let i = 0; i < adIds.length; i += AD_DETAIL_BATCH) {
       if (i > 0) await new Promise((r) => setTimeout(r, 2000))
       const batch = adIds.slice(i, i + AD_DETAIL_BATCH)
+      const subjects = batch.map(id => "product:" + id)
+      const observedAt = new Date()
       try {
         const detail = await callTemuApi<{ adsDetail?: unknown[] }>(
           "bg.glo.searchrec.ad.detail.query",
@@ -766,7 +826,10 @@ async function syncAdsReports(storeId: string, ctx: TemuCallContext): Promise<nu
           const pid = idStr((d as Record<string, unknown>).productId ?? (d as Record<string, unknown>).goodsId, 32)
           if (pid) active.push(pid)
         }
+        await recordSyncResult(storeId, "ads-detail", subjects, observedAt, null)
       } catch (err) {
+        await recordSyncResult(storeId, "ads-detail", subjects, observedAt, syncErrorText(err))
+        if (isTemuTokenExpired(err)) throw err
         console.warn(`[temu-sync] ads detail 批次失败（跳过该批）: ${err instanceof Error ? err.message.slice(0, 120) : err}`)
       }
     }
@@ -811,17 +874,27 @@ async function syncAdsReports(storeId: string, ctx: TemuCallContext): Promise<nu
     }
   }
   let goodsRows = 0
-  const goodsItems: Record<string, unknown>[] = []
-  for (const pid of activeIds) {
+  for (const pid of new Set(activeIds)) {
     await new Promise((r) => setTimeout(r, 2500))
+    const observedAt = new Date()
+    const subjects = ["product:" + pid]
     try {
-      goodsItems.push(...(await pullGoodsReport(pid)))
+      const items = await pullGoodsReport(pid)
+      goodsRows += await writeGoodsAdsReport(storeId, items)
+      await recordSyncResult(storeId, "ads-goods", subjects, observedAt, null)
     } catch (err) {
+      await recordSyncResult(storeId, "ads-goods", subjects, observedAt, syncErrorText(err))
+      if (isTemuTokenExpired(err)) throw err
       console.warn(
         `[temu-sync] ads goods.report 商品 ${pid} 失败（跳过，下轮回填）: ${err instanceof Error ? err.message.slice(0, 120) : err}`,
       )
     }
   }
+  return goodsRows
+}
+
+async function writeGoodsAdsReport(storeId: string, goodsItems: Record<string, unknown>[]) {
+  let goodsRows = 0
   const goodsReportItems = goodsItems.filter((it) => num(it.ts) != null && idStr(it.productId, 32))
   const BATCH = 100
   for (let i = 0; i < goodsReportItems.length; i += BATCH) {
@@ -874,7 +947,7 @@ async function syncAdsReports(storeId: string, ctx: TemuCallContext): Promise<nu
       })
     goodsRows += values.length
   }
-  return mallItems.length + goodsRows
+  return goodsRows
 }
 
 /* ─── 调度入口 ─── */
@@ -930,6 +1003,7 @@ export async function getTemuCallContext(
     "id" | "enterpriseId" | "appId" | "isDemo" | "accessTokenEncrypted"
   >,
 ): Promise<TemuCallContext | { error: string }> {
+  const mutation = temuMutationMonitor(store.id)
   // 演示店铺：直接用官方沙箱账号（app+token 配套同区），不读店铺密文与应用表
   if (store.isDemo) {
     const demo = getDemoCredential()
@@ -939,6 +1013,7 @@ export async function getTemuCallContext(
       accessToken: demo.accessToken,
       rateKey: store.id,
       qps: 3,
+      mutation,
     }
   }
   if (!store.accessTokenEncrypted) return { error: "未录入 access_token" }
@@ -962,6 +1037,7 @@ export async function getTemuCallContext(
     accessToken,
     rateKey: store.id,
     qps: 3,
+    mutation,
   }
 }
 
@@ -1161,6 +1237,7 @@ export async function upsertShipOrderRows(
           : null,
       raw: row,
       contentHash: contentHashOf(row),
+      syncedAt: new Date(),
       capturedAt,
     }
     await db
@@ -1170,6 +1247,7 @@ export async function upsertShipOrderRows(
         target: [temuShipOrders.storeId, temuShipOrders.deliveryOrderSn],
         set: {
           subPurchaseOrderSn: values.subPurchaseOrderSn,
+          syncedAt: sql`now()`,
           productSkcId: values.productSkcId,
           skcExtCode: values.skcExtCode,
           subWarehouseId: values.subWarehouseId,
@@ -1271,13 +1349,22 @@ export function syncStorePreflight(
 export async function syncStore(storeId: string): Promise<StoreSyncOutcome> {
   const [store] = await db.select().from(temuStores).where(eq(temuStores.id, storeId)).limit(1)
   const pre = syncStorePreflight(store)
-  if (!pre.ok) return { storeId, skipped: pre.reason }
+  const startedAt = new Date()
+  if (!pre.ok) {
+    if (store?.enabled && !store.isDemo) {
+      await recordSyncResult(storeId, "credentials", [""], startedAt, pre.reason)
+    }
+    return { storeId, skipped: pre.reason }
+  }
 
   const built = await getTemuCallContext(store)
-  if ("error" in built) return { storeId, skipped: built.error }
+  if ("error" in built) {
+    await recordSyncResult(storeId, "credentials", [""], startedAt, built.error)
+    return { storeId, skipped: built.error }
+  }
+  await recordSyncResult(storeId, "credentials", [""], startedAt, null)
   const ctx = built
 
-  const startedAt = new Date()
   const status: TemuSyncStatus = {
     ok: true,
     startedAt: startedAt.toISOString(),
@@ -1306,16 +1393,26 @@ export async function syncStore(storeId: string): Promise<StoreSyncOutcome> {
     }
     try {
       const count = await run(storeId, ctx)
-      status.sources[source] = { ok: true, count }
+      if (source === "api-goods-list") await recordSyncResult(storeId, "authorization", [""], startedAt, null)
+      if (source !== "api-ads-reports") await recordSyncResult(storeId, source, [""], startedAt, null)
+      const linkSources = source === "api-ads-reports" ? ["ads-detail", "ads-goods"]
+        : source === "product-image-mirror" || source === "api-price-list" ? [source] : []
+      const [partial] = linkSources.length ? await db.select({ error: temuSyncSourceStates.error })
+        .from(temuSyncSourceStates).where(and(eq(temuSyncSourceStates.storeId, storeId),
+          inArray(temuSyncSourceStates.source, linkSources), sql`${temuSyncSourceStates.subject} <> ''`,
+          isNotNull(temuSyncSourceStates.error))).limit(1) : []
+      status.sources[source] = partial?.error ? { ok: false, count, error: "部分链接：" + partial.error } : { ok: true, count }
+      if (partial?.error) status.ok = false
       await db.insert(temuIngestLogs).values({
         storeId,
         source,
         itemCount: count,
         acceptedCount: count,
-        detail: { via: "official-api" },
+        detail: { via: "official-api", ...(partial?.error ? { scope: "links", error: partial.error } : {}) },
       })
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
+      const message = syncErrorText(err)
+      if (source !== "api-ads-reports") await recordSyncResult(storeId, source, [""], startedAt, message)
       status.ok = false
       status.sources[source] = { ok: false, error: message.slice(0, 500) }
       await db.insert(temuIngestLogs).values({
@@ -1326,6 +1423,7 @@ export async function syncStore(storeId: string): Promise<StoreSyncOutcome> {
         detail: { via: "official-api", error: message.slice(0, 500) },
       })
       if (isTemuTokenExpired(err)) {
+        await recordSyncResult(storeId, "authorization", [""], new Date(), message)
         // token 失效：余下源必败，中止并标记待重录
         await db
           .update(temuStores)
@@ -1337,6 +1435,7 @@ export async function syncStore(storeId: string): Promise<StoreSyncOutcome> {
   }
 
   status.finishedAt = new Date().toISOString()
+  await recordSyncResult(storeId, "fatal", [""], startedAt, null)
   await db
     .update(temuStores)
     .set({
@@ -1542,6 +1641,7 @@ export async function syncDueStores(
       // 落终态：排队用户的前端靠 lastSyncAt 推进 + lastSyncStatus 弹结果，
       // 异常不落库会干等 8 分钟才超时；同时释放运行认领
       try {
+        await recordSyncResult(store.id, "fatal", [""], new Date(failedStatus.finishedAt), syncErrorText(err))
         await db
           .update(temuStores)
           .set({

@@ -11,7 +11,7 @@
  */
 
 import { Copy, ExternalLink, GitPullRequest, Maximize2 } from "lucide-react"
-import { Dithering, MeshGradient } from "@paper-design/shaders-react"
+import { MarketingPageLayout } from "./marketing-page-layout"
 import { Claude, OpenAI, Zhipu } from "@lobehub/icons"
 import { toast } from "sonner"
 
@@ -162,41 +162,12 @@ async function copyReleaseLink(id: string) {
 
 export default function ChangelogPage() {
   return (
-    <section className="relative w-full overflow-hidden bg-neutral-950 font-sans text-white">
-      {/* shader 头图：全宽动效 + 标题 */}
-      <div className="relative w-full overflow-hidden">
-        <MeshGradient
-          colors={["#5b00ff", "#00ffa3", "#ff9a00", "#ea00ff"]}
-          swirl={0.55}
-          distortion={0.85}
-          speed={0.1}
-          style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}
-        />
-        {/* Dithering 用库默认参数动态渲染（speed=1 噪点流动）。注意：模板旧 API 的 colors/intensity
-            在 0.0.82 已不存在；曾尝试 colorBack/colorFront 近白两色 + 低透明度等效，但对比度太弱
-            动画感尽失（观感成静态图），故回归默认参数的动态噪点效果（用户定稿口径） */}
-        <Dithering
-          shape="simplex"
-          style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}
-        />
-        <div className="absolute inset-0 bg-gradient-to-b from-transparent via-black/20 to-black/30" />
-
-        <div className="relative container mx-auto px-4 py-12 text-left">
-          <div className="flex flex-col gap-3">
-            <div className="flex items-center gap-2 text-sm font-medium text-white/80">
-              <GitPullRequest className="size-4" />
-              <p>更新日志</p>
-            </div>
-            <h1 className="text-4xl leading-snug font-semibold text-white">
-              最新增强
-              <br /> 与平台动态
-            </h1>
-          </div>
-        </div>
-      </div>
-
-      {/* 时间线 */}
-      <div className="container mx-auto justify-center border-x border-neutral-800 px-4">
+    <MarketingPageLayout
+      icon={<GitPullRequest className="size-4" aria-hidden="true" />}
+      label="更新日志"
+      title={<>最新增强<br /> 与平台动态</>}
+    >
+      <div>
         {RELEASES.map((item) => (
           <Dialog key={item.id}>
             <div id={item.id} className="relative flex w-full scroll-mt-24 flex-col gap-6 py-16 lg:flex-row lg:gap-0">
@@ -306,6 +277,6 @@ export default function ChangelogPage() {
           </Dialog>
         ))}
       </div>
-    </section>
+    </MarketingPageLayout>
   )
 }

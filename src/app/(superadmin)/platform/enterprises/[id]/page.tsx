@@ -62,6 +62,7 @@ import { PlanAssignDialog } from "@/components/superadmin/plan-assign-dialog"
 import { EnterpriseConcurrencyDialog } from "@/components/superadmin/enterprise-concurrency-dialog"
 import { ModulesDialog } from "@/components/superadmin/modules-dialog"
 import { MockupConfigDialog } from "@/components/superadmin/mockup-config-dialog"
+import { LogisticsConfigDialog } from "@/components/superadmin/logistics-config-dialog"
 import { TemuAppManageDialog } from "@/components/superadmin/temu-app-manage-dialog"
 import { SelectionProviderDialog } from "@/components/superadmin/selection-provider-dialog"
 import { EnterpriseModelConfigDialog } from "@/components/superadmin/enterprise-model-config-dialog"
@@ -482,7 +483,7 @@ export default async function EnterpriseDetailPage({
         <CardHeader>
           <CardTitle className="text-base">企业配置</CardTitle>
           <CardDescription>
-            套餐 / 充值 / 并发 / 模块开关 / 样机服务 / TEMU 凭证 / 选品凭证 / 模型权限
+            套餐 / 充值 / 并发 / 模块开关 / 样机服务 / 物流查询 / TEMU 凭证 / 选品凭证 / 模型权限
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -513,6 +514,7 @@ export default async function EnterpriseDetailPage({
               enterpriseId={detail.id}
               enterpriseName={detail.name}
             />
+            <LogisticsConfigDialog enterpriseId={detail.id} enterpriseName={detail.name} />
             <TemuAppManageDialog
               enterpriseId={detail.id}
               enterpriseName={detail.name}

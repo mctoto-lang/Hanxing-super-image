@@ -5,7 +5,7 @@ import { z } from "zod"
 import { db } from "@/db/client"
 import { temuProducts, temuSalesOverviews, temuSkuMaps, temuStores } from "@/db/schema"
 import { getCurrentEnterpriseScope } from "@/lib/auth/session"
-import { requireTemuContext, requireTemuStore } from "@/server/services/temu-access"
+import { requireTemuContext, requireTemuStore, requireTemuWriteStore } from "@/server/services/temu-access"
 import { bjDayRangeToInclusiveMs } from "@/lib/temu-bj-day"
 import {
   callTemuApi,
@@ -480,7 +480,7 @@ export async function batchApplyTemuStockingAction(
   input: unknown,
 ): Promise<{ ok: true; results: TemuStockApplyBatchResult[] } | { ok: false; error: string }> {
   const q = temuStockApplyBatchSchema.parse(input)
-  const guard = await requireTemuStore(q.store, "temu_purchase")
+  const guard = await requireTemuWriteStore(q.store, "temu_purchase", "temu_apply_stocking")
   if (!guard.ok) return guard
   const built = await getTemuCallContext(guard.store)
   if ("error" in built) return { ok: false, error: built.error }

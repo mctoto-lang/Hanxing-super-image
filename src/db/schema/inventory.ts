@@ -4,6 +4,7 @@ import {
   date,
   index,
   integer,
+  jsonb,
   pgEnum,
   pgTable,
   text,
@@ -13,6 +14,7 @@ import {
   varchar,
 } from "drizzle-orm/pg-core"
 import { enterprises } from "./enterprise"
+import type { LogisticsTrace } from "@/lib/logistics"
 
 /**
  * 库存管理域（2026-10-29 v1.2 方案：与飞书多维表格完全独立的全渠道一套库存）
@@ -258,6 +260,22 @@ export const inventoryProductionOrders = pgTable(
     index("inv_po_product").on(t.productId),
   ],
 )
+
+/** 工厂成品运单，按生产单唯一。版本用于拒绝运单更正前返回的查询结果。 */
+export const productionWaybills = pgTable("inventory_production_waybill", {
+  orderId: uuid("order_id").primaryKey().references(() => inventoryProductionOrders.id, { onDelete: "cascade" }),
+  enterpriseId: uuid("enterprise_id").notNull().references(() => enterprises.id, { onDelete: "cascade" }),
+  carrier: varchar("carrier", { length: 40 }).notNull(),
+  trackingNo: varchar("tracking_no", { length: 80 }).notNull(),
+  version: uuid("version").defaultRandom().notNull(),
+  phoneKind: text("phone_kind").$type<"sender" | "receiver">(),
+  phoneEncrypted: text("phone_encrypted"),
+  trace: jsonb("trace").$type<LogisticsTrace>(),
+  checkedAt: timestamp("checked_at", { withTimezone: true }),
+  lastError: text("last_error"),
+  requestId: uuid("request_id"),
+  requestStartedAt: timestamp("request_started_at", { withTimezone: true }),
+}, (t) => [index("inv_waybill_enterprise").on(t.enterpriseId)])
 
 /** 直发记录（一单多次，可与入库交错；箱+件双输入件数为准） */
 export const inventoryDirectShips = pgTable(

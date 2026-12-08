@@ -633,6 +633,7 @@ function mockWizardFetch(
               skcExtCode: "B094",
               subWarehouseName: "南海宝湾19号子仓",
               purchaseQuantity: 39,
+              productInventoryRegion: 2,
               purchaseTime: 1792309720286,
               urgencyType: 0,
               purchaseStockType: 0,
@@ -912,7 +913,7 @@ describe("发货五步向导写操作", () => {
       vi.stubGlobal("fetch", fn)
       const r = await sendPackingAction({
         store: storeId,
-        deliveryOrderSns: ["FH-NEW-CREATE-1"],
+        deliveryOrderSns: ["FH-RECOMMENDED-1"],
         deliveryAddressId: 52971147310,
         predictPackageVolume: "1.2",
         payload: {
@@ -934,7 +935,7 @@ describe("发货五步向导写操作", () => {
       if (!r.ok) return
       expect(r.expressBatchSn).toBe("EB-NEW-1")
       const body = bodiesOfType(fn, "bg.shiporder.packing.send")[0]!
-      expect(body.deliveryOrderSnList).toEqual(["FH-NEW-CREATE-1"])
+      expect(body.deliveryOrderSnList).toEqual(["FH-RECOMMENDED-1"])
       expect(body.deliveryAddressId).toBe(52971147310)
       expect(body.deliverMethod).toBe(2)
       expect(body.predictPackageVolume).toBe("1.2")
@@ -954,7 +955,7 @@ describe("发货五步向导写操作", () => {
       vi.stubGlobal("fetch", fn3)
       const r3 = await sendPackingAction({
         store: storeId,
-        deliveryOrderSns: ["FH-NEW-CREATE-1"],
+        deliveryOrderSns: ["FH-THIRD-CREATE-1"],
         deliveryAddressId: 52971147310,
         payload: {
           deliverMethod: 3,
@@ -1046,6 +1047,7 @@ describe("发货五步向导写操作", () => {
       expect(body.subPurchaseOrderSnList).toEqual(["WB-1", "WB-2"])
       expect(body.productSkcIdList).toEqual([51458492005])
       expect(body.skcExtCode).toEqual(["B094"])
+      if (r.ok) expect(r.rows[0]).toMatchObject({ inventoryRegion: 2, purchaseStockType: 0 })
       vi.unstubAllGlobals()
     },
   )
@@ -1079,6 +1081,105 @@ describe("发货五步向导写操作", () => {
       vi.unstubAllGlobals()
     },
   )
+
+  it("建单和改包能区分五件限制、发货量不足和其他同码错误", { timeout: 30_000 }, async () => {
+    mockSession.userId = ownerId
+    const group = CREATE_INPUT.groups[0]!
+    const order = {
+      ...group.orders[0]!,
+      deliverOrderDetailInfos: [{ productSkuId: 101, deliverSkuNum: 10 }],
+      packageInfos: [6, 4].map(skuNum => ({ packageDetailSaveInfos: [{ productSkuId: 101, skuNum }] })),
+    }
+    for (const [index, [errorMsg, hint]] of [
+      ["最小发货件数为0件或5件", "第 2 包的 SKU 101 为 4 件"],
+      ["包裹发货量不足，请保障足额发货，否则有退回风险。", "应发数量"],
+      ["其他业务校验失败", "其他业务校验失败"],
+    ].entries()) {
+      const failure = { errorCode: 2000000, errorMsg }
+      const fn = mockWizardFetch({}, { "bg.shiporderv3.create": failure, "bg.shiporder.package.edit": failure })
+      vi.stubGlobal("fetch", fn)
+      const createInput = { store: storeId, groups: [{ ...group, orders: [{ ...order, subPurchaseOrderSn: `WB-MIN-${index}` }] }] }
+      const editInput = { store: storeId, deliveryOrderSn: `FH-MIN-${index}`, ...order }
+      const created = await createShipOrderAction(createInput)
+      const edited = await editShipPackagesAction(editInput)
+      for (const result of [created, edited]) {
+        expect(result.ok).toBe(false)
+        if (result.ok) continue
+        expect(result.error).toContain(errorMsg)
+        expect(result.error).toContain(hint)
+        expect(result.error).not.toContain("超时")
+      }
+      expect(fn).toHaveBeenCalledTimes(2)
+      if (index === 0) {
+        const retryCreate = await createShipOrderAction(createInput)
+        const retryEdit = await editShipPackagesAction(editInput)
+        for (const retry of [retryCreate, retryEdit]) {
+          expect(retry).toMatchObject({ ok: false, error: expect.stringContaining("TEMU 刚刚确认") })
+        }
+        expect(fn).toHaveBeenCalledTimes(2)
+        const corrected = [5, 5].map(skuNum => ({ packageDetailSaveInfos: [{ productSkuId: 101, skuNum }] }))
+        const success = mockWizardFetch()
+        vi.stubGlobal("fetch", success)
+        expect((await editShipPackagesAction({ ...editInput, packageInfos: corrected })).ok).toBe(true)
+        expect(bodiesOfType(success, "bg.shiporder.package.edit")).toHaveLength(1)
+      }
+    }
+    // 相同的分箱可以被豁免或普通订单接受，网站不按仓区推断强制门槛。
+    vi.stubGlobal("fetch", mockWizardFetch())
+    expect((await createShipOrderAction({ store: storeId, groups: [{ ...group, orders: [order] }] })).ok).toBe(true)
+    expect((await editShipPackagesAction({ store: storeId, deliveryOrderSn: "FH-TEST", ...order })).ok).toBe(true)
+  })
+
+  it("多单回执不会把最低件数绑定到其中的普通单，多 SKU 回执也不会绑定整单", async () => {
+    mockSession.userId = ownerId
+    const group = CREATE_INPUT.groups[0]!
+    const single = {
+      subPurchaseOrderSn: "WB-MIXED-SMALL",
+      deliverOrderDetailInfos: [{ productSkuId: 201, deliverSkuNum: 4 }],
+      packageInfos: [{ packageDetailSaveInfos: [{ productSkuId: 201, skuNum: 4 }] }],
+    }
+    const multiSku = {
+      ...single,
+      deliverOrderDetailInfos: [...single.deliverOrderDetailInfos, { productSkuId: 202, deliverSkuNum: 6 }],
+      packageInfos: [{ packageDetailSaveInfos: [{ productSkuId: 201, skuNum: 4 }, { productSkuId: 202, skuNum: 6 }] }],
+    }
+    const failure = { errorCode: 2000000, errorMsg: "最小发货件数为0件或5件" }
+    vi.stubGlobal("fetch", mockWizardFetch({}, { "bg.shiporderv3.create": failure, "bg.shiporder.package.edit": failure }))
+    const mixed = { ...group, orders: [single, { ...single, subPurchaseOrderSn: "WB-MIXED-OTHER" }] }
+    const create = await createShipOrderAction({ store: storeId, groups: [mixed] })
+    expect(create).toMatchObject({ ok: false, error: expect.stringContaining("WB-MIXED-OTHER") })
+    const edit = { store: storeId, deliveryOrderSn: "FH-MIXED-SKU", ...multiSku }
+    expect((await editShipPackagesAction(edit)).ok).toBe(false)
+
+    vi.stubGlobal("fetch", mockWizardFetch())
+    expect((await createShipOrderAction({ store: storeId, groups: [{ ...group, orders: [single] }] })).ok).toBe(true)
+    expect((await editShipPackagesAction(edit)).ok).toBe(true)
+  }, 30_000)
+
+  it("回执缓存不可用时仍显示 TEMU 的数量错误，下一次由官方重新判定", async () => {
+    mockSession.userId = ownerId
+    const { redis } = await import("@/lib/redis")
+    const read = vi.spyOn(redis, "exists").mockRejectedValue(new Error("cache offline"))
+    const write = vi.spyOn(redis, "set").mockRejectedValue(new Error("cache offline"))
+    const input = {
+      store: storeId,
+      deliveryOrderSn: "FH-MIN-NO-CACHE",
+      deliverOrderDetailInfos: [{ productSkuId: 301, deliverSkuNum: 4 }],
+      packageInfos: [{ packageDetailSaveInfos: [{ productSkuId: 301, skuNum: 4 }] }],
+    }
+    try {
+      const failure = { errorCode: 2000000, errorMsg: "最小发货件数为0件或5件" }
+      vi.stubGlobal("fetch", mockWizardFetch({}, { "bg.shiporder.package.edit": failure }))
+      expect(await editShipPackagesAction(input)).toMatchObject({ ok: false, error: expect.stringContaining(failure.errorMsg) })
+      const success = mockWizardFetch()
+      vi.stubGlobal("fetch", success)
+      expect((await editShipPackagesAction(input)).ok).toBe(true)
+      expect(bodiesOfType(success, "bg.shiporder.package.edit")).toHaveLength(1)
+    } finally {
+      read.mockRestore()
+      write.mockRestore()
+    }
+  })
 
   it(
     "箱唛打印直出：return_data_key 换 dataKey 拼官方打印页 URL；result 非字符串判失败",

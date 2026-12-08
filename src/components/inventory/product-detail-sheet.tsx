@@ -182,7 +182,9 @@ export function ProductDetailSheet({
                   <InvBadge className={MOVEMENT_TYPE_BADGE[m.type] ?? ""}>
                     {MOVEMENT_TYPE_LABELS[m.type] ?? m.type}
                   </InvBadge>
-                  <span className="text-muted-foreground">{m.warehouseName}</span>
+                  <span className="min-w-0 text-muted-foreground">{m.warehouseName}
+                    {m.connectionName && <span className="block break-all" title={m.operationId ?? undefined}>Agent · {m.connectionName}</span>}
+                  </span>
                   <span
                     className={`font-normal tabular-nums ${
                       m.qtyChange > 0 ? "text-emerald-600" : "text-red-600"

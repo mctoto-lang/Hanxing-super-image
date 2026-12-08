@@ -132,7 +132,7 @@ function priceReviews(params: Record<string, unknown>) {
   return { total: filtered.length, reviewSamplePriceList: filtered.slice(start, start + pageSize) }
 }
 
-/* ─── 调价单（bg.full.adjust.price.page.query） ─── */
+/* ─── 调价单（bg.glo.full.adjust.price.page.query） ─── */
 function adjustOrders(params: Record<string, unknown>) {
   const pageNo = Number(params.pageNo ?? 1)
   const pageSize = Number(params.pageSize ?? 20)
@@ -587,7 +587,7 @@ function writeSuccess(type: string, params: Record<string, unknown>) {
     return { successList: params.purchaseOrderSnList ?? params.deliveryOrderSnList ?? [] }
   }
   if (type.includes("apply")) return { purchaseOrderSn: `DEMOAPPLY${Date.now() % 100000}` }
-  if (type === "bg.glo.goods.add") return { goodsSkcId: 990001, goodsId: 990001 }
+  if (type === "bg.glo.goods.add") return { productId: 990001, productSkcList: [{ productSkcId: 990001 }], productSkuList: [] }
   // 对齐官方「一单一个发货单号」（deliveryOrders[].deliveryOrderSn）：单号数与订单数
   // 一致，seedCreatedOrders 才会按序补全收货仓/地址/件数；只回一个号会退化成极简行。
   // 同时登记进内存（registeredShipOrders）：shiporderv2 按单号回查/实时核对可见
@@ -670,7 +670,7 @@ const READ_ROUTES: Record<string, (p: Record<string, unknown>) => unknown> = {
   "bg.mall.info.get": () => ({ semiManagedMall: false, isThriftStore: false }),
   "bg.purchaseorderv2.get": purchaseOrders,
   "bg.price.review.page.query": priceReviews,
-  "bg.full.adjust.price.page.query": adjustOrders,
+  "bg.glo.full.adjust.price.page.query": adjustOrders,
   "bg.goods.qualityinspection.get": qualityInspections,
   "bg.refund.returnpackage.get": returnPackages,
   "bg.refund.returnpackagelist.get": returnPackageDetails,

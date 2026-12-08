@@ -35,6 +35,7 @@
     "@icons-pack/react-simple-icons": "^13.15.1",
     "@lobehub/icons": "^6.15.0",
     "@lobehub/ui": "^6.15.3",
+    "@modelcontextprotocol/server": "2.4.0",
     "@paper-design/shaders-react": "^0.0.82",
     "@tanstack/react-table": "^8.21.3",
     "archiver": "^8.0.0",
@@ -79,6 +80,7 @@
     "zod": "^4.4.3"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
     "@tailwindcss/postcss": "^4",
     "@tailwindcss/typography": "^0.5.20",
     "@types/archiver": "^8.0.0",

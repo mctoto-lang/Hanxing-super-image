@@ -8,8 +8,10 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
+  unique,
   uniqueIndex,
   uuid,
   varchar,
@@ -61,7 +63,10 @@ export const temuApps = pgTable(
       .defaultNow()
       .notNull(),
   },
-  (t) => [index("gt_temu_app_ent").on(t.enterpriseId)],
+  (t) => [
+    index("gt_temu_app_ent").on(t.enterpriseId),
+    unique("temu_app_tenant_key").on(t.id, t.enterpriseId),
+  ],
 )
 
 /** 店铺（一个企业可配置多个 Temu 店铺；官方 API token 由企业管理员录入） */
@@ -74,6 +79,7 @@ export const temuStores = pgTable(
       .references(() => enterprises.id, { onDelete: "cascade" }),
     /** 所属 TEMU 应用（多主体模型；NULL=演示店铺，真实店铺创建时必填且限 20 店/应用） */
     appId: uuid("app_id").references(() => temuApps.id),
+    isShippingMain: boolean("is_shipping_main").default(false).notNull(),
     /** 演示店铺（企业未配置 TEMU 应用时自动创建，走官方沙箱凭证；配置真实应用后自动清理） */
     isDemo: boolean("is_demo").default(false).notNull(),
     name: varchar("name", { length: 100 }).notNull(),
@@ -113,7 +119,9 @@ export const temuStores = pgTable(
   },
   (t) => [
     index("gt_temu_store_ent").on(t.enterpriseId),
+    unique("temu_store_tenant_key").on(t.id, t.enterpriseId),
     index("gt_temu_store_app").on(t.appId),
+    uniqueIndex("temu_store_shipping_main").on(t.appId).where(sql`${t.isShippingMain}`),
   ],
 )
 
@@ -127,6 +135,18 @@ export interface TemuSyncStatus {
     { ok: boolean; count?: number; error?: string; skipped?: boolean }
   >
 }
+
+/** subject 为空表示整店，其余使用 product: / skc: 前缀标识影响范围。 */
+export const temuSyncSourceStates = pgTable("temu_sync_source_state", {
+  storeId: uuid("store_id").notNull().references(() => temuStores.id, { onDelete: "cascade" }),
+  source: varchar("source", { length: 64 }).notNull(),
+  subject: varchar("subject", { length: 64 }).notNull().default(""),
+  error: text("error"),
+  observedAt: timestamp("observed_at", { withTimezone: true }).notNull(),
+}, (t) => [
+  primaryKey({ columns: [t.storeId, t.source, t.subject] }),
+  index("temu_sync_open_issues").on(t.storeId, t.subject).where(sql`${t.error} is not null`),
+])
 
 /** 条目级 mall 归属（数据内嵌 supplierId → mallName 映射，随上报携带） */
 export interface TemuMallMeta {
@@ -266,6 +286,10 @@ export const temuProducts = pgTable(
     mainImageCosUrl: text("main_image_cos_url"),
     /** 转存时的主图源 URL（与 main_image_url 不一致时下一轮同步重转存） */
     mainImageCosSource: text("main_image_cos_source"),
+    goodsDataAt: timestamp("goods_data_at", { withTimezone: true }),
+    lifecycleDataAt: timestamp("lifecycle_data_at", { withTimezone: true }),
+    priceDataAt: timestamp("price_data_at", { withTimezone: true }),
+    imageDataAt: timestamp("image_data_at", { withTimezone: true }),
     /** 对接买手/运营（生命周期源 nickContact） */
     buyerName: varchar("buyer_name", { length: 100 }),
     /** 上新生命周期状态文案（如 价格申报中；生命周期源 skcList 展开） */
@@ -824,6 +848,7 @@ export const temuShipOrders = pgTable(
     inventoryReconcileError: text("inventory_reconcile_error"),
     /** 尚未取得确定结果的装箱请求；旧版 submitted 无请求标识时保留原意图。 */
     inventoryReconcileAttempts: uuid("inventory_reconcile_attempts").array(),
+    syncedAt: timestamp("synced_at", { withTimezone: true }),
     raw: jsonb("raw").$type<Record<string, unknown>>(),
     contentHash: varchar("content_hash", { length: 40 }).notNull(),
     capturedAt: timestamp("captured_at", { withTimezone: true }).notNull(),
@@ -838,6 +863,19 @@ export const temuShipOrders = pgTable(
     index("gt_temu_ship_order_sub").on(t.storeId, t.subPurchaseOrderSn),
   ],
 )
+
+/** 站内与开放平台共用的装箱提交记录，保留每家企业实体单据的官方结果边界。 */
+export const temuPackingSubmissions = pgTable("temu_packing_submission", {
+  enterpriseId: uuid("enterprise_id").notNull().references(() => enterprises.id, { onDelete: "cascade" }),
+  deliveryOrderSn: varchar("delivery_order_sn", { length: 64 }).notNull(),
+  storeId: uuid("store_id").notNull(),
+  attemptId: uuid("attempt_id").notNull(),
+  state: varchar("state", { length: 16 }).$type<"submitting" | "accepted" | "uncertain">().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, t => [
+  primaryKey({ columns: [t.enterpriseId, t.deliveryOrderSn] }),
+  index("temu_packing_submission_attempt").on(t.enterpriseId, t.attemptId),
+])
 
 /** 发货单包裹（packageList + packageDetailList 明细；receiveTime 取 packageReceiveInfoVOList 匹配值） */
 export const temuShipPackages = pgTable(

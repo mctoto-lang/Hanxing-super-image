@@ -19,6 +19,7 @@ import {
   temuSkuMaps,
   temuActivities,
   temuIngestLogs,
+  temuSyncSourceStates,
   temuShipOrders,
   temuShipPackages,
   temuPriorityLinks,
@@ -50,7 +51,9 @@ import {
   probeStoreTokenIdentity,
   syncStorePreflight,
 } from "@/server/services/temu-sync"
-import { requireTemuContext, temuAccessError } from "@/server/services/temu-access"
+import { temuReportScope, requireTemuContext, temuAccessError } from "@/server/services/temu-access"
+import { authorizedOverviewScope } from "@/server/services/temu-query-scope"
+import { productSyncIssues, type ProductSyncIssue } from "@/server/services/temu-sync-issues"
 import { TEMU_TZ, previousPeriodRanges, temuDayStr, temuStartOfToday, temuYesterdayStr } from "@/server/services/temu-time"
 
 /**
@@ -68,6 +71,7 @@ async function requireStoreAdmin() {
 
 export interface TemuStoreBrief {
   id: string
+  isShippingMain: boolean
   name: string
   mallId: string | null
   mallName: string | null
@@ -89,6 +93,7 @@ export interface TemuStoreBrief {
 
 const storeOptionFields = {
   id: temuStores.id,
+  isShippingMain: temuStores.isShippingMain,
   name: temuStores.name,
   mallName: temuStores.mallName,
   enabled: temuStores.enabled,
@@ -208,13 +213,13 @@ export async function getTemuOverviewAction(
   storeId?: string,
   appId?: string,
 ): Promise<TemuOverview> {
-  const ctx = await requireTemuContext("temu_overview")
-  const { enterpriseId } = getCurrentEnterpriseScope(ctx)
+  const multiple = authorizedOverviewScope()
+  const { enterpriseId, demo } = multiple ? { enterpriseId: multiple.enterpriseId, demo: false } : await temuReportScope(storeId, "temu_overview")
   // 在读取或缓存概览之前，让店铺列表与当前演示模式一致。
-  const demoMode = await ensureDemoStores(enterpriseId)
+  const demoMode = demo ?? await ensureDemoStores(enterpriseId)
   const overview = await temuCached(
-    `${enterpriseId}:${storeId ?? "all"}:${appId ?? "all"}:overview`,
-    () => loadTemuOverview(enterpriseId, storeId, appId),
+    `${enterpriseId}:${multiple ? "grants/" + multiple.storeIds.join(",") : storeId ?? "all"}:${appId ?? "all"}:overview`,
+    () => loadTemuOverview(enterpriseId, storeId, appId, multiple?.storeIds),
   )
   return { ...overview, demoMode }
 }
@@ -223,10 +228,11 @@ async function loadTemuOverview(
   enterpriseId: string,
   storeId?: string,
   appId?: string,
+  grantedStoreIds?: string[],
 ): Promise<TemuOverview> {
-  const storeIds = await resolveStoreIds(enterpriseId, storeId, appId)
+  const storeIds = grantedStoreIds ?? await resolveStoreIds(enterpriseId, storeId, appId)
   const stores = await db.select(overviewStoreFields).from(temuStores)
-    .where(eq(temuStores.enterpriseId, enterpriseId))
+    .where(and(eq(temuStores.enterpriseId, enterpriseId), grantedStoreIds ? inArray(temuStores.id, grantedStoreIds) : undefined))
     .orderBy(asc(temuStores.sortOrder), asc(temuStores.createdAt))
   const empty: TemuOverview = {
     latest: {}, trend: [], productCount: 0, soldout: {}, stores,
@@ -452,6 +458,7 @@ export interface TemuProductRow {
 }
 
 export interface TemuProductPageRow extends TemuProductRow {
+  syncIssues?: ProductSyncIssue[]
   warehouseStockQty?: number | null
 }
 
@@ -494,8 +501,7 @@ export async function getTemuProductsAction(
   /** 应用（主体）过滤：与 storeId 取交集，全部店铺视图按应用切分 */
   appId?: string,
 ): Promise<{ rows: TemuProductRow[]; total: number }> {
-  const ctx = await requireTemuContext("temu_products")
-  const { enterpriseId } = getCurrentEnterpriseScope(ctx)
+  const { enterpriseId } = await temuReportScope(storeId, "temu_products")
   // page/q 就地收口（对齐 temuListQuerySchema 口径 page 1~500、q≤100）：
   // page<1 会使 OFFSET 为负直接打爆 Postgres，超长 q 也不该全量进 ilike
   const safePage = Math.min(Math.max(1, Math.trunc(Number(page)) || 1), 500)
@@ -588,6 +594,7 @@ async function loadTemuProducts(
     // 热销：各店每 SKC 最新销售批次 overview.hotTag='true'（口径同展开面板 🔥 标记）
     const hotSq = db
       .selectDistinctOn([temuSalesOverviews.storeId, temuSalesOverviews.skcId], {
+        storeId: temuSalesOverviews.storeId,
         skcId: temuSalesOverviews.skcId,
         overview: temuSalesOverviews.overview,
       })
@@ -606,7 +613,7 @@ async function loadTemuProducts(
         db
           .select({ skcId: hotSq.skcId })
           .from(hotSq)
-          .where(sql`(${hotSq.overview} ->> 'hotTag') = 'true'`),
+          .where(and(eq(hotSq.storeId, temuProducts.storeId), sql`(${hotSq.overview} ->> 'hotTag') = 'true'`)),
       ),
     )
   } else if (sale === "stagnant") {
@@ -618,7 +625,7 @@ async function loadTemuProducts(
     const cfg = await getTemuStagnantConfig(enterpriseId)
     const windowStartDay = temuDayStr(new Date(Date.now() - (cfg.windowDays - 1) * 86400_000))
     const stagnantSq = db
-      .select({ skcId: temuSalesOverviews.skcId })
+      .select({ skcId: temuSalesOverviews.skcId, storeId: temuSalesOverviews.storeId })
       .from(temuSalesOverviews)
       .where(
         and(
@@ -626,27 +633,29 @@ async function loadTemuProducts(
           gte(temuSalesOverviews.capturedDay, windowStartDay),
         ),
       )
-      .groupBy(temuSalesOverviews.skcId)
+      .groupBy(temuSalesOverviews.storeId, temuSalesOverviews.skcId)
       .having(sql`sum(coalesce(${temuSalesOverviews.todaySalesVolume}, 0)) <= ${cfg.thresholdQty}`)
       .as("stagnant_sq")
-    conds.push(inArray(temuProducts.productSkcId, db.select({ skcId: stagnantSq.skcId }).from(stagnantSq)))
+    conds.push(inArray(temuProducts.productSkcId, db.select({ skcId: stagnantSq.skcId }).from(stagnantSq)
+      .where(eq(stagnantSq.storeId, temuProducts.storeId))))
   }
 
   // 排序口径归一（未知值回落默认）
   const sortKey =
     sort === "today" || sort === "last7" || sort === "sn" ? sort : "listed"
-  // 销量排序的关联子查询：每 SKC 取最新数据日行（跨店同款罕见，取其一即可）
+  // 销量排序取商品所属店铺、同一 SKC 的最新销售记录。
   const salesSortSq =
     sortKey === "today" || sortKey === "last7"
       ? db
-          .selectDistinctOn([temuSalesOverviews.skcId], {
+          .selectDistinctOn([temuSalesOverviews.storeId, temuSalesOverviews.skcId], {
+            storeId: temuSalesOverviews.storeId,
             skcId: temuSalesOverviews.skcId,
             todaySalesVolume: temuSalesOverviews.todaySalesVolume,
             last7DaysSalesVolume: temuSalesOverviews.last7DaysSalesVolume,
           })
           .from(temuSalesOverviews)
           .where(inArray(temuSalesOverviews.storeId, storeIds))
-          .orderBy(temuSalesOverviews.skcId, desc(temuSalesOverviews.capturedDay))
+          .orderBy(temuSalesOverviews.storeId, temuSalesOverviews.skcId, desc(temuSalesOverviews.capturedDay))
           .as("sales_sort")
       : undefined
 
@@ -715,13 +724,14 @@ async function loadTemuProducts(
     .leftJoin(temuStores, eq(temuStores.id, temuProducts.storeId))
     .$dynamic()
   if (salesSortSq) {
-    rowsQuery = rowsQuery.leftJoin(salesSortSq, eq(salesSortSq.skcId, temuProducts.productSkcId))
+    rowsQuery = rowsQuery.leftJoin(salesSortSq, and(eq(salesSortSq.storeId, temuProducts.storeId),
+      eq(salesSortSq.skcId, temuProducts.productSkcId)))
   }
 
   const [rows, totalRows] = await Promise.all([
     rowsQuery
       .where(and(...conds))
-      .orderBy(...orderBy)
+      .orderBy(...orderBy, temuProducts.id)
       .limit(PAGE_SIZE)
       .offset((page - 1) * PAGE_SIZE),
     db.select({ c: count() }).from(temuProducts).where(and(...conds)),
@@ -739,16 +749,33 @@ export async function getTemuProductsPageAction(
   qf?: string,
   appId?: string,
 ): Promise<{ rows: TemuProductPageRow[]; salesInfo: TemuProductSalesInfo }> {
-  const ctx = await requireTemuContext("temu_products")
-  const { enterpriseId } = getCurrentEnterpriseScope(ctx)
+  const { enterpriseId, warehouseRead } = await temuReportScope(storeId, "temu_products")
   const { rows } = await getTemuProductsAction(storeId, q, page, sale, sort, qf, appId)
-  const canViewWarehouseStock = ctx.canAccess("temu_products") && ctx.canAccess("inventory")
-  const [salesInfo, warehouseStock] = await Promise.all([
-    getTemuProductSalesInfoAction(storeId, rows.map((r) => r.productSkcId)),
+  const canViewWarehouseStock = warehouseRead
+  const storeSkcs = new Map<string, string[]>()
+  for (const row of rows) {
+    const ids = storeSkcs.get(row.storeId) ?? []
+    ids.push(row.productSkcId)
+    storeSkcs.set(row.storeId, ids)
+  }
+  const [storeSales, warehouseStock, issues] = await Promise.all([
+    Promise.all([...storeSkcs].map(async ([id, skcs]) => [id, await getTemuProductSalesInfoAction(id, skcs)] as const)),
     canViewWarehouseStock ? loadProductPageWarehouseStock(enterpriseId, rows) : null,
+    productSyncIssues(enterpriseId, rows.map(row => row.id)),
   ])
+  const salesByStore = new Map(storeSales)
+  const salesInfo: TemuProductSalesInfo = { latest: {}, series: {} }
+  // The visible row ID stays unique across stores and subsequent pages, even when they share an SKC.
+  for (const row of rows) {
+    const data = salesByStore.get(row.storeId)
+    const latest = data?.latest[row.productSkcId]
+    const series = data?.series[row.productSkcId]
+    if (latest) salesInfo.latest[row.id] = latest
+    if (series) salesInfo.series[row.id] = series
+  }
   return {
-    rows: warehouseStock ? rows.map((row) => ({ ...row, warehouseStockQty: warehouseStock.get(row.id) ?? null })) : rows,
+    rows: rows.map(row => ({ ...row, syncIssues: issues.get(row.id) ?? [],
+      ...(warehouseStock ? { warehouseStockQty: warehouseStock.get(row.id) ?? null } : {}) })),
     salesInfo,
   }
 }
@@ -1127,6 +1154,7 @@ export interface TemuProductSalesInfo {
   latest: Record<
     string,
     {
+      capturedAt?: string
       todaySalesVolume: number | null
       warehouseAvailableStock: number | null
       shippedStock: number | null
@@ -1151,8 +1179,7 @@ export async function getTemuProductSalesInfoAction(
   storeId: string | undefined,
   skcIds: string[],
 ): Promise<TemuProductSalesInfo> {
-  const ctx = await requireTemuContext("temu_products")
-  const { enterpriseId } = getCurrentEnterpriseScope(ctx)
+  const { enterpriseId } = await temuReportScope(storeId, "temu_products")
   // 键含 SKC 清单（排序后拼接）：同页刷新命中，翻页换清单不串
   const ids = (skcIds || []).map(String).filter(Boolean).slice(0, 50).sort()
   return temuCached(`${enterpriseId}:sales-info:${storeId ?? "all"}:${ids.join(",")}`, () =>
@@ -1199,6 +1226,7 @@ async function loadTemuProductSalesInfo(
     db
       .select({
         skcId: latestSq.skcId,
+        capturedAt: sql<string>`max(${latestSq.capturedAt})`,
         todaySalesVolume: sql<string>`coalesce(sum(case when ${gte(latestSq.capturedAt, todayStart)} then coalesce(${latestSq.todaySalesVolume}, 0) else 0 end), 0)`,
         warehouseAvailableStock: sql<string>`coalesce(sum(${latestSq.warehouseAvailableStock}), 0)`,
         shippedStock: sql<string>`coalesce(sum(${latestSq.shippedStock}), 0)`,
@@ -1290,6 +1318,7 @@ async function loadTemuProductSalesInfo(
       skus.find((s) => s.safeInventoryDays != null)?.safeInventoryDays ??
       null
     latest[r.skcId] = {
+      capturedAt: new Date(r.capturedAt).toISOString(),
       todaySalesVolume: Number(r.todaySalesVolume),
       warehouseAvailableStock: Number(r.warehouseAvailableStock),
       shippedStock: Number(r.shippedStock),
@@ -1397,8 +1426,7 @@ export async function getTemuAdsAction(
   /** 数据截至日（日报最新日期；null = 窗口内无数据） */
   dataThrough: string | null
 }> {
-  const ctx = await requireTemuContext("temu_ads")
-  const { enterpriseId } = getCurrentEnterpriseScope(ctx)
+  const { enterpriseId } = await temuReportScope(storeId, "temu_ads")
   // 窗口：1=今日（数据截至最近一次同步，worker 15 分钟一轮）/ 7（默认）/ 30
   const days = range === 30 ? 30 : range === 1 ? 1 : 7
   return temuCached(`${enterpriseId}:${storeId ?? "all"}:${appId ?? "all"}:ads:v2:${days}`, () =>
@@ -1621,6 +1649,28 @@ async function requireRealStore(
     return { ok: false, error: "演示店铺由系统管理（配置 TEMU 应用后自动移除），无需手动维护" }
   }
   return { ok: true, id: row.id }
+}
+
+export async function setTemuShippingMainAction(input: { id: string; selected: boolean }) {
+  const { enterpriseId } = getCurrentEnterpriseScope(await requireStoreAdmin())
+  const { id, selected } = z.object({ id: z.string().uuid(), selected: z.boolean() }).parse(input)
+  await db.transaction(async tx => {
+    const [app] = await tx.select({ id: temuApps.id }).from(temuApps)
+      .innerJoin(temuStores, eq(temuStores.appId, temuApps.id))
+      .where(and(eq(temuStores.id, id), eq(temuStores.enterpriseId, enterpriseId),
+        eq(temuApps.enterpriseId, enterpriseId), eq(temuStores.isDemo, false)))
+      .for("update", { of: temuApps })
+    if (!app) throw new Error("该店铺未归属本企业的 TEMU 主体")
+    if (selected) await tx.update(temuStores).set({ isShippingMain: false })
+      .where(and(eq(temuStores.appId, app.id), eq(temuStores.enterpriseId, enterpriseId), eq(temuStores.isShippingMain, true)))
+    const updated = await tx.update(temuStores).set({ isShippingMain: selected })
+      .where(and(eq(temuStores.id, id), eq(temuStores.appId, app.id), eq(temuStores.enterpriseId, enterpriseId)))
+      .returning({ id: temuStores.id })
+    if (!updated.length) throw new Error("店铺已变更，请刷新后重试")
+  })
+  invalidateTemuCache(enterpriseId)
+  revalidatePath("/temu")
+  return { ok: true as const }
 }
 
 export async function createTemuStoreAction(input: {
@@ -1910,6 +1960,7 @@ export async function clearTemuStoreDataAction(input: { id: string }) {
   if (!guard.ok) throw new Error(guard.error)
   const counts: Record<string, number> = {}
   await db.transaction(async (tx) => {
+    await tx.delete(temuSyncSourceStates).where(eq(temuSyncSourceStates.storeId, id))
     counts["temu_metric_snapshot"] = (
       await tx.delete(temuMetricSnapshots).where(eq(temuMetricSnapshots.storeId, id)).returning({ id: temuMetricSnapshots.id })
     ).length

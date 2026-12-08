@@ -27,6 +27,7 @@ import {
   createTemuStoreAction,
   updateTemuStoreAction,
   setTemuStoreTokenAction,
+  setTemuShippingMainAction,
   syncTemuStoreAction,
   refreshTemuStoresAction,
   toggleTemuStoreSyncAction,
@@ -916,6 +917,16 @@ function StoreFormCard({
                 }
               />
             </label>
+            {store.appId && !store.isDemo && (
+              <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                发货主店铺
+                <Switch checked={store.isShippingMain} disabled={pending} aria-label={store.name + "设为本主体发货主店铺"}
+                  onCheckedChange={selected => startTransition(() => void run(
+                    selected ? `已将「${store.name}」设为本主体发货主店铺` : "已取消发货主店铺",
+                    () => setTemuShippingMainAction({ id: store.id, selected }),
+                  ))} />
+              </label>
+            )}
             <Button
               size="sm"
               variant="outline"

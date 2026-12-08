@@ -60,7 +60,7 @@ import { TemuSearchBar, type SearchBarField } from "@/components/temu/search-bar
 import { formatDateTime as fmtTs } from "@/lib/datetime"
 
 /**
- * 核价调价工作台（官方 bg.price.review.* / bg.full.adjust.price.* 实时拉取）：
+ * 核价调价工作台（官方 bg.price.review.* / bg.glo.full.adjust.price.* 实时拉取）：
  * - 核价单：状态筛选（默认待核价）、同意建议价 / 拒绝并重新报价（原因 + SKU 新价）
  * - 调价单：状态筛选（默认待调价）、勾选批量通过
  * 写操作限企业管理员（action 内强制），二次确认后执行。
@@ -79,7 +79,7 @@ const ADJUST_STATUS_OPTIONS = [
 ]
 
 /** 共享搜索条可搜索项：核价官方接口无关键词入参（客户端过滤已加载行）；
- * 调价 sn/ext/name 已走服务端过滤（2026-11-12 探针实证 CN 版入参可用），
+ * 调价 sn/ext/name 走 PA 接口的服务端过滤，
  * all 模式官方无跨字段参数、客户端兜底 */
 const REVIEW_SEARCH_FIELDS: SearchBarField[] = [
   { value: "all", label: "全部", placeholder: "订单号 / 货号 / 商品名" },

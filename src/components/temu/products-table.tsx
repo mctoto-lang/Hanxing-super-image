@@ -3,7 +3,7 @@
 import * as React from "react"
 import { useRouter } from "next/navigation"
 import { Area, AreaChart, CartesianGrid, XAxis } from "recharts"
-import { Ban, ChevronDown, ChevronRight, Copy, ImagePlus, Settings, SlidersHorizontal, TrendingUp, Video, Zap } from "lucide-react"
+import { Ban, ChevronDown, ChevronRight, Copy, ImagePlus, Settings, SlidersHorizontal, TrendingUp, TriangleAlert, Video, Zap } from "lucide-react"
 import { DashRing } from "@/components/ui/dash-ring"
 import { toast } from "sonner"
 import {
@@ -331,6 +331,7 @@ export function TemuProductsSaleFilter({
   current,
   saleAll = false,
   store,
+  app,
   q,
   qf,
   sort,
@@ -340,6 +341,7 @@ export function TemuProductsSaleFilter({
    *  时区分「全部状态」与「URL 无 sale 参数的缺省在售」两种语义 */
   saleAll?: boolean
   store?: string
+  app?: string
   q?: string
   qf?: string
   sort?: string
@@ -371,6 +373,7 @@ export function TemuProductsSaleFilter({
   /** 组 URL：q/qf/sale/sort 任意变化都重置回第 1 页（page 参数本就不携带） */
   const push = (next: { q?: string; qf?: string; sale?: string; sort?: string }) => {
     const p = new URLSearchParams({ tab: "products" })
+    if (app) p.set("app", app)
     if (store) p.set("store", store)
     const qVal = next.q !== undefined ? next.q : q
     if (qVal) p.set("q", qVal)
@@ -1004,7 +1007,7 @@ export function ProductsInfiniteTable({
         </TableHeader>
         <TableBody>
           {visibleRows.map((r) => {
-            const sales = salesInfo.latest[r.productSkcId]
+            const sales = salesInfo.latest[r.id]
             const status = skcStatusView(r.skcStatus)
             const isOpen = expanded.has(r.id)
             const skuRows = sales?.skus ?? []
@@ -1080,6 +1083,28 @@ export function ProductsInfiniteTable({
                 <TableCell>
                   <span className="inline-flex items-center gap-1">
                     {r.productName ? <ProductNameCell name={r.productName} /> : <EmptyHint />}
+                    {!!r.syncIssues?.length && (
+                      <Tooltip>
+                        <TooltipTrigger aria-label={`查看 ${r.syncIssues.length} 项同步失败原因`}
+                          closeOnClick={false} onClick={event => event.stopPropagation()}
+                          className="inline-flex cursor-help items-center rounded-sm text-amber-600 focus-visible:outline-2 dark:text-amber-400">
+                          <TriangleAlert className="size-4" aria-hidden="true" />
+                        </TooltipTrigger>
+                        <TooltipContent className="max-w-sm">
+                          <div className="space-y-2 whitespace-normal break-words">
+                            {r.syncIssues.map(issue => (
+                              <div key={issue.title + issue.source}>
+                                <div className="font-medium">{issue.title}</div>
+                                <div>{issue.reason}</div>
+                                <div>旧数据更新时间（北京时间）　{issue.dataAt
+                                  ? new Date(issue.dataAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })
+                                  : issue.hasData ? "更新时间未知" : "暂无历史数据"}</div>
+                              </div>
+                            ))}
+                          </div>
+                        </TooltipContent>
+                      </Tooltip>
+                    )}
                     {sales?.hotTag && (
                       <Tooltip>
                         <TooltipTrigger className="cursor-default text-xs" aria-label="热销款">

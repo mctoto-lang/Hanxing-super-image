@@ -22,7 +22,11 @@ const PUBLIC_PATHS = [
 ]
 
 function isPublic(pathname: string): boolean {
-  return PUBLIC_PATHS.some((p) => pathname === p || pathname.startsWith(p + "/"))
+  // 文档可匿名读取；机器入口在 Route Handler 内逐次校验企业密钥。
+  return pathname === "/api/open/mcp" ||
+    pathname.startsWith("/api/open/v1/") ||
+    pathname === "/open/docs" || pathname.startsWith("/open/docs/") ||
+    PUBLIC_PATHS.some((p) => pathname === p || pathname.startsWith(p + "/"))
 }
 
 export default auth(async (req) => {

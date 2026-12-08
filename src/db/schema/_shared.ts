@@ -16,6 +16,7 @@ export const MODULE_NAMES = [
   "weartry", // 穿戴图片（服装组图/模特穿戴/AI万戴/AI换色）
   "mockup", // 样机渲染
   "inventory", // 库存管理（生产规划/库存数据；单权限 key，tab 不分级）
+  "open_platform", // 企业对外 API / MCP，默认关闭，由超管逐企业开通
   "video", // 视频生成、视频复刻、营销工具与作品共用的模块权限
   "selection", // 选品工具（占位阶段总开关；子页 coming soon，后续落地再评估子项分级）
   "temu", // TEMU 数据与运营工作台（总开关：入口/刊登模板）

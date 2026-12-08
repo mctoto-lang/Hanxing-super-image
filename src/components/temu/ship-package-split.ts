@@ -1,3 +1,5 @@
+import { OVERSEAS_MIN_SKU_PER_PACKAGE } from "@/lib/temu-api/ship-packages"
+
 /**
  * 定长拆箱（纯函数，自动创建发货 / 自动发货预览 / 单测共用）：
  * 每包件数 per → 前包满装、尾包裹余数（每 SKU 合计 = 发货数；多 SKU 第 i 箱合并为第 i 包）；
@@ -13,6 +15,7 @@ export const MAX_PACKAGES_PER_ORDER = 10
 export function splitPackages(
   deliverNums: Record<number, number>,
   per: number | null,
+  preferOverseasMinimum = false,
 ): PackageSplit[] | null {
   if (per == null || per < 1) return [{ ...deliverNums }]
   let boxCount = 1
@@ -25,13 +28,16 @@ export function splitPackages(
   for (let i = 0; i < boxCount; i++) packages.push({})
   for (const [idStr, n] of Object.entries(deliverNums)) {
     const id = Number(idStr)
+    const count = Math.ceil(n / per)
+    // 给后面的每箱留足最低件数。总量不足时保留原拆法供人工核对，不能超出箱容或少发。
+    const min = preferOverseasMinimum && n >= count * OVERSEAS_MIN_SKU_PER_PACKAGE
+      ? OVERSEAS_MIN_SKU_PER_PACKAGE
+      : 0
     let left = n
-    let i = 0
-    while (left > 0) {
-      const put = Math.min(per, left)
+    for (let i = 0; i < count; i++) {
+      const put = Math.min(per, left - (count - i - 1) * min)
       packages[i]![id] = put
       left -= put
-      i++
     }
   }
   return packages

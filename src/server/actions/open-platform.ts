@@ -1,0 +1,260 @@
+"use server"
+
+import { and, arrayContains, asc, count, desc, eq, gte, inArray, isNotNull, isNull, lt, notInArray, or, sql } from "drizzle-orm"
+import { z } from "zod"
+import { db } from "@/db/client"
+import { openCalls, openConnections, openOperations, openStoreGrants, openTemuAppGrants } from "@/db/schema/open-platform"
+import { temuApps, temuStores } from "@/db/schema/temu"
+import { requireEnterpriseAdmin } from "@/lib/auth/session"
+import { inventoryScopeOptions } from "@/lib/open-platform/catalog"
+import { keyDigest, newConnectionKey } from "@/server/services/open-platform/access"
+import { enabledTemuActions, isTemuAction, temuActionNames, type StoreGrant, type TemuAppGrant } from "@/lib/open-platform/temu-catalog"
+import { applyTemuAppGrantChanges, assertStoreGrantChanges, replaceStoreGrants, StoreGrantError, temuStoreAppJoin } from "@/server/services/open-platform/store-grants"
+
+const nameSchema = z.string().trim().min(1).max(80)
+const grantId = z.uuid().transform(id => id.toLowerCase())
+const stockScopeSchema = z.enum(inventoryScopeOptions.map(option => option.value))
+const scopesSchema = z.array(stockScopeSchema).max(inventoryScopeOptions.length)
+  .refine(scopes => new Set(scopes).size === scopes.length)
+const storesSchema = z.array(z.strictObject({ storeId: grantId, action: z.enum(temuActionNames) })).max(2000)
+  .refine(rows => new Set(rows.map(r => r.storeId + "/" + r.action)).size === rows.length)
+const appsSchema = z.array(z.strictObject({ appId: grantId, action: z.enum(temuActionNames) }))
+  .refine(rows => new Set(rows.map(row => row.appId + "/" + row.action)).size === rows.length)
+const grantSchema = z.strictObject({ name: nameSchema, scopes: scopesSchema, storeGrants: storesSchema.optional(), appGrants: appsSchema.optional() })
+const grantCell = { connectionId: grantId, granted: z.boolean() }
+const grantChangeSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ ...grantCell, kind: z.literal("stock"), scope: stockScopeSchema }),
+  z.strictObject({ ...grantCell, kind: z.literal("temu"), storeId: grantId, action: z.enum(temuActionNames) }),
+  z.strictObject({ ...grantCell, kind: z.literal("temu-app"), appId: grantId.nullable(), action: z.enum(temuActionNames) }),
+])
+export type OpenGrantChange = z.infer<typeof grantChangeSchema>
+
+const grantChangesSchema = z.array(grantChangeSchema).min(1).refine(changes => {
+  const cells = changes.map(change => {
+    if (change.kind === "stock") return [change.connectionId, change.kind, change.scope].join("/")
+    const target = change.kind === "temu" ? change.storeId : change.appId
+    return [change.connectionId, change.kind, target, change.action].join("/")
+  })
+  return new Set(cells).size === cells.length
+})
+const logFiltersSchema = z.object({
+  connectionId: z.uuid().optional(), requestId: z.uuid().optional(), storeId: z.uuid().optional(), operationId: z.uuid().optional(),
+  action: z.string().max(80).optional(), result: z.enum(["ok", "denied", "failed"]).optional(),
+  from: z.iso.datetime().optional(), to: z.iso.datetime().optional(),
+  page: z.number().int().min(1).max(100000).default(1),
+})
+
+async function adminContext() {
+  const ctx = await requireEnterpriseAdmin()
+  if (!ctx.canAccess("open_platform")) throw new Error("需要已开通的开放平台管理权限")
+  return { enterpriseId: ctx.user.enterpriseId!, userId: ctx.user.id, canGrantStock: ctx.canAccess("inventory"), temuActions: enabledTemuActions(ctx.canAccess) }
+}
+
+export async function createOpenConnection(input: unknown) {
+  const ctx = await adminContext()
+  const parsed = grantSchema.safeParse(input)
+  if (!parsed.success) return { ok: false as const, error: "请填写连接名称并选择有效权限" }
+  if (parsed.data.scopes.length && !ctx.canGrantStock) return { ok: false as const, error: "当前账号无库存授权权限" }
+  const key = newConnectionKey()
+  try {
+    const id = await db.transaction(async tx => {
+      const { storeGrants, appGrants, ...connection } = parsed.data
+      const [row] = await tx.insert(openConnections).values({
+        ...connection, keyHash: keyDigest(key), enterpriseId: ctx.enterpriseId, createdBy: ctx.userId,
+      }).returning({ id: openConnections.id })
+      if (storeGrants?.length) await replaceStoreGrants(tx, ctx.enterpriseId, row!.id, storeGrants, ctx.temuActions)
+      if (appGrants?.length) {
+        await applyTemuAppGrantChanges(tx, ctx.enterpriseId,
+          appGrants.map(grant => ({ ...grant, connectionId: row!.id, granted: true })), ctx.temuActions)
+      }
+      return row!.id
+    })
+    return { ok: true as const, id, key }
+  } catch (err) {
+    if (err instanceof StoreGrantError) return { ok: false as const, error: err.message }
+    throw err
+  }
+}
+
+export async function setOpenConnectionScopes(id: string, scopes: unknown, storeGrants?: unknown) {
+  const ctx = await adminContext()
+  const parsed = scopesSchema.safeParse(scopes)
+  const grants = storesSchema.optional().safeParse(storeGrants)
+  if (!z.uuid().safeParse(id).success || !parsed.success || !grants.success) return { ok: false as const, error: "连接或权限无效" }
+  try {
+    return await db.transaction(async tx => {
+      const rows = await tx.update(openConnections).set({ scopes: parsed.data }).where(and(
+        eq(openConnections.id, id), eq(openConnections.enterpriseId, ctx.enterpriseId), isNull(openConnections.revokedAt),
+        !ctx.canGrantStock && parsed.data.length ? arrayContains(openConnections.scopes, parsed.data) : undefined,
+      )).returning({ id: openConnections.id })
+      if (!rows.length) throw new StoreGrantError("连接不可用或当前账号无权授予所选权限")
+      if (grants.data) await replaceStoreGrants(tx, ctx.enterpriseId, id, grants.data, ctx.temuActions)
+      return { ok: true as const }
+    })
+  } catch (err) {
+    if (err instanceof StoreGrantError) return { ok: false as const, error: err.message }
+    throw err
+  }
+}
+
+export async function revokeOpenConnection(id: string) {
+  const { enterpriseId } = await adminContext()
+  if (!z.uuid().safeParse(id).success) return { ok: false as const, error: "连接无效" }
+  const [row] = await db.update(openConnections).set({ revokedAt: new Date() }).where(and(
+    eq(openConnections.id, id), eq(openConnections.enterpriseId, enterpriseId), isNull(openConnections.revokedAt),
+  )).returning({ id: openConnections.id })
+  return row ? { ok: true as const } : { ok: false as const, error: "连接已撤销或不存在" }
+}
+
+export async function updateOpenGrantMatrix(input: unknown) {
+  const ctx = await adminContext()
+  const parsed = grantChangesSchema.safeParse(input)
+  if (!parsed.success) return { ok: false as const, error: "授权项无效或重复" }
+  const inventory = parsed.data.filter(change => change.kind === "stock")
+  const temu = parsed.data.filter(change => change.kind === "temu")
+  const apps = parsed.data.filter(change => change.kind === "temu-app")
+  if (!ctx.canGrantStock && inventory.some(change => change.granted)) {
+    return { ok: false as const, error: "当前账号无库存授权权限" }
+  }
+
+  const { enterpriseId } = ctx
+  try {
+    await db.transaction(async tx => {
+      const ids = [...new Set(parsed.data.map(change => change.connectionId))]
+      const connections = await tx.select({ id: openConnections.id, scopes: openConnections.scopes }).from(openConnections)
+        .where(and(eq(openConnections.enterpriseId, enterpriseId), inArray(openConnections.id, ids), isNull(openConnections.revokedAt)))
+        .orderBy(asc(openConnections.id)).for("update")
+      if (connections.length !== ids.length) throw new StoreGrantError("有连接已撤销或不可用，请刷新后重试")
+      await assertStoreGrantChanges(tx, enterpriseId, temu, ctx.temuActions)
+
+      // Apply cell changes to the locked current values so concurrent edits to other cells survive.
+      const scopesById = new Map(connections.map(connection => [connection.id, new Set(connection.scopes)]))
+      for (const change of inventory) {
+        const scopes = scopesById.get(change.connectionId)!
+        if (change.granted) scopes.add(change.scope)
+        else scopes.delete(change.scope)
+      }
+      for (const id of new Set(inventory.map(change => change.connectionId))) {
+        await tx.update(openConnections).set({ scopes: [...scopesById.get(id)!] })
+          .where(and(eq(openConnections.enterpriseId, enterpriseId), eq(openConnections.id, id)))
+      }
+
+      const removed = temu.filter(change => !change.granted)
+      if (removed.length) {
+        await tx.delete(openStoreGrants).where(and(eq(openStoreGrants.enterpriseId, enterpriseId),
+          or(...removed.map(change => and(eq(openStoreGrants.connectionId, change.connectionId),
+            eq(openStoreGrants.storeId, change.storeId), eq(openStoreGrants.action, change.action))))))
+      }
+      const added = temu.filter(change => change.granted)
+      if (added.length) {
+        await tx.insert(openStoreGrants).values(added.map(({ connectionId, storeId, action }) => ({
+          enterpriseId, connectionId, storeId, action,
+        }))).onConflictDoNothing()
+      }
+      await applyTemuAppGrantChanges(tx, enterpriseId, apps, ctx.temuActions)
+    })
+  } catch (err) {
+    if (err instanceof StoreGrantError) return { ok: false as const, error: err.message }
+    throw err
+  }
+  return { ok: true as const }
+}
+
+export async function listOpenConnections() {
+  const { enterpriseId } = await adminContext()
+  const connections = db.select({ id: openConnections.id, name: openConnections.name, scopes: openConnections.scopes,
+    createdAt: openConnections.createdAt, revokedAt: openConnections.revokedAt })
+    .from(openConnections).where(eq(openConnections.enterpriseId, enterpriseId))
+    .orderBy(desc(openConnections.createdAt), desc(openConnections.id))
+  const storeGrants = db.select({ connectionId: openStoreGrants.connectionId, storeId: openStoreGrants.storeId,
+    action: openStoreGrants.action, appId: temuApps.id }).from(openStoreGrants)
+    .innerJoin(temuStores, and(eq(temuStores.id, openStoreGrants.storeId), eq(temuStores.enterpriseId, openStoreGrants.enterpriseId)))
+    .leftJoin(temuApps, temuStoreAppJoin).where(eq(openStoreGrants.enterpriseId, enterpriseId))
+  const [rows, grants, appGrants] = await Promise.all([
+    connections, storeGrants, db.select().from(openTemuAppGrants).where(eq(openTemuAppGrants.enterpriseId, enterpriseId)),
+  ])
+  type LegacyAppGrant = { appId: string | null; action: TemuAppGrant["action"]; storeCount: number }
+  const storesByConnection = new Map<string, StoreGrant[]>()
+  const legacyByConnection = new Map<string, Map<string, LegacyAppGrant>>()
+  const appsByConnection = new Map<string, TemuAppGrant[]>()
+  for (const g of grants) {
+    if (!isTemuAction(g.action)) continue
+    const list = storesByConnection.get(g.connectionId) ?? []
+    list.push({ storeId: g.storeId, action: g.action })
+    storesByConnection.set(g.connectionId, list)
+
+    const legacy = legacyByConnection.get(g.connectionId) ?? new Map<string, LegacyAppGrant>()
+    const key = (g.appId ?? "") + "/" + g.action
+    const summary = legacy.get(key) ?? { appId: g.appId, action: g.action, storeCount: 0 }
+    summary.storeCount++
+    legacy.set(key, summary)
+    legacyByConnection.set(g.connectionId, legacy)
+  }
+  for (const g of appGrants) {
+    if (!isTemuAction(g.action)) continue
+    const list = appsByConnection.get(g.connectionId) ?? []
+    list.push({ appId: g.appId, action: g.action })
+    appsByConnection.set(g.connectionId, list)
+  }
+  return rows.map(row => ({ ...row, storeGrants: storesByConnection.get(row.id) ?? [],
+    appGrants: appsByConnection.get(row.id) ?? [], legacyAppGrants: [...(legacyByConnection.get(row.id)?.values() ?? [])] }))
+}
+
+export async function listOpenTemuAppOptions() {
+  const ctx = await adminContext()
+  const grantedApps = db.select({ id: openTemuAppGrants.appId }).from(openTemuAppGrants)
+    .where(eq(openTemuAppGrants.enterpriseId, ctx.enterpriseId))
+  const legacyApps = db.select({ id: temuStores.appId }).from(openStoreGrants)
+    .innerJoin(temuStores, and(eq(temuStores.id, openStoreGrants.storeId), eq(temuStores.enterpriseId, openStoreGrants.enterpriseId)))
+    .where(and(eq(openStoreGrants.enterpriseId, ctx.enterpriseId), eq(temuStores.isDemo, false)))
+  const apps = await db.select({ id: temuApps.id, name: temuApps.name, enabled: temuApps.enabled, storeCount: count(temuStores.id) })
+    .from(temuApps).leftJoin(temuStores, and(temuStoreAppJoin, eq(temuStores.enabled, true)))
+    .where(and(eq(temuApps.enterpriseId, ctx.enterpriseId), ctx.temuActions.length ? undefined
+      : or(inArray(temuApps.id, grantedApps), inArray(temuApps.id, legacyApps))))
+    .groupBy(temuApps.id).orderBy(asc(temuApps.sortOrder), asc(temuApps.createdAt), asc(temuApps.id))
+  return { apps, actions: ctx.temuActions }
+}
+
+export async function listOpenStoreOptions() {
+  const ctx = await adminContext()
+  const granted = db.select({ id: openStoreGrants.storeId }).from(openStoreGrants)
+    .where(eq(openStoreGrants.enterpriseId, ctx.enterpriseId))
+  const called = db.select({ id: openCalls.storeId }).from(openCalls)
+    .where(and(eq(openCalls.enterpriseId, ctx.enterpriseId), isNotNull(openCalls.storeId)))
+  const stores = await db.select({ id: temuStores.id, name: temuStores.name, enabled: temuStores.enabled })
+    .from(temuStores).where(and(eq(temuStores.enterpriseId, ctx.enterpriseId),
+      ctx.temuActions.length ? undefined : or(inArray(temuStores.id, granted), inArray(temuStores.id, called))))
+    .orderBy(asc(temuStores.name), asc(temuStores.id))
+  return { stores, actions: ctx.temuActions }
+}
+
+export async function listOpenCalls(input: unknown) {
+  const { enterpriseId } = await adminContext()
+  const filters = logFiltersSchema.parse(input)
+  const denied = [401, 403, 429]
+  const rows = await db.select({
+    requestId: openCalls.requestId, name: openConnections.name, action: openCalls.action,
+    transport: openCalls.transport, target: openCalls.target, status: openCalls.status,
+    errorCode: openCalls.errorCode, operationId: openCalls.operationId, storeId: openCalls.storeId, storeName: temuStores.name, createdAt: openCalls.createdAt,
+    operationState: openOperations.state, operationReceipt: openOperations.receipt, operationError: openOperations.error,
+  }).from(openCalls).innerJoin(openConnections, and(eq(openConnections.id, openCalls.connectionId),
+    eq(openConnections.enterpriseId, openCalls.enterpriseId)))
+    .leftJoin(temuStores, and(eq(temuStores.id, openCalls.storeId), eq(temuStores.enterpriseId, openCalls.enterpriseId)))
+    .leftJoin(openOperations, and(eq(openOperations.enterpriseId, openCalls.enterpriseId), eq(openOperations.connectionId, openCalls.connectionId),
+      sql`${openOperations.storeId} is not distinct from ${openCalls.storeId}`,
+      eq(openOperations.operationId, openCalls.operationId), or(eq(openOperations.action, openCalls.action), eq(openCalls.action, "operations_get_receipt"))))
+    .where(and(
+    eq(openCalls.enterpriseId, enterpriseId),
+    filters.connectionId ? eq(openCalls.connectionId, filters.connectionId) : undefined,
+    filters.requestId ? eq(openCalls.requestId, filters.requestId) : undefined,
+    filters.storeId ? eq(openCalls.storeId, filters.storeId) : undefined,
+    filters.operationId ? eq(openCalls.operationId, filters.operationId) : undefined,
+    filters.action ? eq(openCalls.action, filters.action) : undefined,
+    filters.result === "ok" ? lt(openCalls.status, 400) : undefined,
+    filters.result === "denied" ? inArray(openCalls.status, denied) : undefined,
+    filters.result === "failed" ? and(gte(openCalls.status, 400), notInArray(openCalls.status, denied)) : undefined,
+    filters.from ? gte(openCalls.createdAt, new Date(filters.from)) : undefined,
+    filters.to ? lt(openCalls.createdAt, new Date(filters.to)) : undefined,
+  )).orderBy(desc(openCalls.createdAt), desc(openCalls.requestId)).offset((filters.page - 1) * 30).limit(31)
+  return { rows: rows.slice(0, 30), hasMore: rows.length > 30 }
+}
