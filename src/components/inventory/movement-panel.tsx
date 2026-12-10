@@ -1,5 +1,6 @@
 "use client"
 
+import { TruncateTooltip } from "@/components/ui/truncate-tooltip"
 import * as React from "react"
 import { toast } from "sonner"
 import type { DateRange } from "react-day-picker"
@@ -124,9 +125,7 @@ export function MovementPanel({ canSyncTemu }: { canSyncTemu: boolean }) {
         header: "款名",
         sortingFn: "text",
         cell: ({ row }) => (
-          <span className="block max-w-44 truncate" title={row.original.name}>
-            {row.original.name}
-          </span>
+          <TruncateTooltip as="span" text={row.original.name} className="block max-w-44 truncate" />
         ),
       },
       {
@@ -225,7 +224,7 @@ export function MovementPanel({ canSyncTemu }: { canSyncTemu: boolean }) {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {viewSelect}
-            <HistoryDateRangePicker value={range} onChange={setRange} size="sm" className="h-8" />
+            <HistoryDateRangePicker required value={range} onChange={setRange} size="sm" className="h-8" />
             <Button size="sm" className="h-8" onClick={() => setMovementTarget({})}>
               <ArrowLeftRight className="size-3.5" /> 库存变动
             </Button>

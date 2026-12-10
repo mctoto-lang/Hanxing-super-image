@@ -1,5 +1,7 @@
 "use client"
 
+import { DisclosureSummary } from "@/components/ui/disclosure-summary"
+import { Checkbox } from "@/components/ui/checkbox"
 import Link from "next/link"
 import { useState, useTransition } from "react"
 import { useRouter } from "next/navigation"
@@ -11,7 +13,10 @@ import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { cn } from "@/lib/utils"
 import { inventoryScopeOptions, platformPaths, stdioClientConfig } from "@/lib/open-platform/catalog"
-import { createOpenConnection, revokeOpenConnection, type listOpenConnections, type listOpenTemuAppOptions } from "@/server/actions/open-platform"
+import {
+  createOpenConnection, deleteOpenConnection, revealOpenConnectionKey, rotateOpenConnectionKey,
+  setOpenConnectionEnabled, type listOpenConnections, type listOpenTemuAppOptions,
+} from "@/server/actions/open-platform"
 import { temuActions, type TemuAppGrant } from "@/lib/open-platform/temu-catalog"
 
 type Connection = Awaited<ReturnType<typeof listOpenConnections>>[number]
@@ -67,6 +72,7 @@ export function CreateOpenConnection({ canGrantStock, options, empty }: { canGra
     setSecret("")
     setEndpoint("")
     setOpen(false)
+    if (secret || endpoint) router.refresh()
   }
 
   function create() {
@@ -76,7 +82,6 @@ export function CreateOpenConnection({ canGrantStock, options, empty }: { canGra
         const result = await createOpenConnection({ name, scopes, appGrants: grants })
         if (!result.ok) { setIssue(result.error); return }
         setSecret(result.key)
-        router.refresh()
       } catch {
         setIssue("签发失败，请刷新后核对连接。")
       }
@@ -90,18 +95,18 @@ export function CreateOpenConnection({ canGrantStock, options, empty }: { canGra
       <p className="text-sm text-muted-foreground">签发密钥时可选择主仓或 TEMU 自研应用的权限。</p>
       <Button onClick={show}><Plus />创建首个连接</Button>
     </div> : <Button type="button" variant="outline" size="sm" onClick={show} className="min-h-10 sm:min-h-8"><Plus />创建连接</Button>}
-    <Dialog open={open} onOpenChange={next => { if (!next && !pending && !secret) close() }}>
-      <DialogContent showCloseButton={!pending && !secret} className="max-h-[85dvh] overflow-y-auto sm:max-w-lg">
+    <Dialog open={open} onOpenChange={next => { if (!next && !pending) close() }}>
+      <DialogContent showCloseButton={!pending} className="max-h-[85dvh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{endpoint ? "接入配置" : secret ? "保存企业密钥" : "创建连接"}</DialogTitle>
-          <DialogDescription>{endpoint ? name : secret ? "密钥仅展示这一次。请先保存到客户端的凭证设置。" : "为连接命名，并选择允许执行的动作。也可在授权管理中调整。"}</DialogDescription>
+          <DialogDescription>{endpoint ? name : secret ? "请在客户端的凭证设置中使用此密钥。也可在连接详情中再次查看。" : "为连接命名，并选择允许执行的动作。也可在授权管理中调整。"}</DialogDescription>
         </DialogHeader>
         {endpoint ? <ConnectionConfig endpoint={endpoint} /> : secret ? <div role="status" className="space-y-4">
           <code className="block select-all rounded-lg border bg-muted p-3 text-sm break-all">{secret}</code>
           <div className="flex flex-wrap gap-2">
             <Button variant="outline" onClick={() => copyText(secret)}><Copy />复制密钥</Button>
-            <Button onClick={() => { setSecret(""); setEndpoint(new URL(platformPaths.mcp, window.location.origin).href) }}>已保存，查看接入配置</Button>
-            <Button variant="ghost" onClick={close}>已保存，关闭</Button>
+            <Button onClick={() => { setSecret(""); setEndpoint(new URL(platformPaths.mcp, window.location.origin).href) }}>查看接入配置</Button>
+            <Button variant="ghost" onClick={close}>关闭</Button>
           </div>
         </div> : <form className="space-y-4" onSubmit={event => { event.preventDefault(); create() }}>
           <label className="grid gap-1.5 text-sm font-medium">连接名称
@@ -110,9 +115,8 @@ export function CreateOpenConnection({ canGrantStock, options, empty }: { canGra
           {canGrantStock && <fieldset className="space-y-2 rounded-lg border p-3">
             <legend className="px-1 text-sm font-medium">企业主仓 · 整仓授权</legend>
             {inventoryScopeOptions.map(option => <label key={option.value} className="flex min-h-8 items-center gap-2 text-sm">
-              <input type="checkbox" checked={scopes.includes(option.value)} className="size-4 accent-primary"
-                onChange={event => {
-                  const checked = event.target.checked
+              <Checkbox checked={scopes.includes(option.value)}
+                onCheckedChange={checked => {
                   setScopes(previous => checked ? [...previous, option.value] : previous.filter(scope => scope !== option.value))
                 }} />
               {option.label}
@@ -133,9 +137,8 @@ export function CreateOpenConnection({ canGrantStock, options, empty }: { canGra
             <div className="grid gap-1 sm:grid-cols-2">{options.actions.map(action => {
               const checked = grants.some(grant => grant.appId === appId && grant.action === action)
               return <label key={action} className="flex min-h-8 items-center gap-2 text-sm">
-                <input type="checkbox" className="size-4 shrink-0 accent-primary" checked={checked}
-                  onChange={event => {
-                    const granted = event.target.checked
+                <Checkbox checked={checked}
+                  onCheckedChange={granted => {
                     setGrants(current => granted ? [...current, { appId, action }]
                       : current.filter(grant => grant.appId !== appId || grant.action !== action))
                   }} />
@@ -158,36 +161,143 @@ function permissionLabel(row: Connection) {
     .filter(Boolean).join(" · ") || "仅查看连接授权"
 }
 
-export function Connections({ rows, options, canGrantStock, focusedId }: { rows: Connection[]; options: AppOptions; canGrantStock: boolean; focusedId?: string }) {
+const keyChanges = {
+  rotate: {
+    label: "更新密钥",
+    description: "更新成功后旧密钥立即失效。请在客户端换用新密钥。",
+    submit: rotateOpenConnectionKey,
+  },
+  enable: {
+    label: "启用密钥",
+    description: "启用后，客户端可使用当前密钥调用此连接。",
+    submit: (id: string) => setOpenConnectionEnabled(id, true),
+  },
+  disable: {
+    label: "停用密钥",
+    description: "停用将阻止新调用。重新启用后可继续使用当前密钥。",
+    submit: (id: string) => setOpenConnectionEnabled(id, false),
+  },
+  remove: {
+    label: "删除连接",
+    description: "删除后密钥立即失效，连接会从管理列表移除。历史调用和操作回执仍可查询。",
+    submit: deleteOpenConnection,
+  },
+}
+
+type ConnectionPanel = "config" | "reveal" | "rotated" | keyof typeof keyChanges
+type KeyResult = { ok: true; key?: string } | { ok: false; error: string }
+
+function ConnectionActions({ connection, onDeleted }: { connection: Connection; onDeleted: () => void }) {
   const router = useRouter()
-  const [selectedId, setSelectedId] = useState(focusedId)
-  const selected = rows.find(row => row.id === selectedId) ?? rows[0]
-  const [showDetail, setShowDetail] = useState(() => rows.some(row => row.id === focusedId))
-  const [panel, setPanel] = useState<"config" | "revoke" | null>(null)
+  const [panel, setPanel] = useState<ConnectionPanel | null>(null)
+  const [secret, setSecret] = useState("")
   const [endpoint, setEndpoint] = useState("")
   const [issue, setIssue] = useState("")
   const [pending, start] = useTransition()
+  const viewingKey = panel === "reveal" || panel === "rotated"
+  const change = panel && panel !== "config" && panel !== "reveal" && panel !== "rotated" ? keyChanges[panel] : null
+
+  function show(next: ConnectionPanel | null) {
+    setIssue("")
+    setSecret("")
+    setPanel(next)
+    if (!next && panel === "rotated") router.refresh()
+  }
+
+  function submit(request: () => Promise<KeyResult>, failure: string, onSuccess?: () => void) {
+    setIssue("")
+    start(async () => {
+      try {
+        const result = await request()
+        if (!result.ok) { setIssue(result.error); return }
+        if (result.key) {
+          setSecret(result.key)
+          setPanel(panel === "rotate" ? "rotated" : "reveal")
+        } else {
+          show(null)
+          onSuccess?.()
+        }
+      } catch {
+        setIssue(failure)
+      }
+    })
+  }
+
+  return <>
+    <div className="flex flex-wrap items-center gap-2">
+      {!connection.revokedAt && <>
+        <Button size="sm" variant="outline" onClick={() => {
+          setEndpoint(new URL(platformPaths.mcp, window.location.origin).href)
+          show("config")
+        }}><Terminal />接入配置</Button>
+        <Link href={platformPaths.admin + "?connectionId=" + connection.id} className={buttonVariants({ variant: "outline", size: "sm" })}>调整权限</Link>
+      </>}
+      <Link href={platformPaths.admin + "?tab=calls&connectionId=" + connection.id} className="inline-flex items-center gap-1 text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">
+        查看调用记录<ArrowUpRight className="size-3.5" aria-hidden="true" />
+      </Link>
+    </div>
+    <div className="space-y-2 border-t pt-3">
+      <div className="flex flex-wrap items-center gap-2">
+        {!connection.revokedAt && <>
+          <Button size="sm" variant="outline" disabled={!connection.canManageKey || !connection.canRevealKey} onClick={() => {
+            show("reveal")
+            submit(() => revealOpenConnectionKey(connection.id), "无法查看密钥，请稍后重试。")
+          }}><KeyRound />查看密钥</Button>
+          <Button size="sm" variant="outline" disabled={!connection.canManageKey} onClick={() => show("rotate")}>更新密钥</Button>
+          <Button size="sm" variant="outline" disabled={!!connection.disabledAt && !connection.canManageKey}
+            onClick={() => show(connection.disabledAt ? "enable" : "disable")}>
+            {connection.disabledAt ? "启用密钥" : "停用密钥"}
+          </Button>
+        </>}
+        <Button size="sm" variant="ghost" className="text-destructive" onClick={() => show("remove")}>删除连接</Button>
+      </div>
+      {!connection.revokedAt && (!connection.canManageKey
+        ? <p className="text-xs text-muted-foreground">查看、更新和启用密钥需要具备该连接的全部业务权限。</p>
+        : !connection.canRevealKey && <p className="text-xs text-muted-foreground">原密钥更新后即可重复查看。</p>)}
+    </div>
+    <Dialog open={panel !== null} onOpenChange={open => { if (!open && !pending) show(null) }}>
+      <DialogContent showCloseButton={!pending} className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{change?.label ?? (panel === "config" ? "接入配置" : "企业密钥")}</DialogTitle>
+          <DialogDescription>{connection.name}</DialogDescription>
+        </DialogHeader>
+        {panel === "config" && <ConnectionConfig endpoint={endpoint} />}
+        {viewingKey && (secret ? <>
+          <code className="block select-all rounded-lg border bg-muted p-3 text-sm break-all">{secret}</code>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => show(null)}>关闭</Button>
+            <Button onClick={() => copyText(secret)}><Copy />复制密钥</Button>
+          </div>
+        </> : pending && <p role="status" className="text-sm text-muted-foreground">正在读取密钥…</p>)}
+        {change && <>
+          <p className="text-sm">{change.description}</p>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" disabled={pending} onClick={() => show(null)}>取消</Button>
+            <Button variant={panel === "remove" ? "destructive" : "default"} disabled={pending}
+              onClick={() => submit(() => change.submit(connection.id), change.label + "失败，请刷新后重试。", () => {
+                if (panel === "remove") onDeleted()
+                router.refresh()
+              })}>
+              {pending ? "处理中…" : "确认" + change.label}
+            </Button>
+          </div>
+        </>}
+        {issue && <p role="alert" className="text-sm text-destructive">{issue}</p>}
+      </DialogContent>
+    </Dialog>
+  </>
+}
+
+export function Connections({ rows, options, canGrantStock, focusedId }: { rows: Connection[]; options: AppOptions; canGrantStock: boolean; focusedId?: string }) {
+  const [selectedId, setSelectedId] = useState(focusedId)
+  const selected = rows.find(row => row.id === selectedId) ?? rows[0]
+  const [showDetail, setShowDetail] = useState(() => rows.some(row => row.id === focusedId))
   const temuPermissions = selected ? [...options.apps, { id: null, name: "未关联应用的旧授权", enabled: true }].flatMap(app => {
     const actions = selected.appGrants.filter(grant => grant.appId === app.id).map(grant => temuActions[grant.action].title)
     const legacy = selected.legacyAppGrants.filter(grant => grant.appId === app.id)
       .map(grant => `${temuActions[grant.action].title}（${grant.storeCount} 家）`)
     return actions.length || legacy.length ? [{ ...app, actions, legacy }] : []
   }) : []
-
-  function revoke() {
-    if (!selected) return
-    setIssue("")
-    start(async () => {
-      try {
-        const result = await revokeOpenConnection(selected.id)
-        if (!result.ok) { setIssue(result.error); return }
-        setPanel(null)
-        router.refresh()
-      } catch {
-        setIssue("撤销失败，请刷新后核对连接。")
-      }
-    })
-  }
 
   return <section className="space-y-4" aria-labelledby="connection-heading">
     <header className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3">
@@ -206,8 +316,8 @@ export function Connections({ rows, options, canGrantStock, focusedId }: { rows:
             <td className="px-3 py-3"><button type="button" aria-pressed={row.id === selected.id} onClick={() => { setSelectedId(row.id); setShowDetail(true) }}
               className="break-all text-left font-medium underline-offset-4 hover:underline">{row.name}</button></td>
             <td className="px-2 py-3 text-xs text-muted-foreground">{permissionLabel(row)}</td>
-            <td className="py-3 text-xs"><span className={cn("rounded px-1.5 py-1", row.revokedAt ? "bg-muted text-muted-foreground" : "bg-emerald-100 text-emerald-900 dark:bg-emerald-950 dark:text-emerald-200")}>
-              {row.revokedAt ? "已撤销" : "有效"}
+            <td className="py-3 text-xs"><span className={cn("rounded px-1.5 py-1", row.revokedAt || row.disabledAt ? "bg-muted text-muted-foreground" : "bg-emerald-100 text-emerald-900 dark:bg-emerald-950 dark:text-emerald-200")}>
+              {row.revokedAt ? "已撤销" : row.disabledAt ? "已停用" : "有效"}
             </span></td>
           </tr>)}</tbody>
         </table>
@@ -221,43 +331,18 @@ export function Connections({ rows, options, canGrantStock, focusedId }: { rows:
           {selected.revokedAt && <><dt className="text-muted-foreground">撤销日期</dt><dd>{new Date(selected.revokedAt).toLocaleDateString("zh-CN", { timeZone: "Asia/Shanghai" })}</dd></>}
         </dl>
         {temuPermissions.length > 0 && <details className="text-sm">
-          <summary className="cursor-pointer font-medium">TEMU 应用授权</summary>
+          <DisclosureSummary className="font-medium">TEMU 应用授权</DisclosureSummary>
           <dl className="mt-2 space-y-2">{temuPermissions.map(app => <div key={app.id ?? "legacy"}>
             <dt className="font-medium">{app.name}{app.enabled ? "" : "（已停用）"}</dt>
             {app.actions.length > 0 && <dd className="text-xs leading-5 text-muted-foreground">{app.actions.join("、")}</dd>}
             {app.legacy.length > 0 && <dd className="text-xs leading-5 text-muted-foreground">{app.id ? "旧店铺授权 · " : ""}{app.legacy.join("、")}</dd>}
           </div>)}</dl>
         </details>}
-        <div className="flex flex-wrap items-center gap-2">
-          {!selected.revokedAt && <Button size="sm" variant="outline" onClick={() => {
-            setEndpoint(new URL(platformPaths.mcp, window.location.origin).href)
-            setPanel("config")
-          }}><Terminal />接入配置</Button>}
-          {!selected.revokedAt && <Link href={platformPaths.admin + "?connectionId=" + selected.id} className={buttonVariants({ variant: "outline", size: "sm" })}>调整权限</Link>}
-          <Link href={platformPaths.admin + "?tab=calls&connectionId=" + selected.id} className="inline-flex items-center gap-1 text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">
-            查看调用记录<ArrowUpRight className="size-3.5" aria-hidden="true" />
-          </Link>
-        </div>
-        {!selected.revokedAt && <div className="border-t pt-3">
-          <Button size="sm" variant="ghost" className="text-destructive" onClick={() => { setIssue(""); setPanel("revoke") }}>撤销密钥</Button>
-        </div>}
+        <ConnectionActions key={selected.id} connection={selected} onDeleted={() => {
+          setSelectedId(undefined)
+          setShowDetail(false)
+        }} />
       </aside>
     </div>}
-    <Dialog open={panel !== null} onOpenChange={open => { if (!open && !pending) setPanel(null) }}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>{panel === "revoke" ? "撤销密钥" : "接入配置"}</DialogTitle>
-          <DialogDescription>{selected?.name}</DialogDescription>
-        </DialogHeader>
-        {panel === "config" ? <ConnectionConfig endpoint={endpoint} /> : <>
-          <p className="text-sm">撤销后，「{selected?.name}」的后续请求将立即被拒绝。历史调用记录可继续查询。</p>
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" disabled={pending} onClick={() => setPanel(null)}>取消</Button>
-            <Button variant="destructive" disabled={pending} onClick={revoke}>{pending ? "正在撤销…" : "确认撤销"}</Button>
-          </div>
-        </>}
-        {issue && <p role="alert" className="text-sm text-destructive">{issue}</p>}
-      </DialogContent>
-    </Dialog>
   </section>
 }

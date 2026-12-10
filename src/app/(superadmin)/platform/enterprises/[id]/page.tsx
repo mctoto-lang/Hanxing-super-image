@@ -1,3 +1,5 @@
+import { DateField } from "@/components/shared/date-field"
+import { SelectField } from "@/components/ui/select"
 import Link from "next/link"
 import { notFound } from "next/navigation"
 import { z } from "zod"
@@ -419,14 +421,12 @@ export default async function EnterpriseDetailPage({
             <input type="hidden" name="tab" value="usage" /><input type="hidden" name="view" value="ledger" />
             {userId && <input type="hidden" name="userId" value={userId} />}
             <Input aria-label="成员关键词" className="w-40" name="q" defaultValue={filters.q} placeholder="成员昵称或账号" />
-            <select aria-label="流水类型" name="type" defaultValue={type} className="h-8 rounded border bg-background px-2 text-sm">
-              <option value="">全部类型</option>{Object.entries(TX_TYPE_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-            </select>
-            <select aria-label="流水模块" name="module" defaultValue={moduleFilter} className="h-8 rounded border bg-background px-2 text-sm">
-              <option value="">全部模块</option>{CREDIT_MODULE_OPTIONS.map((k) => <option key={k} value={k}>{MODULE_LABELS[k]}</option>)}
-            </select>
-            <Input aria-label="开始日期" className="w-auto" type="date" name="from" defaultValue={from} />
-            <Input aria-label="结束日期" className="w-auto" type="date" name="to" defaultValue={to} />
+            <SelectField label="流水类型" name="type" defaultValue={type}
+              items={[{ value: "", label: "全部类型" }, ...Object.entries(TX_TYPE_LABELS).map(([value, label]) => ({ value, label }))]} />
+            <SelectField label="流水模块" name="module" defaultValue={moduleFilter}
+              items={[{ value: "", label: "全部模块" }, ...CREDIT_MODULE_OPTIONS.map(value => ({ value, label: MODULE_LABELS[value] }))]} />
+            <DateField key={"from-" + from} aria-label="开始日期" className="w-auto" name="from" defaultValue={from} />
+            <DateField key={"to-" + to} aria-label="结束日期" className="w-auto" name="to" defaultValue={to} />
             <Button variant="outline" type="submit">筛选</Button>
           </form>
           <Table>

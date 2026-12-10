@@ -43,6 +43,7 @@ import {
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
+  TooltipHint,
 } from "@/components/ui/tooltip"
 import { ImageGalleryDialog } from "@/components/workspace/image-gallery-dialog"
 import { cn, generationDurationMs, toImageSrc } from "@/lib/utils"
@@ -1250,13 +1251,15 @@ export const FlipCard = memo(function FlipCard({
                       </Button>
                     )}
                     <DropdownMenu>
-                      <DropdownMenuTrigger
-                        className="inline-flex size-8 items-center justify-center rounded-md border border-border/60 bg-card/80 text-muted-foreground shadow-sm transition-colors hover:bg-accent hover:text-foreground"
-                        title="更多操作"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <MoreHorizontal className="size-4" />
-                      </DropdownMenuTrigger>
+                      <TooltipHint text="更多操作">
+                        <DropdownMenuTrigger
+                          className="inline-flex size-8 items-center justify-center rounded-md border border-border/60 bg-card/80 text-muted-foreground shadow-sm transition-colors hover:bg-accent hover:text-foreground"
+                          aria-label="更多操作"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <MoreHorizontal className="size-4" />
+                        </DropdownMenuTrigger>
+                      </TooltipHint>
                       <DropdownMenuContent
                         side="top"
                         align="end"

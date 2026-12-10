@@ -1,5 +1,6 @@
 "use client"
 
+import { TruncateTooltip } from "@/components/ui/truncate-tooltip"
 import * as React from "react"
 import { DashRing } from "@/components/ui/dash-ring"
 import { toast } from "sonner"
@@ -31,7 +32,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { Tooltip, TooltipContent, TooltipTrigger, TooltipHint } from "@/components/ui/tooltip"
 import { ZoomableImage } from "@/components/ui/zoomable-image"
 import { ConfirmDialog } from "@/components/shared/confirm-dialog"
 import { ExcelExportButton } from "./excel-export-button"
@@ -177,9 +178,11 @@ export function ProductionPanel() {
                 const r = row.original
                 if (r.remainQty <= 0) {
                   return (
-                    <span className="flex justify-center" title="已入满，无剩余待入">
-                      <Checkbox checked={false} disabled />
-                    </span>
+                    <TooltipHint text="已入满，无剩余待入" focusable>
+                      <span className="flex justify-center">
+                        <Checkbox checked={false} disabled />
+                      </span>
+                    </TooltipHint>
                   )
                 }
                 return (
@@ -219,9 +222,7 @@ export function ProductionPanel() {
               )}
               <div className="min-w-0">
                 <div className="font-normal">{r.productCode}</div>
-                <div className="max-w-40 truncate text-muted-foreground" title={r.productName}>
-                  {r.productName}
-                </div>
+                <TruncateTooltip as="div" text={r.productName} className="max-w-40 truncate text-muted-foreground" />
               </div>
             </div>
           )
@@ -232,9 +233,11 @@ export function ProductionPanel() {
         header: "工厂",
         accessorFn: (r) => r.factoryCode,
         cell: ({ row }) => (
-          <span title={row.original.factoryName} className="whitespace-nowrap">
-            {row.original.factoryCode}
-          </span>
+          <TooltipHint text={row.original.factoryName} focusable>
+            <span className="whitespace-nowrap">
+              {row.original.factoryCode}
+            </span>
+          </TooltipHint>
         ),
       },
       {
@@ -317,8 +320,11 @@ export function ProductionPanel() {
               {items.map(([label, on, Icon]) => (
                 <Tooltip key={label}>
                   <TooltipTrigger
+                    tabIndex={0}
                     render={
                       <span
+                        role="img"
+                        aria-label={`${label}（${on ? "已选" : "未选"}）`}
                         className={cn(
                           "inline-flex cursor-default",
                           on ? "text-foreground" : "text-muted-foreground opacity-50",
@@ -384,6 +390,7 @@ export function ProductionPanel() {
                               variant="ghost"
                               size="sm"
                               className="size-8 p-0 data-[state=open]:bg-muted"
+                              aria-label={`更多操作 ${r.productCode}`}
                             />
                           }
                         />
@@ -474,6 +481,7 @@ export function ProductionPanel() {
               value={q}
               onChange={(e) => setQ(e.target.value)}
               placeholder="搜货号/款名"
+              aria-label="搜索货号或款名"
               className="h-8 w-[150px] lg:w-[250px]"
             />
             <FacetedFilter

@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { Power } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -39,14 +40,16 @@ export function PlanToggleButton({
   }
 
   return (
-    <Button
-      variant="ghost"
-      size="icon-sm"
-      title={isActive ? "停用" : "启用"}
-      disabled={pending}
-      onClick={handleToggle}
-    >
-      <Power className={isActive ? "size-4 text-muted-foreground" : "size-4 text-primary"} />
-    </Button>
+    <TooltipHint text={isActive ? "停用" : "启用"} disabledTarget={pending}>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        aria-label={isActive ? "停用" : "启用"}
+        disabled={pending}
+        onClick={handleToggle}
+      >
+        <Power className={isActive ? "size-4 text-muted-foreground" : "size-4 text-primary"} />
+      </Button>
+    </TooltipHint>
   )
 }

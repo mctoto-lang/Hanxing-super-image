@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { Crosshair, Star } from "lucide-react"
 import type { SelectionPoolItem } from "@/lib/selection/pool-types"
@@ -78,26 +79,27 @@ export function CardActions({
   return (
     <div className="flex shrink-0 items-center gap-1">
       {monitorState && onToggleMonitor ? (
-        <button
-          type="button"
-          aria-label={resultMonitorLabels[monitorState].label}
-          title={monitorState === "add" ? resultMonitorLabels.add.hint : resultMonitorLabels[monitorState].label}
-          aria-disabled={monitorDisabled}
-          aria-busy={monitorPending}
-          className={cn(
-            "rounded-md p-1.5 backdrop-blur-md transition-all",
-            monitored
-              ? "bg-sky-500/85 text-white"
-              : "bg-black/40 text-white opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100",
-            monitorPending && "cursor-wait",
-          )}
-          onClick={(event) => {
-            event.stopPropagation()
-            if (!monitorDisabled) onToggleMonitor(item)
-          }}
-        >
-          <Crosshair className="size-3.5" />
-        </button>
+        <TooltipHint text={monitorState === "add" ? resultMonitorLabels.add.hint : resultMonitorLabels[monitorState].label}>
+          <button
+            type="button"
+            aria-label={resultMonitorLabels[monitorState].label}
+            aria-disabled={monitorDisabled}
+            aria-busy={monitorPending}
+            className={cn(
+              "rounded-md p-1.5 backdrop-blur-md transition-all",
+              monitored
+                ? "bg-sky-500/85 text-white"
+                : "bg-black/40 text-white opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100",
+              monitorPending && "cursor-wait",
+            )}
+            onClick={(event) => {
+              event.stopPropagation()
+              if (!monitorDisabled) onToggleMonitor(item)
+            }}
+          >
+            <Crosshair className="size-3.5" />
+          </button>
+        </TooltipHint>
       ) : null}
       {onToggleBookmark ? (
         <button

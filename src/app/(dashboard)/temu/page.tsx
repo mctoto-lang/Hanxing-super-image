@@ -164,8 +164,36 @@ export default async function TemuPage({
     if (validApp) p.set("app", validApp)
     return `/temu?${p.toString()}`
   }
+  const tabs = visibleTabs.map((t) => ({
+    value: t.value,
+    label: t.label,
+    href: tabHref(t.value),
+    icon: <t.icon className="size-4" />,
+  }))
+  // 工作区固定在头部以下，内容在容器内滚动。
+  const workspaceClass = "absolute inset-x-0 top-16 bottom-0 flex flex-col space-y-6 overflow-y-auto p-4 scrollbar-hide"
 
-  // 店铺下拉只列启用店铺；核价调价/质检/发货/退货工作台按店铺 token 调接口，
+  if (activeTab === "ship") {
+    return (
+      <div className={workspaceClass}>
+        <TemuShipPanel
+          tabs={tabs}
+          apps={apps}
+          shops={stores.filter(s => s.enabled).map(s => ({
+            id: s.id,
+            appId: s.appId,
+            name: s.isDemo ? `${s.name}（演示）` : s.name,
+            appName: apps.find(a => a.id === s.appId)?.name ?? "演示店铺",
+            isShippingMain: s.isShippingMain,
+          }))}
+        >
+          {demoMode && <TemuDemoBanner />}
+        </TemuShipPanel>
+      </div>
+    )
+  }
+
+  // 店铺下拉只列启用店铺；核价调价/质检/退货工作台按店铺 token 调接口，
   // 未选店时默认第一个启用店铺；备货/广告支持全部店铺（扇出合并）——不默认选店；
   // 发品 tab 只列可发布店（全托+token 有效）且必须选具体店
   // 应用（主体）维度过滤：店铺下拉/默认店/发品可发布店都在应用范围内取
@@ -178,7 +206,6 @@ export default async function TemuPage({
   const workbenchDefaultStore =
     (activeTab === "price" ||
       activeTab === "qc" ||
-      activeTab === "ship" ||
       activeTab === "return") &&
     !query.store
       ? (enabledStores[0]?.id as string | undefined)
@@ -188,20 +215,9 @@ export default async function TemuPage({
   const effectiveStore = query.store ?? workbenchDefaultStore
 
   return (
-    // AI 对话页同款布局：绝对定位贴满 header 以下工作区（相对 SidebarInset），
-    // 脱离文档流 → 页面级永不出现滚动条；顶栏（折叠按钮+页面标题）钉住，
-    // 内容在本容器内部滚动（scrollbar-hide 隐藏滚动条视觉）。p-4 对齐壳层内边距
-    <div className="absolute inset-x-0 top-16 bottom-0 flex flex-col space-y-6 overflow-y-auto p-4 scrollbar-hide">
+    <div className={workspaceClass}>
       {/* 页签（宽度自适应：tab + 右侧工具挤不下一行即折叠为单 tab 下拉）+ 店铺切换下拉 */}
-      <PageTabs
-        tabs={visibleTabs.map((t) => ({
-          value: t.value,
-          label: t.label,
-          href: tabHref(t.value),
-          icon: <t.icon className="size-4" />,
-        }))}
-        value={activeTab}
-      >
+      <PageTabs tabs={tabs} value={activeTab}>
         {/* 时间显示框（仅概览 tab）：走秒实时时钟，点击弹出各店最近同步时间 */}
         {overview && (
           <TemuSyncClock
@@ -215,12 +231,12 @@ export default async function TemuPage({
           />
         )}
         {/* 多主体切换（应用 ≤1 时隐藏；「全部主体」不筛选） */}
-        {apps.length > 1 && activeTab !== "ship" && (
+        {apps.length > 1 && (
           <TemuAppSelect tab={activeTab} current={validApp} apps={apps} />
         )}
         {/* 核价/质检/发布/退货工作台按单店 token 调官方接口，不提供「全部店铺」；
             概览/商品信息为本地聚合、备货/广告为逐店扇出合并——支持全店 */}
-        {activeTab !== "ship" && <TemuStoreSelect
+        <TemuStoreSelect
           tab={activeTab}
           current={effectiveStore}
           allowAll={
@@ -234,7 +250,7 @@ export default async function TemuPage({
             id: s.id,
             name: s.isDemo ? `${s.name}（演示）` : s.name,
           }))}
-        />}
+        />
       </PageTabs>
 
       {/* 演示模式提示条（未配置 TEMU 应用：官方沙箱数据） */}
@@ -289,17 +305,6 @@ export default async function TemuPage({
         )}
         {activeTab === "qc" && <TemuQualityPanel store={effectiveStore} />}
         {activeTab === "return" && <TemuReturnPanel store={effectiveStore} />}
-        {activeTab === "ship" && (
-          <TemuShipPanel
-            app={validApp}
-            apps={apps}
-            store={effectiveStore}
-            shops={stores.filter(s => s.enabled).map(s => ({
-              id: s.id, appId: s.appId, name: s.isDemo ? s.name + "（演示）" : s.name,
-              appName: apps.find(a => a.id === s.appId)?.name ?? "演示店铺", isShippingMain: s.isShippingMain,
-            }))}
-          />
-        )}
         {"managementStores" in data && data.managementStores && (
           <TemuStoreManager
             stores={data.managementStores}

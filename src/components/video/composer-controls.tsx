@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import { useState, type KeyboardEvent } from "react"
 import { Check, ChevronDown, Clock3, GalleryHorizontalEnd, Images, Layers, PanelsTopLeft, Settings2 } from "lucide-react"
 import { ModelPickerPopover } from "@/components/create/model-picker-popover"
@@ -225,8 +226,10 @@ export function VideoComposerControls({
     </Popover>}
     <DurationControl value={draft.requestedSeconds} available={availableSeconds} max={maxSeconds} disabled={disabled}
       onChange={(seconds) => onChange({ ...draft, requestedSeconds: seconds })} />
-    {onToggleSettings && <button type="button" aria-label="创作设置" title="创作设置" aria-expanded={settings} className={triggerClass} onClick={onToggleSettings}>
-      <Settings2 className="size-3.5" />
-    </button>}
+    {onToggleSettings && <TooltipHint text="创作设置">
+      <button type="button" aria-label="创作设置" aria-expanded={settings} className={triggerClass} onClick={onToggleSettings}>
+        <Settings2 className="size-3.5" />
+      </button>
+    </TooltipHint>}
   </>
 }

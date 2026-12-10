@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation"
 import { Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
+import { TooltipHint } from "@/components/ui/tooltip"
 import { ConfirmDialog } from "@/components/shared/confirm-dialog"
 import { deleteBannerAction } from "@/server/actions/platform-banners"
 
@@ -29,15 +30,17 @@ export function BannerDeleteButton({ id, title }: { id: string; title: string })
 
   return (
     <>
-      <Button
-        variant="ghost"
-        size="icon-xs"
-        className="text-destructive hover:text-destructive"
-        onClick={() => setOpen(true)}
-        aria-label="删除横幅"
-      >
-        <Trash2 className="size-3.5" />
-      </Button>
+      <TooltipHint text="删除横幅">
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          className="text-destructive hover:text-destructive"
+          onClick={() => setOpen(true)}
+          aria-label="删除横幅"
+        >
+          <Trash2 className="size-3.5" />
+        </Button>
+      </TooltipHint>
       <ConfirmDialog
         open={open}
         onOpenChange={setOpen}

@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import { useActionState } from "react"
 import { useRouter } from "next/navigation"
 import { cn, toImageSrc } from "@/lib/utils"
@@ -72,12 +73,13 @@ export function LoginForm({
               <div className="grid gap-2">
                 <div className="flex items-center">
                   <Label htmlFor="password">密码</Label>
-                  <span
-                    className="ml-auto cursor-not-allowed text-sm text-muted-foreground/80"
-                    title="内部系统，请联系企业管理员重置密码"
-                  >
-                    忘记密码？
-                  </span>
+                  <TooltipHint text="内部系统，请联系企业管理员重置密码" focusable>
+                    <span
+                      className="ml-auto cursor-not-allowed text-sm text-muted-foreground/80"
+                    >
+                      忘记密码？
+                    </span>
+                  </TooltipHint>
                 </div>
                 <Input
                   id="password"
@@ -148,16 +150,17 @@ function SocialButton({
   children: React.ReactNode
 }) {
   return (
-    <Button
-      type="button"
-      variant="outline"
-      className="w-full"
-      aria-label={`Login with ${label}`}
-      title="暂未开放，请联系管理员"
-      disabled
-    >
-      {children}
-      <span className="sr-only">Login with {label}</span>
-    </Button>
+    <TooltipHint text="暂未开放，请联系管理员" disabledTarget wrapperClassName="w-full">
+      <Button
+        type="button"
+        variant="outline"
+        className="w-full"
+        aria-label={`Login with ${label}`}
+        disabled
+      >
+        {children}
+        <span className="sr-only">Login with {label}</span>
+      </Button>
+    </TooltipHint>
   )
 }

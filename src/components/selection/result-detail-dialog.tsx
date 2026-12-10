@@ -1,5 +1,6 @@
 "use client"
 
+import { DisclosureSummary } from "@/components/ui/disclosure-summary"
 import * as React from "react"
 import Link from "next/link"
 import { Crosshair, ExternalLink, Star } from "lucide-react"
@@ -248,7 +249,7 @@ function SocialResultRawData({ resultId }: { resultId: string }) {
       className="rounded-lg border px-3 py-2"
       onToggle={(event) => { if (event.currentTarget.open && state.status === "idle") void load() }}
     >
-      <summary className="cursor-pointer text-xs text-muted-foreground">原始数据（JSON，调试/溯源）</summary>
+      <DisclosureSummary className="text-xs text-muted-foreground">原始数据（JSON，调试/溯源）</DisclosureSummary>
       {state.status === "loading" ? (
         <p className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground">
           <DashRing className="size-3.5" /> 加载中…

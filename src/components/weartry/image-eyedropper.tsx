@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { ImagePlus, Pipette, RefreshCw } from "lucide-react"
@@ -203,17 +204,18 @@ export function ImageEyedropperButton({
 
   return (
     <>
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        className="h-8 shrink-0 gap-1 px-2 text-xs"
-        onClick={() => setOpen(true)}
-        title="上传图片后在图上取色"
-      >
-        <Pipette className="size-3.5" />
-        图片取色
-      </Button>
+      <TooltipHint text="上传图片后在图上取色">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="h-8 shrink-0 gap-1 px-2 text-xs"
+          onClick={() => setOpen(true)}
+        >
+          <Pipette className="size-3.5" />
+          图片取色
+        </Button>
+      </TooltipHint>
 
       <Dialog open={open} onOpenChange={(v) => !v && closeDialog()}>
         <DialogContent

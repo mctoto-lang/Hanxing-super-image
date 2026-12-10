@@ -1,5 +1,6 @@
 "use client"
 
+import { Checkbox } from "@/components/ui/checkbox"
 import * as React from "react"
 import { Search } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -72,6 +73,7 @@ export function EnterpriseFilterBar({
         name="q"
         defaultValue={q}
         placeholder="搜索企业名 / Slug"
+        aria-label="搜索企业名或 Slug"
         className="w-52"
       />
       <input type="hidden" name="status" value={statusValue} />
@@ -87,7 +89,7 @@ export function EnterpriseFilterBar({
           { value: "suspended", label: "已停用" },
         ]}
       >
-        <SelectTrigger className="w-fit">
+        <SelectTrigger aria-label="企业状态" className="w-fit">
           <SelectValue>
             {statusValue === "active" ? "正常" : statusValue === "suspended" ? "已停用" : "全部状态"}
           </SelectValue>
@@ -111,7 +113,7 @@ export function EnterpriseFilterBar({
           ...plans.map((p) => ({ value: p.id, label: p.name })),
         ]}
       >
-        <SelectTrigger className="w-fit">
+        <SelectTrigger aria-label="订阅套餐" className="w-fit">
           <SelectValue>
             {planValue === "none"
               ? "免费版（未分配）"
@@ -139,7 +141,7 @@ export function EnterpriseFilterBar({
         }}
         items={SORT_OPTIONS.map((o) => ({ value: o.value, label: `排序：${o.label}` }))}
       >
-        <SelectTrigger className="w-fit">
+        <SelectTrigger aria-label="企业排序" className="w-fit">
           <SelectValue>
             排序：{SORT_OPTIONS.find((o) => o.value === sortValue)?.label ?? "最新创建"}
           </SelectValue>
@@ -152,7 +154,7 @@ export function EnterpriseFilterBar({
           ))}
         </SelectContent>
       </Select>
-      <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="expiring" value="1" defaultChecked={expiring} onChange={autoSubmit} />7 天内到期</label>
+      <label className="flex items-center gap-2 text-sm"><Checkbox name="expiring" value="1" defaultChecked={expiring} onCheckedChange={autoSubmit} />7 天内到期</label>
       <Button type="submit" variant="outline">
         <Search className="size-3.5" />
         筛选

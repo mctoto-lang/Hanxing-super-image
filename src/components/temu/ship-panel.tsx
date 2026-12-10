@@ -4,7 +4,8 @@ import { overseasPackageWarning } from "@/lib/temu-api/ship-packages"
 
 import * as React from "react"
 import { useRouter, useSearchParams } from "next/navigation"
-import { TemuAppSelect } from "./app-select"
+import { PageTabs, type PageTabItem } from "@/components/shared/page-tabs"
+import type { TemuAppBrief } from "@/server/actions/temu"
 import { toast } from "sonner"
 import { Printer, PrinterCheck, RefreshCw, TriangleAlert, Zap } from "lucide-react"
 import { DashRing } from "@/components/ui/dash-ring"
@@ -66,7 +67,7 @@ import {
 } from "@/lib/temu-api/workbench-labels"
 import { formatDateTime as fmtTs } from "@/lib/datetime"
 import { ShipStaging, PackageSplitTable, type ShipPackageDraft } from "./ship-staging"
-import { ShipStorePicker, type ShipStoreOption } from "./ship-store-picker"
+import { ShipStorePicker, ShipSubjectSelect, type ShipStoreOption } from "./ship-store-picker"
 import {
   PackingDialog,
   openShipBarcodePrint,
@@ -322,26 +323,27 @@ function PrintedMark({ at }: { at: string }) {
   )
 }
 
-export function TemuShipPanel({ store: initial, shops, app, apps }: {
-  store?: string
+export function TemuShipPanel({ tabs, shops, apps, children }: {
+  tabs: PageTabItem[]
   shops: ShipStoreOption[]
-  app?: string
-  apps: { id: string; name: string; storeCount: number }[]
+  apps: TemuAppBrief[]
+  children?: React.ReactNode
 }) {
   const params = useSearchParams()
   const router = useRouter()
   const lastQueryRef = React.useRef<string | null>(null)
   const view = params.get("shipView") === "orders" ? "orders" : "staging"
   const statusPreset = STATUS_OPTIONS.find(o => o.value === params.get("shipStatus"))?.value ?? "pending"
-  const multi = view === "orders" && (statusPreset === "pending" || statusPreset === "shipping")
+  const app = apps.find(option => option.id === params.get("app"))?.id
+  const multi = !app && view === "orders" && (statusPreset === "pending" || statusPreset === "shipping")
   const inApp = React.useMemo(() => app ? shops.filter(s => s.appId === app) : shops, [shops, app])
-  const single = inApp.find(s => s.id === initial)?.id ?? inApp[0]?.id
+  const single = inApp.find(s => s.id === params.get("store"))?.id ?? inApp[0]?.id
   const savedStores = params.get("shipStores")
   const ids = React.useMemo(() => {
     if (!multi || savedStores === null) return single ? [single] : []
     const saved = new Set(savedStores.split(","))
-    return shops.filter(s => saved.has(s.id)).map(s => s.id)
-  }, [multi, savedStores, shops, single])
+    return inApp.filter(s => saved.has(s.id)).map(s => s.id)
+  }, [multi, savedStores, inApp, single])
   const operator = params.get("shipOperator")
   const store = multi && operator && ids.includes(operator) ? operator : ids[0]
   function updateFilters(changes: Record<string, string | null>, navigate = false) {
@@ -353,45 +355,79 @@ export function TemuShipPanel({ store: initial, shops, app, apps }: {
     if (navigate) router.push(url.pathname + url.search, { scroll: false })
     else window.history.replaceState(null, "", url.pathname + url.search)
   }
+  function selectSubject(subject: string | null) {
+    const available = subject ? shops.filter(s => s.appId === subject) : shops
+    const nextStore = available.find(s => s.id === store)?.id ?? available[0]?.id ?? null
+    updateFilters({ app: subject, store: nextStore, shipStores: null, shipOperator: null }, true)
+  }
+  function applyStores(next: string[]) {
+    if (!next.length) lastQueryRef.current = null
+    updateFilters({
+      shipStores: next.join(","),
+      shipOperator: store && next.includes(store) ? store : null,
+    })
+  }
   const viewSwitch = <Select items={VIEW_OPTIONS} value={view} onValueChange={v => {
-    if (v === "orders" || v === "staging") updateFilters({ shipView: v })
+    if (v === "orders" || v === "staging") updateFilters({ shipView: v, store: store ?? single ?? null })
   }}>
     <SelectTrigger className="h-8 w-32 text-xs" aria-label="切换视图"><SelectValue /></SelectTrigger>
     <SelectContent>{VIEW_OPTIONS.map(o => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}</SelectContent>
   </Select>
-  return <div className="flex h-full min-h-0 flex-col">
-    <div className="mb-2 flex flex-wrap items-center gap-2">
-      {!multi && apps.length > 1 && <TemuAppSelect tab="ship" current={app} apps={apps} />}
-      <ShipStorePicker shops={multi ? shops : inApp} ids={ids} operator={store} multi={multi}
-        onChange={next => {
-          if (!next.length) lastQueryRef.current = null
-          updateFilters({ shipStores: next.join(","), shipOperator: store && next.includes(store) ? store : null })
-        }}
-        onOperator={id => multi ? updateFilters({ shipOperator: id })
-          : updateFilters({ store: id, shipStores: null, shipOperator: null }, true)} />
-    </div>
-    {store ? <ShipWorkspace key={store + ids.join(",")} store={store} ids={ids} shops={shops}
-      view={view} viewSwitch={viewSwitch} statusPreset={statusPreset} setStatusPreset={v => updateFilters({ shipStatus: v })}
-      lastQueryRef={lastQueryRef} onCreated={() => updateFilters({
-        shipView: "orders", shipStatus: "pending", shipStores: store, shipOperator: store,
-      })} />
-      : <Card><CardHeader>{viewSwitch}<p className="text-sm text-muted-foreground">请选择要查看的店铺。</p></CardHeader></Card>}
-  </div>
+  return (
+    <>
+      <PageTabs tabs={tabs} value="ship" className="@container flex-nowrap gap-2">
+        {/* 给折叠后的「发货」页签留出空间，选择器按剩余宽度收窄。 */}
+        <div className="flex w-[calc(100cqw_-_7rem)] min-w-0 max-w-[22.5rem] items-center justify-end gap-2">
+          {apps.length > 0 && <ShipSubjectSelect apps={apps} app={app} onChange={selectSubject} />}
+          <ShipStorePicker
+            key={`${app ?? "all"}:${multi}`}
+            shops={inApp}
+            ids={ids}
+            operator={store}
+            multi={multi}
+            onSelect={id => updateFilters({ store: id, shipStores: null, shipOperator: null }, true)}
+            onApply={applyStores}
+            onOperator={id => updateFilters({ shipOperator: id })}
+          />
+        </div>
+      </PageTabs>
+      {children}
+      <div className="flex min-h-0 flex-1 flex-col">
+        {store ? (
+          <ShipWorkspace key={`${store}:${savedStores ?? store}`} store={store} ids={ids} shops={shops}
+            view={view} viewSwitch={viewSwitch} statusPreset={statusPreset}
+            setStatusPreset={v => updateFilters({ shipStatus: v, store })} lastQueryRef={lastQueryRef}
+            onCreated={() => updateFilters({
+              shipView: "orders", shipStatus: "pending", store, shipStores: null, shipOperator: null,
+            })} />
+        ) : (
+          <Card><CardHeader>{viewSwitch}<p className="text-sm text-muted-foreground">请选择要查看的店铺。</p></CardHeader></Card>
+        )}
+      </div>
+    </>
+  )
 }
 
-function ShipWorkspace({ store, ids, shops, view, viewSwitch, statusPreset, setStatusPreset, lastQueryRef, onCreated }: {
+type ShipWorkspaceProps = {
   store: string; ids: string[]; shops: ShipStoreOption[]; view: "orders" | "staging"; viewSwitch: React.ReactNode
   statusPreset: string; setStatusPreset: (v: string) => void; lastQueryRef: React.RefObject<string | null>; onCreated: () => void
-}) {
+}
+
+type ShipSearch = { field: string; keyword: string }
+
+function ShipWorkspace(props: ShipWorkspaceProps) {
+  // 同一操作店内按物流单号查全部状态时保留搜索；实际查询店铺变化时重置订单勾选和操作弹窗。
+  const [appliedSearch, setAppliedSearch] = React.useState<ShipSearch>({ field: SHIP_SEARCH_FIELDS[0]!.value, keyword: "" })
+  return <ShipWorkspaceContent key={props.ids.join(",")} {...props} appliedSearch={appliedSearch} setAppliedSearch={setAppliedSearch} />
+}
+
+function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPreset, setStatusPreset, lastQueryRef, onCreated,
+  appliedSearch, setAppliedSearch }: ShipWorkspaceProps & { appliedSearch: ShipSearch; setAppliedSearch: (search: ShipSearch) => void }) {
   const [page, setPage] = React.useState(1)
   const [pageSize, setPageSize] = React.useState(20)
   /** 共享搜索条（按钮/回车触发提交；空关键词=清除筛选）——draft 两态防逐键重查 */
-  const [searchField, setSearchField] = React.useState(SHIP_SEARCH_FIELDS[0]!.value)
-  const [searchKeyword, setSearchKeyword] = React.useState("")
-  const [appliedSearch, setAppliedSearch] = React.useState<{ field: string; keyword: string }>({
-    field: SHIP_SEARCH_FIELDS[0]!.value,
-    keyword: "",
-  })
+  const [searchField, setSearchField] = React.useState(appliedSearch.field)
+  const [searchKeyword, setSearchKeyword] = React.useState(appliedSearch.keyword)
   /** 发货仓库筛选（null=全部；addrId=卖家发货地址 id）与选项（随店拉取） */
   const [warehouseId, setWarehouseId] = React.useState<number | null>(null)
   const [warehouseStore, setWarehouseStore] = React.useState<string | undefined>()

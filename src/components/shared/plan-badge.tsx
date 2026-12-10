@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import {
   Award,
   Crown,
@@ -84,23 +85,24 @@ export function PlanBadge({
   const c = normalizeBadgeColor(color)
   const fg = pickBadgeTextColor(c) // 浅色底黑字 / 深色底白字，避免浅色底白字不可读
   return (
-    <span
-      className={cn(
-        "inline-flex shrink-0 items-center gap-1 rounded-[4px] border font-medium whitespace-nowrap",
-        size === "sm" ? "h-5 px-1.5 text-[10px]" : "h-7 px-2.5 text-xs",
-        isExpired && "opacity-45 saturate-0",
-        className,
-      )}
-      style={{
-        color: fg,
-        backgroundColor: c, // 品牌色纯实底
-        borderColor: c, // 描边同色无痕
-      }}
-      title={isExpired ? "套餐已过期" : undefined}
-    >
-      <BadgeIcon iconKey={iconKey} color={fg} className={size === "sm" ? "size-3" : "size-4"} />
-      {name ? <span>{name}</span> : null}
-      {isExpired && name ? <span>已过期</span> : null}
-    </span>
+    <TooltipHint text={isExpired ? "套餐已过期" : undefined} focusable>
+      <span
+        className={cn(
+          "inline-flex shrink-0 items-center gap-1 rounded-[4px] border font-medium whitespace-nowrap",
+          size === "sm" ? "h-5 px-1.5 text-[10px]" : "h-7 px-2.5 text-xs",
+          isExpired && "opacity-45 saturate-0",
+          className,
+        )}
+        style={{
+          color: fg,
+          backgroundColor: c, // 品牌色纯实底
+          borderColor: c, // 描边同色无痕
+        }}
+      >
+        <BadgeIcon iconKey={iconKey} color={fg} className={size === "sm" ? "size-3" : "size-4"} />
+        {name ? <span>{name}</span> : null}
+        {isExpired && name ? <span>已过期</span> : null}
+      </span>
+    </TooltipHint>
   )
 }

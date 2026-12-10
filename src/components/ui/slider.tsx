@@ -88,8 +88,23 @@ function SliderThumb({
   )
 }
 
+function SliderField({ label, valueText, ...props }: SliderPrimitive.Root.Props<number> & {
+  label: string
+  valueText?: string
+}) {
+  return (
+    <Slider<number> {...props}>
+      <SliderControl>
+        <SliderTrack><SliderRange /></SliderTrack>
+        <SliderThumb aria-label={label} aria-valuetext={valueText} />
+      </SliderControl>
+    </Slider>
+  )
+}
+
 export {
   Slider,
+  SliderField,
   SliderControl,
   SliderTrack,
   SliderRange,

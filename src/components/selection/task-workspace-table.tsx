@@ -1,4 +1,5 @@
 "use client"
+import { DisclosureSummary } from "@/components/ui/disclosure-summary"
 import { useEffect, useState, useTransition } from "react"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
@@ -389,7 +390,7 @@ export function TaskWorkspaceTable({
                   ))}
               </section>
               <details className="text-xs text-muted-foreground">
-                <summary className="cursor-pointer">高级运行信息</summary>
+                <DisclosureSummary>高级运行信息</DisclosureSummary>
                 <dl className="mt-3 space-y-2">
                   <div>Actor：{detail.task.actorId}</div>
                   <div>适配版本：{detail.task.adapterVersion}</div>

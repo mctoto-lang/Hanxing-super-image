@@ -1,3 +1,4 @@
+import { DisclosureSummary } from "@/components/ui/disclosure-summary"
 import type { VideoLedgerBill } from "@/server/services/video-ledger"
 
 export function VideoBillDetails({ bill }: { bill: VideoLedgerBill }) {
@@ -20,7 +21,7 @@ export function VideoBillDetails({ bill }: { bill: VideoLedgerBill }) {
     ["实收", settled ? `${bill.actualCredits} 积分` : "待结算"],
   ]
   return <details className="mt-1 text-xs">
-    <summary className="cursor-pointer font-medium text-foreground underline underline-offset-2">视频计费明细</summary>
+    <DisclosureSummary className="font-medium text-foreground underline underline-offset-2">视频计费明细</DisclosureSummary>
     <dl className="mt-2 grid min-w-48 gap-1.5 rounded-md border bg-muted/30 p-2">
       {rows.map(([key, value]) => <div className="space-y-0.5" key={key}>
         <dt className="text-muted-foreground">{key}</dt>

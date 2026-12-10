@@ -1,11 +1,12 @@
 "use server"
 
-import { and, arrayContains, asc, count, desc, eq, gte, inArray, isNotNull, isNull, lt, notInArray, or, sql } from "drizzle-orm"
+import { and, arrayContains, asc, count, desc, eq, gte, inArray, isNotNull, isNull, lt, notExists, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { z } from "zod"
 import { db } from "@/db/client"
 import { openCalls, openConnections, openOperations, openStoreGrants, openTemuAppGrants } from "@/db/schema/open-platform"
 import { temuApps, temuStores } from "@/db/schema/temu"
 import { requireEnterpriseAdmin } from "@/lib/auth/session"
+import { decrypt, encrypt } from "@/lib/crypto"
 import { inventoryScopeOptions } from "@/lib/open-platform/catalog"
 import { keyDigest, newConnectionKey } from "@/server/services/open-platform/access"
 import { enabledTemuActions, isTemuAction, temuActionNames, type StoreGrant, type TemuAppGrant } from "@/lib/open-platform/temu-catalog"
@@ -50,6 +51,45 @@ async function adminContext() {
   return { enterpriseId: ctx.user.enterpriseId!, userId: ctx.user.id, canGrantStock: ctx.canAccess("inventory"), temuActions: enabledTemuActions(ctx.canAccess) }
 }
 
+function manageableConnection(id: string, enterpriseId: string) {
+  return and(
+    eq(openConnections.id, id), eq(openConnections.enterpriseId, enterpriseId),
+    isNull(openConnections.revokedAt), isNull(openConnections.deletedAt),
+  )
+}
+
+type AdminContext = Awaited<ReturnType<typeof adminContext>>
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+function coversKeyGrants(ctx: AdminContext) {
+  function outsidePermissions(grants: typeof openStoreGrants | typeof openTemuAppGrants) {
+    return db.select({ id: grants.connectionId }).from(grants).where(and(
+      eq(grants.enterpriseId, ctx.enterpriseId), eq(grants.connectionId, openConnections.id),
+      notInArray(grants.action, ctx.temuActions),
+    ))
+  }
+  return sql<boolean>`${and(
+    ctx.canGrantStock ? undefined : sql`cardinality(${openConnections.scopes}) = 0`,
+    notExists(outsidePermissions(openStoreGrants)), notExists(outsidePermissions(openTemuAppGrants)),
+  )}`
+}
+
+async function withKeyPermission<T>(ctx: AdminContext, id: string,
+  action: (tx: Transaction, scope: SQL, encryptedKey: string | null) => T | Promise<T>) {
+  if (!z.uuid().safeParse(id).success) return { ok: false as const, error: "连接无效" }
+  const scope = manageableConnection(id, ctx.enterpriseId)!
+  return db.transaction(async tx => {
+    // Grant edits take this same lock. Read the grant tables after acquiring it.
+    const [row] = await tx.select({ encryptedKey: openConnections.encryptedKey }).from(openConnections)
+      .where(scope).for("update")
+    if (!row) return { ok: false as const, error: "连接不可用或不存在" }
+    const [allowed] = await tx.select({ id: openConnections.id }).from(openConnections)
+      .where(and(scope, coversKeyGrants(ctx)))
+    if (!allowed) return { ok: false as const, error: "需要具备该连接的全部业务权限" }
+    return action(tx, scope, row.encryptedKey)
+  })
+}
+
 export async function createOpenConnection(input: unknown) {
   const ctx = await adminContext()
   const parsed = grantSchema.safeParse(input)
@@ -60,7 +100,8 @@ export async function createOpenConnection(input: unknown) {
     const id = await db.transaction(async tx => {
       const { storeGrants, appGrants, ...connection } = parsed.data
       const [row] = await tx.insert(openConnections).values({
-        ...connection, keyHash: keyDigest(key), enterpriseId: ctx.enterpriseId, createdBy: ctx.userId,
+        ...connection, keyHash: keyDigest(key), encryptedKey: encrypt(key),
+        enterpriseId: ctx.enterpriseId, createdBy: ctx.userId,
       }).returning({ id: openConnections.id })
       if (storeGrants?.length) await replaceStoreGrants(tx, ctx.enterpriseId, row!.id, storeGrants, ctx.temuActions)
       if (appGrants?.length) {
@@ -84,7 +125,7 @@ export async function setOpenConnectionScopes(id: string, scopes: unknown, store
   try {
     return await db.transaction(async tx => {
       const rows = await tx.update(openConnections).set({ scopes: parsed.data }).where(and(
-        eq(openConnections.id, id), eq(openConnections.enterpriseId, ctx.enterpriseId), isNull(openConnections.revokedAt),
+        manageableConnection(id, ctx.enterpriseId),
         !ctx.canGrantStock && parsed.data.length ? arrayContains(openConnections.scopes, parsed.data) : undefined,
       )).returning({ id: openConnections.id })
       if (!rows.length) throw new StoreGrantError("连接不可用或当前账号无权授予所选权限")
@@ -100,10 +141,52 @@ export async function setOpenConnectionScopes(id: string, scopes: unknown, store
 export async function revokeOpenConnection(id: string) {
   const { enterpriseId } = await adminContext()
   if (!z.uuid().safeParse(id).success) return { ok: false as const, error: "连接无效" }
-  const [row] = await db.update(openConnections).set({ revokedAt: new Date() }).where(and(
-    eq(openConnections.id, id), eq(openConnections.enterpriseId, enterpriseId), isNull(openConnections.revokedAt),
-  )).returning({ id: openConnections.id })
+  const [row] = await db.update(openConnections).set({ revokedAt: new Date(), encryptedKey: null })
+    .where(manageableConnection(id, enterpriseId)).returning({ id: openConnections.id })
   return row ? { ok: true as const } : { ok: false as const, error: "连接已撤销或不存在" }
+}
+
+export async function revealOpenConnectionKey(id: string) {
+  return withKeyPermission(await adminContext(), id, (_tx, _scope, encryptedKey) => {
+    if (!encryptedKey) return { ok: false as const, error: "原密钥只保存了摘要，更新后即可重复查看。" }
+    try {
+      return { ok: true as const, key: decrypt(encryptedKey) }
+    } catch {
+      return { ok: false as const, error: "无法读取当前密钥。更新密钥后可查看新密钥。" }
+    }
+  })
+}
+
+export async function rotateOpenConnectionKey(id: string) {
+  return withKeyPermission(await adminContext(), id, async (tx, scope) => {
+    const key = newConnectionKey()
+    await tx.update(openConnections).set({ keyHash: keyDigest(key), encryptedKey: encrypt(key) }).where(scope)
+    return { ok: true as const, key }
+  })
+}
+
+export async function setOpenConnectionEnabled(id: string, enabled: boolean) {
+  const ctx = await adminContext()
+  if (!z.uuid().safeParse(id).success || typeof enabled !== "boolean") {
+    return { ok: false as const, error: "连接或状态无效" }
+  }
+  if (enabled) return withKeyPermission(ctx, id, async (tx, scope) => {
+    await tx.update(openConnections).set({ disabledAt: null }).where(scope)
+    return { ok: true as const }
+  })
+  const [row] = await db.update(openConnections).set({ disabledAt: new Date() })
+    .where(manageableConnection(id, ctx.enterpriseId)).returning({ id: openConnections.id })
+  return row ? { ok: true as const } : { ok: false as const, error: "连接不可用或不存在" }
+}
+
+export async function deleteOpenConnection(id: string) {
+  const { enterpriseId } = await adminContext()
+  if (!z.uuid().safeParse(id).success) return { ok: false as const, error: "连接无效" }
+  // Keep the connection row because it owns historical calls and operation receipts.
+  const [row] = await db.update(openConnections).set({ deletedAt: new Date(), encryptedKey: null }).where(and(
+    eq(openConnections.id, id), eq(openConnections.enterpriseId, enterpriseId), isNull(openConnections.deletedAt),
+  )).returning({ id: openConnections.id })
+  return row ? { ok: true as const } : { ok: false as const, error: "连接已删除或不存在" }
 }
 
 export async function updateOpenGrantMatrix(input: unknown) {
@@ -122,7 +205,8 @@ export async function updateOpenGrantMatrix(input: unknown) {
     await db.transaction(async tx => {
       const ids = [...new Set(parsed.data.map(change => change.connectionId))]
       const connections = await tx.select({ id: openConnections.id, scopes: openConnections.scopes }).from(openConnections)
-        .where(and(eq(openConnections.enterpriseId, enterpriseId), inArray(openConnections.id, ids), isNull(openConnections.revokedAt)))
+        .where(and(eq(openConnections.enterpriseId, enterpriseId), inArray(openConnections.id, ids),
+          isNull(openConnections.revokedAt), isNull(openConnections.deletedAt)))
         .orderBy(asc(openConnections.id)).for("update")
       if (connections.length !== ids.length) throw new StoreGrantError("有连接已撤销或不可用，请刷新后重试")
       await assertStoreGrantChanges(tx, enterpriseId, temu, ctx.temuActions)
@@ -161,10 +245,12 @@ export async function updateOpenGrantMatrix(input: unknown) {
 }
 
 export async function listOpenConnections() {
-  const { enterpriseId } = await adminContext()
+  const ctx = await adminContext()
+  const { enterpriseId } = ctx
   const connections = db.select({ id: openConnections.id, name: openConnections.name, scopes: openConnections.scopes,
-    createdAt: openConnections.createdAt, revokedAt: openConnections.revokedAt })
-    .from(openConnections).where(eq(openConnections.enterpriseId, enterpriseId))
+    createdAt: openConnections.createdAt, disabledAt: openConnections.disabledAt, revokedAt: openConnections.revokedAt,
+    canRevealKey: sql<boolean>`${openConnections.encryptedKey} is not null`, canManageKey: coversKeyGrants(ctx) })
+    .from(openConnections).where(and(eq(openConnections.enterpriseId, enterpriseId), isNull(openConnections.deletedAt)))
     .orderBy(desc(openConnections.createdAt), desc(openConnections.id))
   const storeGrants = db.select({ connectionId: openStoreGrants.connectionId, storeId: openStoreGrants.storeId,
     action: openStoreGrants.action, appId: temuApps.id }).from(openStoreGrants)
@@ -198,6 +284,13 @@ export async function listOpenConnections() {
   }
   return rows.map(row => ({ ...row, storeGrants: storesByConnection.get(row.id) ?? [],
     appGrants: appsByConnection.get(row.id) ?? [], legacyAppGrants: [...(legacyByConnection.get(row.id)?.values() ?? [])] }))
+}
+
+export async function listOpenCallConnections() {
+  const { enterpriseId } = await adminContext()
+  return db.select({ id: openConnections.id, name: openConnections.name, deletedAt: openConnections.deletedAt })
+    .from(openConnections).where(eq(openConnections.enterpriseId, enterpriseId))
+    .orderBy(desc(openConnections.createdAt), desc(openConnections.id))
 }
 
 export async function listOpenTemuAppOptions() {

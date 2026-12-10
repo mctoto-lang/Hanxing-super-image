@@ -22,6 +22,7 @@ import {
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
+  TooltipHint,
 } from "@/components/ui/tooltip"
 import { submitTaskAction } from "@/server/actions/create"
 import { toast } from "sonner"
@@ -519,24 +520,24 @@ export function CreatePromptInput({
 
           {/* 上传中的参考图（本地预览 + 底部进度条，完成后替换为正式缩略图） */}
           {pendingUploads.map((p) => (
-            <div
-              key={p.id}
-              title={p.name}
-              className="relative size-8 shrink-0 overflow-hidden rounded-md border"
-            >
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={p.preview}
-                alt=""
-                className="size-full object-cover opacity-50"
-              />
-              <div className="absolute inset-x-0 bottom-0 h-1 bg-black/40">
-                <div
-                  className="h-full bg-primary transition-all duration-300"
-                  style={{ width: `${p.progress}%` }}
+            <TooltipHint key={p.id} text={p.name} focusable>
+              <div
+                className="relative size-8 shrink-0 overflow-hidden rounded-md border"
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={p.preview}
+                  alt=""
+                  className="size-full object-cover opacity-50"
                 />
+                <div className="absolute inset-x-0 bottom-0 h-1 bg-black/40">
+                  <div
+                    className="h-full bg-primary transition-all duration-300"
+                    style={{ width: `${p.progress}%` }}
+                  />
+                </div>
               </div>
-            </div>
+            </TooltipHint>
           ))}
 
           {/* 隐藏的文件选择 input */}

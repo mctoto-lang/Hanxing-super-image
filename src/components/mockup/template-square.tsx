@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { createPortal } from "react-dom"
 import {
@@ -187,18 +188,19 @@ export function TemplateSquare({
       {/* 悬停操作：重试（失败） */}
       <div className="absolute right-1 top-1 z-10 hidden gap-1 group-hover/sq:flex">
         {t?.status === "failed" && onRetry ? (
-          <span
-            role="button"
-            tabIndex={0}
-            title="重试此样机"
-            className="flex size-5 items-center justify-center rounded bg-background/85 text-muted-foreground shadow hover:text-primary"
-            onClick={(e) => {
-              e.stopPropagation()
-              onRetry()
-            }}
-          >
-            <RotateCcw className="size-3" />
-          </span>
+          <TooltipHint text="重试此样机">
+            <span
+              role="button"
+              tabIndex={0}
+              className="flex size-5 items-center justify-center rounded bg-background/85 text-muted-foreground shadow hover:text-primary"
+              onClick={(e) => {
+                e.stopPropagation()
+                onRetry()
+              }}
+            >
+              <RotateCcw className="size-3" />
+            </span>
+          </TooltipHint>
         ) : null}
       </div>
 

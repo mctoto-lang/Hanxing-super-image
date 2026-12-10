@@ -20,7 +20,6 @@ import {
 import { TableEmpty } from "@/components/shared/table-empty"
 import { formatDateTime } from "@/lib/datetime"
 import { MemberCreateDialog } from "@/components/admin/member-create-dialog"
-import Link from "next/link"
 import { MemberFilters } from "@/components/admin/member-filters"
 import { parseMemberFilters } from "@/lib/admin/member-filters"
 import { MemberEditDialog } from "@/components/admin/member-edit-dialog"
@@ -130,8 +129,6 @@ export default async function AdminUsersPage({
                     </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap gap-1">
-                          <Link className="text-xs underline" href={`/admin/stats?userId=${m.id}`}>用量</Link>
-                          <Link className="text-xs underline" href={`/admin/credits?userId=${m.id}`}>流水</Link>
                           <MemberEditDialog
                             member={{
                               id: m.id,

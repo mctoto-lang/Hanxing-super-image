@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { Icon } from "@iconify/react"
 import amazonIcon from "@iconify-icons/selfhst/amazon"
@@ -188,19 +189,20 @@ export function CountryFlag({ code, size = 14 }: { code: string | null | undefin
   const upper = code?.toUpperCase()
   const shape = upper ? FLAG_SHAPES[upper] : null
   return (
-    <span
-      className="inline-flex shrink-0 items-center justify-center overflow-hidden rounded-[2px] leading-none"
-      style={{ width: Math.round(size * 4 / 3), height: size }}
-      title={upper ? countryLabel(upper) : undefined}
-    >
-      {shape ? (
-        <svg viewBox="0 0 16 12" width="100%" height="100%" aria-hidden>
-          {shape}
-        </svg>
-      ) : (
-        <span className="h-full w-full bg-muted" aria-hidden />
-      )}
-    </span>
+    <TooltipHint text={upper ? countryLabel(upper) : undefined} focusable>
+      <span
+        className="inline-flex shrink-0 items-center justify-center overflow-hidden rounded-[2px] leading-none"
+        style={{ width: Math.round(size * 4 / 3), height: size }}
+      >
+        {shape ? (
+          <svg viewBox="0 0 16 12" width="100%" height="100%" aria-hidden>
+            {shape}
+          </svg>
+        ) : (
+          <span className="h-full w-full bg-muted" aria-hidden />
+        )}
+      </span>
+    </TooltipHint>
   )
 }
 

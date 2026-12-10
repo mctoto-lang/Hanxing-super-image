@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto"
-import { eq } from "drizzle-orm"
+import { and, eq, isNull } from "drizzle-orm"
 import { ZodError } from "zod"
 import { db } from "@/db/client"
 import { enterprises, openCalls, openConnections, type ModuleName } from "@/db/schema"
@@ -99,14 +99,15 @@ export async function withOpenRequest(
     const [record] = await db.select({
       connectionId: openConnections.id, enterpriseId: openConnections.enterpriseId,
       name: openConnections.name, scopes: openConnections.scopes, revokedAt: openConnections.revokedAt,
+      disabledAt: openConnections.disabledAt,
       modules: enterprises.enabledModules, status: enterprises.status,
     }).from(openConnections).innerJoin(enterprises, eq(enterprises.id, openConnections.enterpriseId))
-      .where(eq(openConnections.keyHash, keyDigest(token))).limit(1)
+      .where(and(eq(openConnections.keyHash, keyDigest(token)), isNull(openConnections.deletedAt))).limit(1)
     if (!record) throw unauthorized()
     const actor = { connectionId: record.connectionId, enterpriseId: record.enterpriseId, name: record.name,
       scopes: effectiveScopes(record.modules, record.scopes), stores: [] as StoreAccess[] }
     context = { actor, requestId, action, target: null }
-    if (record.revokedAt) throw unauthorized()
+    if (record.revokedAt || record.disabledAt) throw unauthorized()
     if (record.status !== "active" || !record.modules.includes("open_platform")) {
       throw new OpenApiError(403, "platform_disabled", "企业开放平台未启用")
     }

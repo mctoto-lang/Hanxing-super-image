@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import type { RefObject } from "react"
 import { extractTemplateVars, type TemplateVarDef } from "@/lib/product/prompt-vars"
 
@@ -45,15 +46,15 @@ export function TemplateVarChips({
         <div className="flex flex-wrap items-center gap-1">
           <span className="text-xs text-muted-foreground">可用变量（点击插入）：</span>
           {vars.map((v) => (
-            <button
-              key={v.name}
-              type="button"
-              title={v.desc}
-              onClick={() => insertVar(v.name)}
-              className="rounded border bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-            >
-              {`{{${v.name}}}`}
-            </button>
+            <TooltipHint key={v.name} text={v.desc}>
+              <button
+                type="button"
+                onClick={() => insertVar(v.name)}
+                className="rounded border bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+              >
+                {`{{${v.name}}}`}
+              </button>
+            </TooltipHint>
           ))}
         </div>
       )}

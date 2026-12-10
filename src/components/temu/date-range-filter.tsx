@@ -34,6 +34,7 @@ export function TemuDateRangeFilter({
         value={value}
         onChange={onChange}
         resetOnSelect={resetOnSelect}
+        required={!clearable}
       />
       {clearable && value && (
         <button

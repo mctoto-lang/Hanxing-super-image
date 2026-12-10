@@ -1,5 +1,6 @@
 "use client"
 
+import { TruncateTooltip } from "@/components/ui/truncate-tooltip"
 import * as React from "react"
 import { DashRing } from "@/components/ui/dash-ring"
 import { toast } from "sonner"
@@ -279,6 +280,7 @@ export function StockOverviewPanel({
           <span onClick={(e) => e.stopPropagation()}>
             <Checkbox
               checked={selectedIds.has(row.original.id)}
+              aria-label={`选择 ${row.original.productCode}`}
               onCheckedChange={() =>
                 setSelectedIds((prev) => {
                   const next = new Set(prev)
@@ -319,9 +321,7 @@ export function StockOverviewPanel({
         header: "款名",
         sortingFn: "text",
         cell: ({ row }) => (
-          <span className="block max-w-44 truncate" title={row.original.name}>
-            {row.original.name}
-          </span>
+          <TruncateTooltip as="span" text={row.original.name} className="block max-w-44 truncate" />
         ),
       },
       {
@@ -343,6 +343,7 @@ export function StockOverviewPanel({
         cell: ({ row }) => (
           <Tooltip>
             <TooltipTrigger
+              tabIndex={0}
               render={
                 <span className="inline-flex cursor-default">
                   <InvBadge
@@ -440,6 +441,7 @@ export function StockOverviewPanel({
                       variant="ghost"
                       size="sm"
                       className="size-7 p-0"
+                      aria-label={`编辑档案 ${r.productCode}`}
                       onClick={() => openEdit(r)}
                     />
                   }
@@ -455,6 +457,7 @@ export function StockOverviewPanel({
                       variant="ghost"
                       size="sm"
                       className="size-7 p-0"
+                      aria-label={`库存变动 ${r.productCode}`}
                       onClick={() =>
                         setMovementTarget({
                           product: {
@@ -483,6 +486,7 @@ export function StockOverviewPanel({
                             variant="ghost"
                             size="sm"
                             className="size-8 p-0 data-[state=open]:bg-muted"
+                            aria-label={`更多操作 ${r.productCode}`}
                           />
                         }
                       />
@@ -527,6 +531,7 @@ export function StockOverviewPanel({
             value={q}
             onChange={(e) => setQ(e.target.value)}
             placeholder="搜货号/款名"
+            aria-label="搜索货号或款名"
             className="h-8 w-[150px] lg:w-[250px]"
           />
           <Tooltip>

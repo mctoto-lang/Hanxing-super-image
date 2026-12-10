@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { Plus } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -158,11 +159,12 @@ export function EnterpriseCreateDialog() {
                   <FormItem>
                     <FormLabel>Slug（URL标识）</FormLabel>
                     <FormControl>
-                      <Input
-                        {...field}
-                        placeholder="如：xinghe-design"
-                        title="只能含小写字母、数字、短横线"
-                      />
+                      <TooltipHint text="只能含小写字母、数字、短横线">
+                        <Input
+                          {...field}
+                          placeholder="如：xinghe-design"
+                        />
+                      </TooltipHint>
                     </FormControl>
                     <FormMessage />
                   </FormItem>

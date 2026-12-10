@@ -1,4 +1,6 @@
 "use client"
+import { DisclosureSummary } from "@/components/ui/disclosure-summary"
+import { Checkbox } from "@/components/ui/checkbox"
 import { useEffect, useState, useTransition } from "react"
 import Link from "next/link"
 import Image from "next/image"
@@ -167,10 +169,9 @@ export function MonitorWorkspace({
           </Button>
         </form>
         <label className="flex items-center gap-2 text-xs">
-          <input
-            type="checkbox"
+          <Checkbox
             checked={sp.get("errors") === "1"}
-            onChange={(e) => push({ errors: e.target.checked ? "1" : undefined })}
+            onCheckedChange={checked => push({ errors: checked ? "1" : undefined })}
           />
           仅异常
         </label>
@@ -221,13 +222,12 @@ export function MonitorWorkspace({
               {items.map((m) => (
                 <tr key={m.id} className="border-b hover:bg-muted/20">
                   <td className="p-4">
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       aria-label={`对比 ${m.title || m.targetUrl}`}
                       checked={selected.includes(m.id)}
-                      onChange={(e) =>
+                      onCheckedChange={checked =>
                         setSelected((s) =>
-                          e.target.checked ? [...s, m.id].slice(-4) : s.filter((id) => id !== m.id),
+                          checked ? [...s, m.id].slice(-4) : s.filter((id) => id !== m.id),
                         )
                       }
                     />
@@ -477,7 +477,7 @@ export function MonitorWorkspace({
                 </section>
               )}
               <details>
-                <summary className="cursor-pointer font-medium">最近采集记录</summary>
+                <DisclosureSummary className="font-medium">最近采集记录</DisclosureSummary>
                 {detail.tasks.map((t) => (
                   <Link
                     className="flex justify-between border-b py-3 text-xs"

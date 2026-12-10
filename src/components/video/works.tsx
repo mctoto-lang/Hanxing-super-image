@@ -1,20 +1,21 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import { useEffect, useRef, useState } from "react"
 import Link from "next/link"
 import { CheckSquare, Download, Film, ListFilter, RotateCw, Search } from "lucide-react"
-import { format } from "date-fns"
+import { format, parseISO } from "date-fns"
 import { toast } from "sonner"
 import type { DateRange } from "react-day-picker"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue, SelectField } from "@/components/ui/select"
 import { HistoryDateRangePicker } from "@/components/product-v2/history-date-range-picker"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { useMasonryColumns } from "@/hooks/use-masonry-columns"
 import { listVideoWorksAction, setVideoFavoriteAction } from "@/server/actions/video"
 import { VideoResultCard, terminal, type Work } from "./result-card"
-import { fieldClass, scenarios, statusNames, type StudioModel } from "./common"
+import { scenarios, statusNames, type StudioModel } from "./common"
 import { workClips } from "./work-details"
 import { downloadSelectedVideo, VideoGalleryCard } from "./gallery-card"
 
@@ -176,10 +177,11 @@ export function VideoWorks({ models, batchId, scenario, initial, refresh, onEdit
     setFilter(next); setOpen(false)
   }
   function select(key: keyof Filter, title: string, options: [string, string][]) {
-    return <label className="grid gap-1.5 text-xs font-medium">{title}<select className={fieldClass} value={criteria[key]}
-      onChange={event => setCriteria({ ...criteria, [key]: event.target.value })}>
-      <option value="">全部{title}</option>{options.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-    </select></label>
+    return <label className="grid gap-1.5 text-xs font-medium">{title}
+      <SelectField label={title} className="w-full" value={criteria[key]}
+        items={[{ value: "", label: "全部" + title }, ...options.map(([value, label]) => ({ value, label }))]}
+        onValueChange={value => setCriteria({ ...criteria, [key]: value })} />
+    </label>
   }
   return <section className={gallery ? "min-w-0 space-y-4" : "min-w-0 space-y-5"} aria-label={scenario ? "本工具生成历史" : "我的视频作品"}>
     {gallery ? <div className="flex flex-wrap items-center gap-2">
@@ -195,7 +197,7 @@ export function VideoWorks({ models, batchId, scenario, initial, refresh, onEdit
       </Select>
       <div className="relative w-[220px] max-w-full"><Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
         <Input aria-label="搜索视频" placeholder="搜索提示词或模型名称" className="h-7 pl-8 text-xs" value={search} maxLength={200} onChange={e => { setSelected(new Set()); setSearch(e.target.value) }} /></div>
-      <HistoryDateRangePicker value={dateRange} size="sm" onChange={range => {
+      <HistoryDateRangePicker clearable value={dateRange} size="sm" onChange={range => {
         setDateRange(range)
         apply({ ...filter, from: range?.from ? format(range.from, "yyyy-MM-dd") : "", to: range?.to ? format(range.to, "yyyy-MM-dd") : "" })
       }} />
@@ -207,11 +209,13 @@ export function VideoWorks({ models, batchId, scenario, initial, refresh, onEdit
         <CheckSquare size={14} />{selecting ? "取消选择" : "批量选择"}
       </Button>
       <span className="ml-auto text-xs text-muted-foreground">{more ? "已加载 " : "共 "}{rows.length} 个</span>
-      <Button size="icon-sm" variant="ghost" aria-label="刷新作品" title="刷新作品" onClick={() => setRevision(n => n + 1)}><RotateCw size={14} /></Button>
+      <TooltipHint text="刷新作品">
+        <Button size="icon-sm" variant="ghost" aria-label="刷新作品" onClick={() => setRevision(n => n + 1)}><RotateCw size={14} /></Button>
+      </TooltipHint>
     </div> : <div className="flex flex-wrap items-center gap-2">
-      <label className="flex h-9 min-w-32 max-w-sm flex-1 items-center gap-2 rounded-full border bg-background px-3 text-muted-foreground">
-        <Search className="size-4 shrink-0" /><input value={search} maxLength={200} onChange={e => setSearch(e.target.value)}
-          aria-label="搜索视频" placeholder="搜索提示词、商品或模型" className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none" /></label>
+      <label className="relative min-w-32 max-w-sm flex-1">
+        <Search aria-hidden className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><Input value={search} maxLength={200} onChange={e => setSearch(e.target.value)}
+          aria-label="搜索视频" placeholder="搜索提示词、商品或模型" className="h-9 rounded-full pl-9" /></label>
       <Popover open={open} onOpenChange={value => { if (value) setCriteria(filter); setOpen(value) }}>
         <PopoverTrigger className="inline-flex h-9 items-center gap-2 rounded-full border px-3 text-sm hover:bg-muted">
           <ListFilter className="size-4" />筛选{count > 0 && <span className="rounded-full bg-primary px-1.5 text-xs text-primary-foreground">{count}</span>}
@@ -220,13 +224,16 @@ export function VideoWorks({ models, batchId, scenario, initial, refresh, onEdit
           {!scenario && select("scenario", "来源", Object.entries(scenarios).filter(([id]) => id !== "works"))}
           {select("status", "状态", Object.entries(statusNames))}
           {select("modelId", "模型", models.map(m => [m.id, m.displayName]))}
-          {(["from", "to"] as const).map((key, i) => <label key={key} className="grid gap-1 text-xs">{i ? "截至日期" : "起始日期"}
-            <input type="date" className={fieldClass} value={criteria[key]} onChange={e => setCriteria({ ...criteria, [key]: e.target.value })} /></label>)}
+          <HistoryDateRangePicker clearable allowOpenEnded resetOnSelect className="w-full justify-start"
+            value={criteria.from || criteria.to ? { from: criteria.from ? parseISO(criteria.from) : undefined, to: criteria.to ? parseISO(criteria.to) : undefined } : undefined}
+            onChange={range => setCriteria({ ...criteria, from: range?.from ? format(range.from, "yyyy-MM-dd") : "", to: range?.to ? format(range.to, "yyyy-MM-dd") : "" })} />
           <div className="flex justify-between"><Button size="sm" variant="ghost" onClick={() => apply(emptyFilters)}>重置</Button>
             <Button size="sm" disabled={!!(criteria.from && criteria.to && criteria.from > criteria.to)} onClick={() => apply(criteria)}>应用筛选</Button></div>
         </PopoverContent>
       </Popover>
-      <Button size="icon-sm" variant="ghost" title="刷新" aria-label="刷新作品" onClick={() => setRevision(n => n + 1)}><RotateCw className="size-4" /></Button>
+      <TooltipHint text="刷新">
+        <Button size="icon-sm" variant="ghost" aria-label="刷新作品" onClick={() => setRevision(n => n + 1)}><RotateCw className="size-4" /></Button>
+      </TooltipHint>
       {batchId && <Link className="text-xs text-primary underline" href="/video/works">退出批次筛选</Link>}
     </div>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}

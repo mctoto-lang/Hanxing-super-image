@@ -1,6 +1,7 @@
 "use client"
 
 import { Tooltip as TooltipPrimitive } from "@base-ui/react/tooltip"
+import { useId, useState, type ComponentProps, type ReactElement } from "react"
 
 import { cn } from "@/lib/utils"
 
@@ -32,6 +33,7 @@ function TooltipContent({
   align = "center",
   alignOffset = 0,
   arrow = true,
+  portalContainer,
   children,
   ...props
 }: TooltipPrimitive.Popup.Props &
@@ -41,9 +43,10 @@ function TooltipContent({
   > & {
     /** 是否渲染小箭头（默认 true；图片预览等场景可传 false 隐藏） */
     arrow?: boolean
+    portalContainer?: TooltipPrimitive.Portal.Props["container"]
   }) {
   return (
-    <TooltipPrimitive.Portal>
+    <TooltipPrimitive.Portal container={portalContainer}>
       <TooltipPrimitive.Positioner
         align={align}
         alignOffset={alignOffset}
@@ -69,4 +72,33 @@ function TooltipContent({
   )
 }
 
-export { Tooltip, TooltipTrigger, TooltipContent, TooltipProvider }
+function TooltipHint({
+  text, children, focusable, disabledTarget, wrapperClassName, portalContainer, ...triggerProps
+}: Omit<ComponentProps<typeof TooltipTrigger>, "render" | "children"> & {
+  text?: string | null
+  children: ReactElement
+  focusable?: boolean
+  disabledTarget?: boolean
+  wrapperClassName?: string
+  portalContainer?: TooltipPrimitive.Portal.Props["container"]
+}) {
+  const descriptionId = useId()
+  const [open, setOpen] = useState(false)
+  const describedBy = [triggerProps["aria-describedby"], open && text && descriptionId].filter(Boolean).join(" ") || undefined
+  // A disabled control cannot receive focus or pointer events. Its wrapper can.
+  const target = disabledTarget === undefined ? children : (
+    <span tabIndex={disabledTarget && text ? 0 : undefined}
+      className={cn("inline-flex min-w-0 [&>:disabled]:pointer-events-none", wrapperClassName)}>
+      {children}
+    </span>
+  )
+  return (
+    <Tooltip disabled={!text} onOpenChange={setOpen}>
+      <TooltipPrimitive.Trigger tabIndex={focusable && text ? 0 : undefined} {...triggerProps}
+        aria-describedby={describedBy} render={target} />
+      {text && <TooltipContent id={descriptionId} role="tooltip" portalContainer={portalContainer} className="whitespace-pre-wrap wrap-anywhere">{text}</TooltipContent>}
+    </Tooltip>
+  )
+}
+
+export { Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, TooltipHint }

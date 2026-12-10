@@ -25,8 +25,6 @@ export const statusNames = {
   failed: "失败",
   cancelled: "已取消",
 } as const
-export const fieldClass =
-  "h-9 min-w-0 w-full rounded-md border border-input bg-background px-2.5 text-sm outline-none focus:ring-2 focus:ring-ring/40"
 export const sourcesLabel = { asset: "我的图片", inventory: "库存货号", temu: "TEMU 商品" } as const
 export type Source = keyof typeof sourcesLabel
 export async function uploadMedia(file: File) {

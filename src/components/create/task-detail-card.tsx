@@ -27,6 +27,7 @@ import {
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
+  TooltipHint,
 } from "@/components/ui/tooltip"
 import { cn, generationDurationMs, toImageSrc } from "@/lib/utils"
 import { ResultPrompt } from "./result-prompt"
@@ -431,36 +432,39 @@ export function TaskDetailCard({
         {/* 参考图缩略图（点击打开放大查看器；多张时右上角蓝色角标数量；
             过期显示感叹号） */}
         {refThumb && !refExpired ? (
-          <button
-            type="button"
-            onClick={() => {
-              setRefViewerIndex(0)
-              setRefViewerOpen(true)
-            }}
-            title="查看参考图"
-            className="relative block shrink-0 cursor-zoom-in rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              ref={thumbRef}
-              src={toImageSrc(refThumb, { width: 96 })}
-              alt="参考图"
-              className="size-10 rounded-md border object-cover"
-              onError={() => setRefExpired(true)}
-            />
-            {refImages.length > 1 && (
-              <span className="absolute -right-1.5 -top-1.5 flex size-4 items-center justify-center rounded-full bg-blue-600 text-[10px] font-medium tabular-nums text-white shadow-sm">
-                {refImages.length}
-              </span>
-            )}
-          </button>
+          <TooltipHint text="查看参考图">
+            <button
+              type="button"
+              onClick={() => {
+                setRefViewerIndex(0)
+                setRefViewerOpen(true)
+              }}
+              aria-label="查看参考图"
+              className="relative block shrink-0 cursor-zoom-in rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                ref={thumbRef}
+                src={toImageSrc(refThumb, { width: 96 })}
+                alt="参考图"
+                className="size-10 rounded-md border object-cover"
+                onError={() => setRefExpired(true)}
+              />
+              {refImages.length > 1 && (
+                <span className="absolute -right-1.5 -top-1.5 flex size-4 items-center justify-center rounded-full bg-blue-600 text-[10px] font-medium tabular-nums text-white shadow-sm">
+                  {refImages.length}
+                </span>
+              )}
+            </button>
+          </TooltipHint>
         ) : refThumb && refExpired ? (
-          <div
-            className="flex size-10 shrink-0 items-center justify-center rounded-md bg-muted"
-            title="参考图已过期"
-          >
-            <TriangleAlert className="size-4 text-amber-500" />
-          </div>
+          <TooltipHint text="参考图已过期" focusable>
+            <div
+              className="flex size-10 shrink-0 items-center justify-center rounded-md bg-muted"
+            >
+              <TriangleAlert className="size-4 text-amber-500" />
+            </div>
+          </TooltipHint>
         ) : null}
 
         <div className="relative min-w-0 flex-1">
@@ -556,27 +560,31 @@ export function TaskDetailCard({
                 {/* 悬浮右上角操作：下载 / 放大（打开放大查看器）；
                     触屏设备（无 hover）常显，保证可达 */}
                 <div className="absolute right-1 top-1 z-10 flex gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
-                  <button
-                    type="button"
-                    title="下载"
-                    onClick={() =>
-                      downloadImageFile(url, `hanxing-${Date.now()}-${i + 1}`)
-                    }
-                    className="flex size-7 items-center justify-center rounded-md bg-black/55 text-white backdrop-blur-sm transition-colors hover:bg-black/75"
-                  >
-                    <Download className="size-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    title="放大"
-                    onClick={() => {
-                      setViewerIndex(i)
-                      setViewerOpen(true)
-                    }}
-                    className="flex size-7 items-center justify-center rounded-md bg-black/55 text-white backdrop-blur-sm transition-colors hover:bg-black/75"
-                  >
-                    <Maximize2 className="size-3.5" />
-                  </button>
+                  <TooltipHint text="下载">
+                    <button
+                      type="button"
+                      aria-label="下载"
+                      onClick={() =>
+                        downloadImageFile(url, `hanxing-${Date.now()}-${i + 1}`)
+                      }
+                      className="flex size-7 items-center justify-center rounded-md bg-black/55 text-white backdrop-blur-sm transition-colors hover:bg-black/75"
+                    >
+                      <Download className="size-3.5" />
+                    </button>
+                  </TooltipHint>
+                  <TooltipHint text="放大">
+                    <button
+                      type="button"
+                      aria-label="放大"
+                      onClick={() => {
+                        setViewerIndex(i)
+                        setViewerOpen(true)
+                      }}
+                      className="flex size-7 items-center justify-center rounded-md bg-black/55 text-white backdrop-blur-sm transition-colors hover:bg-black/75"
+                    >
+                      <Maximize2 className="size-3.5" />
+                    </button>
+                  </TooltipHint>
                 </div>
               </div>
             )
@@ -665,12 +673,14 @@ export function TaskDetailCard({
         )}
 
         <DropdownMenu>
-          <DropdownMenuTrigger
-            className="inline-flex size-8 items-center justify-center rounded-md border border-border/60 bg-card/80 text-muted-foreground shadow-sm transition-colors hover:bg-accent hover:text-foreground"
-            title="更多操作"
-          >
-            <MoreHorizontal className="size-4" />
-          </DropdownMenuTrigger>
+          <TooltipHint text="更多操作">
+            <DropdownMenuTrigger
+              className="inline-flex size-8 items-center justify-center rounded-md border border-border/60 bg-card/80 text-muted-foreground shadow-sm transition-colors hover:bg-accent hover:text-foreground"
+              aria-label="更多操作"
+            >
+              <MoreHorizontal className="size-4" />
+            </DropdownMenuTrigger>
+          </TooltipHint>
           {/* 弹层去掉默认 p-1 内边距：总高与「更多」按钮（h-8=32px）一致，
               菜单项撑满弹层并以 rounded-lg 对齐弹层圆角 */}
           <DropdownMenuContent

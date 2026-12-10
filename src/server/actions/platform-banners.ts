@@ -132,7 +132,7 @@ export async function updateBannerAction(input: BannerActionInput & { id: string
       countdownEndsAt: toDate(d.countdownEndsAt),
       startsAt: toDate(d.startsAt),
       endsAt: toDate(d.endsAt),
-      sortOrder: d.sortOrder ?? 0,
+      sortOrder: d.sortOrder,
       isActive: d.isActive ?? true,
       updatedAt: new Date(),
     })

@@ -1,3 +1,4 @@
+import { TooltipHint } from "@/components/ui/tooltip"
 import { formatDateTime } from "@/lib/datetime"
 import { listEnterpriseVideoActivity, VIDEO_STATUS_LABELS } from "@/server/services/enterprise-operations"
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card"
@@ -17,7 +18,9 @@ export async function VideoActivityTable({ enterpriseId, page, basePath, query, 
         <TableBody>{items.map((row) => (
           <TableRow key={row.id}>
             <TableCell>{formatDateTime(row.createdAt)}</TableCell>
-            <TableCell>{row.username}<div className="text-xs text-muted-foreground" title={row.id}>{row.id.slice(0, 8)}</div></TableCell>
+            <TableCell>{row.username}<TooltipHint text={row.id} focusable>
+              <div className="text-xs text-muted-foreground">{row.id.slice(0, 8)}</div>
+            </TooltipHint></TableCell>
             <TableCell>{row.model}</TableCell>
             <TableCell>{VIDEO_STATUS_LABELS[row.status]}</TableCell>
             <TableCell>{row.requestedSeconds}s · {row.requestedResolution}<div className="text-xs text-muted-foreground">{row.actualSeconds != null ? `${row.actualSeconds}s · ${row.actualResolution ?? "待核对"}` : "—"}</div></TableCell>

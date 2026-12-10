@@ -1,5 +1,6 @@
 "use client"
 
+import { DateField } from "@/components/shared/date-field"
 import * as React from "react"
 import { DashRing } from "@/components/ui/dash-ring"
 import { toast } from "sonner"
@@ -66,13 +67,7 @@ export function FactoryShipDialog({
           </div>
           <div className="grid gap-1.5">
             <Label htmlFor="fs-date">发货日期 *</Label>
-            <Input
-              id="fs-date"
-              type="date"
-              value={shipDate}
-              onChange={(e) => setShipDate(e.target.value)}
-              className="h-9"
-            />
+            <DateField id="fs-date" value={shipDate} onValueChange={setShipDate} className="h-9" />
           </div>
         </div>
         {order && <WaybillFields orderId={order.id} disabled={pending} onChange={setLogistics} />}

@@ -29,6 +29,7 @@ import {
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
+  TooltipHint,
 } from "@/components/ui/tooltip"
 
 /** 模板配图（抽象渐变图，与内容无强关联，两条交替使用） */
@@ -135,14 +136,15 @@ function ModelContributors({ quote }: { quote: string }) {
           { label: "OpenAI", node: <OpenAI size={13} color="#FFFFFF" /> },
           { label: "GLM", node: <Zhipu.Color size={13} /> },
         ].map(({ label, node }) => (
-          <span
-            key={label}
-            aria-hidden
-            title={label}
-            className="flex size-6 items-center justify-center rounded-full border border-neutral-700 bg-neutral-800"
-          >
-            {node}
-          </span>
+          <TooltipHint key={label} text={label} focusable>
+            <span
+              role="img"
+              aria-label={label}
+              className="flex size-6 items-center justify-center rounded-full border border-neutral-700 bg-neutral-800"
+            >
+              {node}
+            </span>
+          </TooltipHint>
         ))}
       </div>
       <span className="truncate text-sm text-white/60">{quote}</span>

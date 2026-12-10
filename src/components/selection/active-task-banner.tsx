@@ -1,5 +1,6 @@
 "use client"
 
+import { TruncateTooltip } from "@/components/ui/truncate-tooltip"
 import * as React from "react"
 import Link from "next/link"
 import { ExternalLink } from "lucide-react"
@@ -62,9 +63,7 @@ export function SelectionActiveTaskBanner({ initialTasks }: { initialTasks: Bann
       {tasks.map((t) => (
         <div key={t.id} className="flex flex-wrap items-center gap-3 text-sm">
           <span className="font-medium">{platformLabel(t.platform)}</span>
-          <span className="max-w-48 truncate text-muted-foreground" title={t.keyword ?? ""}>
-            {t.keyword || "—"}
-          </span>
+          <TruncateTooltip as="span" text={t.keyword || "—"} className="max-w-48 truncate text-muted-foreground" />
           <Progress value={t.progress} className="h-1.5 max-w-56" />
           <span className="text-xs text-muted-foreground">
             {compactNumber(t.fetchedCount)}/{t.maxResults} 条 · {t.progress}%

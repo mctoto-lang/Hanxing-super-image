@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import { useEffect, useRef, useState } from "react"
 import type { EmotionGroup, EmotionSummary, GrokBallEngine } from "./engine/grok-ball"
 import { Button } from "@/components/ui/button"
@@ -84,12 +85,7 @@ export function EmotionPickerPanel({
       <div
         className={cn(
           "max-h-[52vh] space-y-3 overflow-y-auto overscroll-contain pr-0.5",
-          "[scrollbar-width:thin] [scrollbar-color:transparent_transparent]",
-          "hover:[scrollbar-color:var(--color-border)_transparent]",
-          "[&::-webkit-scrollbar]:w-1.5",
-          "[&::-webkit-scrollbar-track]:bg-transparent",
-          "[&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-transparent [&::-webkit-scrollbar-thumb]:transition-colors",
-          "hover:[&::-webkit-scrollbar-thumb]:bg-border",
+          "[&:not(:hover)]:[--scrollbar-thumb-color:transparent]",
         )}
       >
         {meta.groups
@@ -105,31 +101,31 @@ export function EmotionPickerPanel({
                 {meta.emotions
                   .filter((emotion) => emotion.group === group.key)
                   .map((emotion) => (
-                    <button
-                      key={emotion.id}
-                      type="button"
-                      title={emotion.desc ? `${emotion.name} · ${emotion.desc}` : emotion.name}
-                      aria-label={`切换表情：${emotion.name}`}
-                      aria-pressed={currentId === emotion.id}
-                      onClick={() => onSelect(emotion.id)}
-                      className={cn(
-                        "relative flex aspect-square items-center justify-center rounded-lg border transition-colors",
-                        currentId === emotion.id
-                          ? "border-primary bg-primary/10"
-                          : "border-transparent hover:border-border hover:bg-muted",
-                      )}
-                    >
-                      <div
-                        className="h-8 w-8"
-                        ref={(el) => {
-                          if (el) cellRefs.current.set(emotion.id, el)
-                          else cellRefs.current.delete(emotion.id)
-                        }}
-                      />
-                      <span className="absolute inset-x-0 bottom-0.5 truncate px-0.5 text-center text-[9px] leading-none text-muted-foreground">
-                        {emotion.name}
-                      </span>
-                    </button>
+                    <TooltipHint key={emotion.id} text={emotion.desc ? `${emotion.name} · ${emotion.desc}` : emotion.name}>
+                      <button
+                        type="button"
+                        aria-label={`切换表情：${emotion.name}`}
+                        aria-pressed={currentId === emotion.id}
+                        onClick={() => onSelect(emotion.id)}
+                        className={cn(
+                          "relative flex aspect-square items-center justify-center rounded-lg border transition-colors",
+                          currentId === emotion.id
+                            ? "border-primary bg-primary/10"
+                            : "border-transparent hover:border-border hover:bg-muted",
+                        )}
+                      >
+                        <div
+                          className="h-8 w-8"
+                          ref={(el) => {
+                            if (el) cellRefs.current.set(emotion.id, el)
+                            else cellRefs.current.delete(emotion.id)
+                          }}
+                        />
+                        <span className="absolute inset-x-0 bottom-0.5 truncate px-0.5 text-center text-[9px] leading-none text-muted-foreground">
+                          {emotion.name}
+                        </span>
+                      </button>
+                    </TooltipHint>
                   ))}
               </div>
             </section>

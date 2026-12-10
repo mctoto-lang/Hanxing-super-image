@@ -8,6 +8,32 @@ import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react"
 
 const Select = SelectPrimitive.Root
 
+/** 简单表单和筛选器共用的字符串单选框。 */
+function SelectField<Value extends string>({
+  label, items, className, name, value, defaultValue, onValueChange,
+}: {
+  label: string
+  items: { value: Value; label: string }[]
+  className?: string
+  name?: string
+  value?: Value
+  defaultValue?: Value
+  onValueChange?: (value: Value) => void
+}) {
+  const initial = value === undefined ? (items.find(item => item.value === defaultValue) ?? items[0])?.value : undefined
+  return (
+    <Select key={initial} name={name} items={items} value={value} defaultValue={initial}
+      onValueChange={next => { if (next !== null) onValueChange?.(next) }}>
+      <SelectTrigger aria-label={label} className={className}>
+        <SelectValue className="min-w-0 truncate" />
+      </SelectTrigger>
+      <SelectContent className="w-max min-w-(--anchor-width) max-w-(--available-width)">
+        {items.map(item => <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>)}
+      </SelectContent>
+    </Select>
+  )
+}
+
 function SelectGroup({ className, ...props }: SelectPrimitive.Group.Props) {
   return (
     <SelectPrimitive.Group
@@ -190,6 +216,7 @@ function SelectScrollDownButton({
 
 export {
   Select,
+  SelectField,
   SelectContent,
   SelectGroup,
   SelectItem,

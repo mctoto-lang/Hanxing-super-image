@@ -1,17 +1,23 @@
 "use client"
 
+import { SliderField } from "@/components/ui/slider"
+import { TooltipHint } from "@/components/ui/tooltip"
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react"
 import { Download, Info, Maximize, Pause, Play, RotateCcw, RotateCw, Volume2, VolumeX, ZoomIn, ZoomOut } from "lucide-react"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { VideoWorkDetails, downloadVideoUrl, type VideoClip } from "./work-details"
 
 const tool = "inline-flex size-8 shrink-0 items-center justify-center rounded-full text-white/90 transition-colors hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-white disabled:opacity-30"
+const mediaSlider = "[&_[data-slot=slider-track]]:h-1 [&_[data-slot=slider-track]]:bg-white/35 [&_[data-slot=slider-range]]:bg-white [&_[data-slot=slider-thumb]]:size-3 [&_[data-slot=slider-thumb]]:border-white [&_[data-slot=slider-thumb]]:bg-white"
 const divider = "mx-1 h-4 w-px bg-white/25"
 const levels = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8]
+const seekDirection: Record<string, number | undefined> = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }
 const clock = (seconds: number) => Math.floor(seconds / 60) + ":" + String(Math.floor(seconds % 60)).padStart(2, "0")
 
-function Tool({ label, children, onClick, disabled }: { label: string; children: ReactNode; onClick: () => void; disabled?: boolean }) {
-  return <button type="button" title={label} aria-label={label} className={tool} disabled={disabled} onClick={onClick}>{children}</button>
+function Tool({ label, children, onClick, disabled, container }: { container: RefObject<HTMLDivElement | null>; label: string; children: ReactNode; onClick: () => void; disabled?: boolean }) {
+  return <TooltipHint text={label} portalContainer={container} disabledTarget={!!disabled}>
+    <button type="button" aria-label={label} className={tool} disabled={disabled} onClick={onClick}>{children}</button>
+  </TooltipHint>
 }
 
 export function VideoPreview({ clip, player, start, onPlay, onClose }: {
@@ -70,31 +76,46 @@ export function VideoPreview({ clip, player, start, onPlay, onClose }: {
     </div>
     <div ref={tools} className="absolute inset-x-3 bottom-5 z-10 flex flex-col items-center gap-2">
       <div className="flex h-10 w-full max-w-lg items-center gap-1.5 rounded-full bg-black/60 px-2 text-xs tabular-nums text-white backdrop-blur">
-        <Tool label={playing ? "暂停" : "播放"} onClick={togglePlayback}>{playing ? <Pause size={16} /> : <Play size={16} />}</Tool>
+        <Tool container={tools} label={playing ? "暂停" : "播放"} onClick={togglePlayback}>{playing ? <Pause size={16} /> : <Play size={16} />}</Tool>
         <span>{clock(time)}</span>
-        <input type="range" aria-label="播放进度" min={0} max={duration || 1} step="any" value={time} disabled={!duration}
-          className="min-w-10 flex-1 accent-white" onChange={e => { if (player.current) player.current.currentTime = e.currentTarget.valueAsNumber }} />
+        <SliderField label="播放进度" valueText={clock(time)} min={0} max={duration || 1} step={0.001} largeStep={1}
+          value={time} disabled={!duration} className={"min-w-10 flex-1 " + mediaSlider}
+          onKeyDownCapture={event => {
+            const direction = seekDirection[event.key]
+            if (!direction || !player.current || !duration) return
+            event.preventDefault()
+            event.stopPropagation()
+            // 拖动保留毫秒精度，方向键按进度条长度的 1% 移动。
+            const delta = duration * (event.shiftKey ? 0.1 : 0.01) * direction
+            player.current.currentTime = Math.min(duration, Math.max(0, player.current.currentTime + delta))
+          }}
+          onValueChange={value => { if (player.current) player.current.currentTime = value }} />
         <span>{clock(duration)}</span>
-        <Tool label={muted ? "开启声音" : "静音"} onClick={() => { if (player.current) player.current.muted = !player.current.muted }}>
+        <Tool container={tools} label={muted ? "开启声音" : "静音"} onClick={() => { if (player.current) player.current.muted = !player.current.muted }}>
           {muted || !volume ? <VolumeX size={16} /> : <Volume2 size={16} />}</Tool>
-        <input type="range" aria-label="音量" min={0} max={1} step={0.05} value={muted ? 0 : volume} className="hidden w-12 accent-white sm:block"
-          onChange={e => { if (player.current) { player.current.muted = false; player.current.volume = e.currentTarget.valueAsNumber } }} />
-        <Tool label="切换全屏" onClick={() => {
+        <SliderField label="音量" valueText={Math.round((muted ? 0 : volume) * 100) + "%"} min={0} max={1} step={0.05}
+          value={muted ? 0 : volume} className={"hidden w-12 sm:flex " + mediaSlider}
+          onValueChange={value => { if (player.current) { player.current.muted = false; player.current.volume = value } }} />
+        <Tool container={tools} label="切换全屏" onClick={() => {
           const dialog = stage.current?.closest<HTMLElement>('[role="dialog"]')
           if (document.fullscreenElement) void document.exitFullscreen().catch(() => {})
           else void dialog?.requestFullscreen?.().catch(() => {})
         }}><Maximize size={15} /></Tool>
       </div>
       <div role="toolbar" aria-label="视频预览工具" className="flex items-center gap-0.5 rounded-full bg-black/60 px-2.5 py-1.5 text-white shadow-lg backdrop-blur">
-        <Tool label="向左旋转 90°" onClick={() => setAngle(a => (a + 270) % 360)}><RotateCcw size={16} /></Tool>
-        <Tool label="向右旋转 90°" onClick={() => setAngle(a => (a + 90) % 360)}><RotateCw size={16} /></Tool>
+        <Tool container={tools} label="向左旋转 90°" onClick={() => setAngle(a => (a + 270) % 360)}><RotateCcw size={16} /></Tool>
+        <Tool container={tools} label="向右旋转 90°" onClick={() => setAngle(a => (a + 90) % 360)}><RotateCw size={16} /></Tool>
         <span className={divider} />
-        <Tool label="缩小" disabled={zoom === 0} onClick={() => setZoom(z => z - 1)}><ZoomOut size={16} /></Tool>
+        <Tool container={tools} label="缩小" disabled={zoom === 0} onClick={() => setZoom(z => z - 1)}><ZoomOut size={16} /></Tool>
         <span className="w-11 text-center text-xs tabular-nums">{Math.round(levels[zoom]! * 100)}%</span>
-        <Tool label="放大" disabled={zoom === levels.length - 1} onClick={() => setZoom(z => z + 1)}><ZoomIn size={16} /></Tool>
+        <Tool container={tools} label="放大" disabled={zoom === levels.length - 1} onClick={() => setZoom(z => z + 1)}><ZoomIn size={16} /></Tool>
         <span className={divider} />
-        <a href={clip.work ? downloadVideoUrl(clip.url) : clip.url} download aria-label="下载视频" title="下载视频" className={tool}><Download size={16} /></a>
-        <Popover><PopoverTrigger aria-label="详细信息" title="详细信息" className={tool}><Info size={16} /></PopoverTrigger>
+        <TooltipHint text="下载视频" portalContainer={tools}>
+          <a href={clip.work ? downloadVideoUrl(clip.url) : clip.url} download aria-label="下载视频" className={tool}><Download size={16} /></a>
+        </TooltipHint>
+        <Popover><TooltipHint text="详细信息" portalContainer={tools}>
+          <PopoverTrigger aria-label="详细信息" className={tool}><Info size={16} /></PopoverTrigger>
+        </TooltipHint>
           <PopoverContent portalContainer={tools} side="top" align="end" className="max-h-[60dvh] w-80 max-w-[90vw] overflow-y-auto p-4">
             {clip.work ? <VideoWorkDetails work={clip.work} /> : <p className="text-sm">{clip.title}</p>}
           </PopoverContent></Popover>

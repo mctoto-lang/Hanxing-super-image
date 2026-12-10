@@ -1,5 +1,7 @@
 "use client"
 
+import { TruncateTooltip } from "@/components/ui/truncate-tooltip"
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { ArrowDown, ArrowUp, Crosshair, Play, Star } from "lucide-react"
 import {
@@ -54,9 +56,7 @@ function Cell({
       )
     case "title":
       return (
-        <div className="line-clamp-2 max-w-[420px] min-w-[200px] text-xs leading-snug font-normal whitespace-normal" title={item.title ?? ""}>
-          {item.title ?? "（无标题）"}
-        </div>
+        <TruncateTooltip as="div" text={item.title ?? "（无标题）"} className="line-clamp-2 max-w-[420px] min-w-[200px] text-xs leading-snug font-normal whitespace-normal" />
       )
     case "price":
       return (
@@ -110,9 +110,7 @@ function Cell({
       )
     case "seller":
       return item.sellerName ? (
-        <span className="line-clamp-1 max-w-32 text-xs" title={item.sellerName}>
-          {item.sellerName}
-        </span>
+        <TruncateTooltip as="span" text={item.sellerName} className="line-clamp-1 max-w-32 text-xs" />
       ) : (
         <span className="text-muted-foreground">—</span>
       )
@@ -216,19 +214,20 @@ export function ResultTable({
                       <TableCell key={col.kind} onClick={(e) => e.stopPropagation()}>
                         <div className="flex items-center gap-1">
                           {onAddMonitor && canMonitorItem(item) ? (
-                            <button
-                              type="button"
-                              aria-label={monitored ? "已在竞品监控中" : "加入竞品监控"}
-                              title={monitored ? "已在竞品监控中" : "加入竞品监控"}
-                              className={cn(
-                                "rounded-md p-1 transition-colors",
-                                monitored ? "text-sky-500" : "text-muted-foreground hover:text-foreground",
-                              )}
-                              aria-disabled={monitored}
-                              onClick={() => { if (!monitored) onAddMonitor(item) }}
-                            >
-                              <Crosshair className="size-3.5" />
-                            </button>
+                            <TooltipHint text={monitored ? "已在竞品监控中" : "加入竞品监控"}>
+                              <button
+                                type="button"
+                                aria-label={monitored ? "已在竞品监控中" : "加入竞品监控"}
+                                className={cn(
+                                  "rounded-md p-1 transition-colors",
+                                  monitored ? "text-sky-500" : "text-muted-foreground hover:text-foreground",
+                                )}
+                                aria-disabled={monitored}
+                                onClick={() => { if (!monitored) onAddMonitor(item) }}
+                              >
+                                <Crosshair className="size-3.5" />
+                              </button>
+                            </TooltipHint>
                           ) : null}
                           <button
                             type="button"

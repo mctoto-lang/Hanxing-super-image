@@ -890,6 +890,13 @@
       "when": 1796774400001,
       "tag": "0126_temu_packing_submissions",
       "breakpoints": true
+    },
+    {
+      "idx": 127,
+      "version": "7",
+      "when": 1796774400002,
+      "tag": "0127_open_platform_key_management",
+      "breakpoints": true
     }
   ]
 }

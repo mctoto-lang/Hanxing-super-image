@@ -1,5 +1,6 @@
 "use client"
 
+import { SliderField } from "@/components/ui/slider"
 import { useEffect, useMemo, useRef, useState } from "react"
 import {
   Dialog,
@@ -903,16 +904,9 @@ export function NewTaskDialog({ open, onOpenChange, onCreated }: Props) {
                             {scoreThreshold} 分
                           </span>
                         </div>
-                        <input
-                          type="range"
-                          min={THRESHOLD_MIN}
-                          max={THRESHOLD_MAX}
-                          step={5}
-                          value={scoreThreshold}
-                          onChange={(e) =>
-                            setScoreThreshold(Number(e.target.value))
-                          }
-                          className="w-full accent-blue-600"
+                        <SliderField
+                          label="评分阈值" valueText={scoreThreshold + " 分"} min={THRESHOLD_MIN} max={THRESHOLD_MAX}
+                          step={5} value={scoreThreshold} onValueChange={setScoreThreshold}
                         />
                         <p className="text-[11px] leading-4 text-muted-foreground">
                           内容对齐 / 审美风格 / 成套一致三维及格线统一取该值（

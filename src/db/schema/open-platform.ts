@@ -8,10 +8,13 @@ export const openConnections = pgTable("open_platform_connection", {
   enterpriseId: uuid("enterprise_id").notNull().references(() => enterprises.id, { onDelete: "cascade" }),
   name: varchar("name", { length: 80 }).notNull(),
   keyHash: varchar("key_hash", { length: 64 }).notNull().unique(),
+  encryptedKey: text("encrypted_key"),
   scopes: text("scopes").array().notNull(),
   createdBy: uuid("created_by").notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  disabledAt: timestamp("disabled_at", { withTimezone: true }),
   revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
 }, (t) => [
   unique("open_connection_tenant_key").on(t.id, t.enterpriseId),
   index("open_connection_tenant_time").on(t.enterpriseId, t.createdAt),

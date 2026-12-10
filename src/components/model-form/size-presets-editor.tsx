@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { Plus, Trash2 } from "lucide-react"
 import { Input } from "@/components/ui/input"
@@ -117,18 +118,20 @@ export function SizePresetsEditor({
               onCheckedChange={(v) => update(i, { enabled: v })}
               aria-label="启用该比例"
             />
-            <button
-              type="button"
-              title="点击切换图标样式：描边框 / 实底块 / 形状图标"
-              onClick={() => update(i, { icon: nextIconStyle(preset.icon) })}
-              className="shrink-0 cursor-pointer rounded p-0.5 text-muted-foreground transition-colors hover:text-foreground"
-            >
-              <RatioIcon
-                size={{ width: Number(preset.width), height: Number(preset.height) }}
-                icon={preset.icon ?? "outline"}
-                boxSize={22}
-              />
-            </button>
+            <TooltipHint text="点击切换图标样式：描边框 / 实底块 / 形状图标">
+              <button
+                type="button"
+                aria-label="点击切换图标样式：描边框 / 实底块 / 形状图标"
+                onClick={() => update(i, { icon: nextIconStyle(preset.icon) })}
+                className="shrink-0 cursor-pointer rounded p-0.5 text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <RatioIcon
+                  size={{ width: Number(preset.width), height: Number(preset.height) }}
+                  icon={preset.icon ?? "outline"}
+                  boxSize={22}
+                />
+              </button>
+            </TooltipHint>
             <Input
               value={preset.ratio ?? ""}
               onChange={(e) => update(i, { ratio: e.target.value })}

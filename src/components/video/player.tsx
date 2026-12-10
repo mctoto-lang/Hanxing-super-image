@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react"
 import { Maximize2, Play } from "lucide-react"
 import { useHydrated } from "@/hooks/use-hydrated"
@@ -93,14 +94,16 @@ export function VideoPlayer({ clip, clips = [clip], thumbnail = false, showPlayI
       }}
       onPlay={(e) => pauseOthers(e.currentTarget)} preload={poster ? "none" : "metadata"} controls={!thumbnail} playsInline
       className={"block size-full " + (poster ? "object-cover" : "object-contain")} />
-    <button type="button" disabled={!open && !onSelect} aria-label={(onSelect ? "选择视频：" : "放大查看视频：") + clip.title} aria-pressed={onSelect ? selected : undefined} title={onSelect ? "选择视频" : "放大查看视频"}
-      className={thumbnail ? "absolute inset-0 grid place-items-center text-white" :
-        "absolute inset-x-0 top-0 bottom-14 cursor-zoom-in rounded-t-xl text-white focus-visible:outline-2 focus-visible:outline-primary"}
-      onClick={(e) => { if (onSelect) onSelect(); else enlarge(e.currentTarget) }}>
-      {onSelect || (thumbnail && !showPlayIcon) ? null : thumbnail ? <span className="grid size-8 place-items-center rounded-full bg-black/45 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"><Play className="size-4 fill-white" /></span> :
-        <span className="absolute right-3 top-3 rounded-full bg-black/65 p-2 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
-          <Maximize2 className="size-4" />
-        </span>}
-    </button>
+    <TooltipHint text={onSelect ? "选择视频" : open ? "放大查看视频" : undefined}>
+      <button type="button" disabled={!open && !onSelect} aria-label={(onSelect ? "选择视频：" : "放大查看视频：") + clip.title} aria-pressed={onSelect ? selected : undefined}
+        className={thumbnail ? "absolute inset-0 grid place-items-center text-white" :
+          "absolute inset-x-0 top-0 bottom-14 cursor-zoom-in rounded-t-xl text-white focus-visible:outline-2 focus-visible:outline-primary"}
+        onClick={(e) => { if (onSelect) onSelect(); else enlarge(e.currentTarget) }}>
+        {onSelect || (thumbnail && !showPlayIcon) ? null : thumbnail ? <span className="grid size-8 place-items-center rounded-full bg-black/45 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"><Play className="size-4 fill-white" /></span> :
+          <span className="absolute right-3 top-3 rounded-full bg-black/65 p-2 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
+            <Maximize2 className="size-4" />
+          </span>}
+      </button>
+    </TooltipHint>
   </div>
 }

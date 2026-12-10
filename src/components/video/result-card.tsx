@@ -1,5 +1,8 @@
 "use client"
 
+import { TruncateTooltip } from "@/components/ui/truncate-tooltip"
+import { Textarea } from "@/components/ui/textarea"
+import { TooltipHint } from "@/components/ui/tooltip"
 import { useState } from "react"
 import Link from "next/link"
 import { AlertCircle, Check, Copy, Download, Ellipsis, FileText, Info, PencilLine, RefreshCw, Trash2, XCircle } from "lucide-react"
@@ -35,8 +38,8 @@ function PublishCopy({ row, onSaved }: { row: Work; onSaved: () => void }) {
   const [copy, setCopy] = useState(row.publishCopy ?? "")
   const [saving, setSaving] = useState(false)
   return <>
-    <textarea aria-label="英文发布文案" lang="en" maxLength={4000} value={copy} onChange={e => setCopy(e.target.value)}
-      className="min-h-32 w-full resize-y rounded-md border bg-background p-3 text-sm" placeholder="Write a caption for this video…" />
+    <Textarea aria-label="英文发布文案" lang="en" maxLength={4000} value={copy} onChange={e => setCopy(e.target.value)}
+      className="min-h-32 resize-y p-3" placeholder="Write a caption for this video…" />
     <div className="flex flex-wrap gap-2">
       <Button size="sm" disabled={saving} onClick={async () => {
         setSaving(true)
@@ -82,13 +85,17 @@ export function WorkOperations({ row, direct = false, overlay = false, batchRemo
     {direct && <>
       <Button type="button" size="sm" variant="outline" className={actionClass} disabled={!ready} onClick={edit}><PencilLine size={14} />重新编辑</Button>
       {onRetry && <Button type="button" size="sm" variant="outline" className={actionClass} disabled={!ready || pending} onClick={retry}><RefreshCw size={14} />重新生成</Button>}
-      {batchRemoval && row.status === "queued" && <Button type="button" size="icon-sm" variant="ghost"
-        aria-label="取消排队" title="取消排队" disabled={!ready || cancelling} onClick={cancelQueued}><XCircle size={14} /></Button>}
+      {batchRemoval && row.status === "queued" && <TooltipHint text="取消排队" disabledTarget={!ready || cancelling}>
+        <Button type="button" size="icon-sm" variant="ghost"
+          aria-label="取消排队" disabled={!ready || cancelling} onClick={cancelQueued}><XCircle size={14} /></Button>
+      </TooltipHint>}
     </>}
     <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger disabled={!ready} aria-label="更多操作" title="更多操作" className={cn("inline-flex size-8 shrink-0 items-center justify-center rounded-md border border-border/60 bg-card/80 text-muted-foreground shadow-sm hover:bg-accent hover:text-foreground @max-[13rem]/card:w-7", overlay && "size-7 border-none bg-black/60 text-white hover:bg-black/80 hover:text-white")}>
-        <Ellipsis size={16} />
-      </PopoverTrigger>
+      <TooltipHint text="更多操作" disabledTarget={!ready}>
+        <PopoverTrigger disabled={!ready} aria-label="更多操作" className={cn("inline-flex size-8 shrink-0 items-center justify-center rounded-md border border-border/60 bg-card/80 text-muted-foreground shadow-sm hover:bg-accent hover:text-foreground @max-[13rem]/card:w-7", overlay && "size-7 border-none bg-black/60 text-white hover:bg-black/80 hover:text-white")}>
+          <Ellipsis size={16} />
+        </PopoverTrigger>
+      </TooltipHint>
       <PopoverContent side={direct ? "right" : "bottom"} align="start" className="w-36 gap-0.5 p-1">
         {!direct && <><button type="button" className={menuItem} onClick={edit}><PencilLine size={14} />重新编辑</button>
           {onRetry && <button type="button" className={menuItem + " disabled:opacity-40"} onClick={retry} disabled={pending}><RefreshCw size={14} />重新生成</button>}</>}
@@ -97,10 +104,12 @@ export function WorkOperations({ row, direct = false, overlay = false, batchRemo
         {row.resultUrl && <a className={menuItem} href={downloadVideoUrl(row.resultUrl)} download onClick={() => setOpen(false)}><Download size={14} />下载视频</a>}
         {batchRemoval && <>
           {!row.resultUrl && <button type="button" disabled className={menuItem + " opacity-45"}><Download size={14} />下载视频</button>}
-          <button type="button" disabled={!batchRemoval.enabled} title={batchRemoval.enabled ? undefined : "请等整批视频结束后再删除"}
-            className={menuItem + " text-destructive disabled:cursor-not-allowed disabled:opacity-45"} onClick={() => {
-              setOpen(false); batchRemoval.request()
-            }}><Trash2 size={14} />删除该批次结果</button>
+          <TooltipHint text={batchRemoval.enabled ? undefined : "请等整批视频结束后再删除"} disabledTarget={!batchRemoval.enabled}>
+            <button type="button" disabled={!batchRemoval.enabled}
+              className={menuItem + " text-destructive disabled:cursor-not-allowed disabled:opacity-45"} onClick={() => {
+                setOpen(false); batchRemoval.request()
+              }}><Trash2 size={14} />删除该批次结果</button>
+          </TooltipHint>
         </>}
         {!batchRemoval && row.scenario === "batch" && <Link className={menuItem} href={"/video/works?batch=" + row.batchId}>查看同批任务</Link>}
         {!batchRemoval && row.status === "queued" && <button type="button" className={menuItem} disabled={cancelling} onClick={cancelQueued}><XCircle size={14} />取消排队</button>}
@@ -118,7 +127,7 @@ export function WorkOperations({ row, direct = false, overlay = false, batchRemo
 }
 
 export function WorkHeading({ row }: { row: Work }) {
-  return <p className="line-clamp-2 min-w-0 whitespace-pre-wrap break-words text-sm font-medium leading-relaxed" title={row.prompt}>{row.prompt}</p>
+  return <TruncateTooltip text={row.prompt} className="line-clamp-2 min-w-0 whitespace-pre-wrap break-words text-sm font-medium leading-relaxed" />
 }
 
 export function VideoResultCard({ row, clips, batchRemoval, ...actions }: WorkActions & {
@@ -137,13 +146,13 @@ export function VideoResultCard({ row, clips, batchRemoval, ...actions }: WorkAc
         </div> : <div role="status" style={{ aspectRatio: ratio }} className="flex min-h-14 max-h-40 items-center justify-center gap-2 rounded-lg border border-dashed bg-muted/35 p-3 text-xs text-muted-foreground">
           <AlertCircle size={15} />{statusNames[row.status]}
         </div>}
-      {!timeline && <Popover><PopoverTrigger openOnHover delay={130} closeDelay={160} aria-label="生成参数摘要" title="生成参数摘要"
+      {!timeline && <Popover><PopoverTrigger openOnHover delay={130} closeDelay={160} aria-label="生成参数摘要"
         className="absolute top-1.5 right-1.5 grid size-7 place-items-center rounded-md bg-black/65 text-white opacity-0 transition-opacity group-hover/clip:opacity-100 group-focus-within/clip:opacity-100 aria-expanded:opacity-100 [@media(hover:none)]:opacity-100"><Info size={14} /></PopoverTrigger>
         <PopoverContent side="top" align="end" className="w-fit max-w-[85vw] gap-1.5 p-3 text-xs">
           <strong className="font-medium">{row.modelName}</strong><span className="text-muted-foreground">{row.aspectRatio} · {row.requestedResolution.toUpperCase()} · {row.requestedSeconds} 秒</span>
         </PopoverContent></Popover>}
     </div>
-    {row.error && <p title={row.error} className="mt-2 line-clamp-2 break-words rounded-md bg-destructive/8 px-2 py-1.5 text-xs text-destructive">{row.error}</p>}
+    {row.error && <TruncateTooltip text={row.error} className="mt-2 line-clamp-2 break-words rounded-md bg-destructive/8 px-2 py-1.5 text-xs text-destructive" />}
     <div className="mt-2 flex flex-wrap items-center gap-1"><WorkOperations row={row} direct batchRemoval={batchRemoval} {...actions} /></div>
   </article>
 }

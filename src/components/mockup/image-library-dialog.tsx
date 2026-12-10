@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { Check, ListChecks, RefreshCw } from "lucide-react"
 import { DashRing } from "@/components/ui/dash-ring"
@@ -547,34 +548,35 @@ export function ImageLibraryDialog({
                   const selected = selIdx >= 0
                   const marqueeHit = batchMode && marqueeUrls.has(img.imageUrl)
                   return (
-                    <button
-                      key={img.id}
-                      type="button"
-                      ref={(el) => {
-                        if (el) tileEls.current.set(img.imageUrl, el)
-                        else tileEls.current.delete(img.imageUrl)
-                      }}
-                      className={cn(
-                        "group relative aspect-square overflow-hidden rounded-md border bg-muted transition hover:border-primary",
-                        selected && "border-primary ring-1 ring-primary",
-                        marqueeHit && "ring-2 ring-primary",
-                      )}
-                      title={img.fileName ?? ""}
-                      onClick={() => handleTileClick(img)}
-                      onMouseEnter={() => openPreview(img)}
-                      onMouseLeave={() => setHoverPreview(null)}
-                    >
-                      <SmartImage
-                        src={toImageSrc(img.imageUrl, { width: 200 })}
-                        alt={img.fileName ?? "图片"}
-                        className="size-full object-cover"
-                      />
-                      {selected ? (
-                        <span className="absolute right-1 top-1 flex size-5 items-center justify-center rounded-full bg-primary text-[10px] font-medium text-primary-foreground">
-                          {selIdx + 1}
-                        </span>
-                      ) : null}
-                    </button>
+                    <TooltipHint key={img.id} text={img.fileName ?? ""}>
+                      <button
+                        type="button"
+                        ref={(el) => {
+                          if (el) tileEls.current.set(img.imageUrl, el)
+                          else tileEls.current.delete(img.imageUrl)
+                        }}
+                        className={cn(
+                          "group relative aspect-square overflow-hidden rounded-md border bg-muted transition hover:border-primary",
+                          selected && "border-primary ring-1 ring-primary",
+                          marqueeHit && "ring-2 ring-primary",
+                        )}
+                        aria-label={img.fileName ?? ""}
+                        onClick={() => handleTileClick(img)}
+                        onMouseEnter={() => openPreview(img)}
+                        onMouseLeave={() => setHoverPreview(null)}
+                      >
+                        <SmartImage
+                          src={toImageSrc(img.imageUrl, { width: 200 })}
+                          alt={img.fileName ?? "图片"}
+                          className="size-full object-cover"
+                        />
+                        {selected ? (
+                          <span className="absolute right-1 top-1 flex size-5 items-center justify-center rounded-full bg-primary text-[10px] font-medium text-primary-foreground">
+                            {selIdx + 1}
+                          </span>
+                        ) : null}
+                      </button>
+                    </TooltipHint>
                   )
                 })}
               </div>

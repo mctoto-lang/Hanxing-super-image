@@ -34,6 +34,7 @@ import {
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
+  TooltipHint,
 } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
 import { toast } from "sonner"
@@ -281,13 +282,15 @@ function ConversationCard({
         </div>
       ) : (
         <DropdownMenu>
-          <DropdownMenuTrigger
-            onClick={(e) => e.stopPropagation()}
-            className="shrink-0 cursor-pointer rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 data-[popup-open]:opacity-100"
-            title="更多操作"
-          >
-            <MoreHorizontal className="size-4" />
-          </DropdownMenuTrigger>
+          <TooltipHint text="更多操作">
+            <DropdownMenuTrigger
+              onClick={(e) => e.stopPropagation()}
+              className="shrink-0 cursor-pointer rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 data-[popup-open]:opacity-100"
+              aria-label="更多操作"
+            >
+              <MoreHorizontal className="size-4" />
+            </DropdownMenuTrigger>
+          </TooltipHint>
           <DropdownMenuContent
             align="end"
             className="w-32"

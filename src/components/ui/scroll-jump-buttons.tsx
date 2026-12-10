@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { ArrowDown, ArrowUp } from "lucide-react"
 
@@ -184,60 +185,62 @@ export function ScrollJumpButtons({
       ref={rootRef}
       className={cn("sticky bottom-5 right-5 ml-auto mr-5 mb-5 flex w-fit flex-col gap-2", className)}
     >
-      <button
-        type="button"
-        onPointerDown={(e) => {
-          if (e.button !== 0) return
-          e.preventDefault() // 防按压拖选文本
-          startPress(-1)
-        }}
-        onPointerUp={() => endPress(true)}
-        onPointerLeave={() => {
-          if (pressRef.current?.dir === -1) endPress(false)
-        }}
-        onPointerCancel={() => {
-          if (pressRef.current?.dir === -1) endPress(false)
-        }}
-        // 触屏长按系统菜单与慢滚冲突
-        onContextMenu={(e) => e.preventDefault()}
-        // 键盘：Enter/Space 等价点按（长按无键盘等价）；隐藏态不响应
-        onKeyDown={(e) => {
-          if (!showUp || (e.key !== "Enter" && e.key !== " ")) return
-          e.preventDefault()
-          el?.scrollTo({ top: 0, behavior: "smooth" })
-        }}
-        className={cn(BTN_BASE, showUp ? VISIBLE : HIDDEN)}
-        aria-label="回到顶部"
-        title="回到顶部（长按持续上滚）"
-      >
-        <ArrowUp className="h-5 w-5" />
-      </button>
-      <button
-        type="button"
-        onPointerDown={(e) => {
-          if (e.button !== 0) return
-          e.preventDefault()
-          startPress(1)
-        }}
-        onPointerUp={() => endPress(true)}
-        onPointerLeave={() => {
-          if (pressRef.current?.dir === 1) endPress(false)
-        }}
-        onPointerCancel={() => {
-          if (pressRef.current?.dir === 1) endPress(false)
-        }}
-        onContextMenu={(e) => e.preventDefault()}
-        onKeyDown={(e) => {
-          if (!showDown || (e.key !== "Enter" && e.key !== " ")) return
-          e.preventDefault()
-          el?.scrollTo({ top: el.scrollHeight, behavior: "smooth" })
-        }}
-        className={cn(BTN_BASE, showDown ? VISIBLE : HIDDEN)}
-        aria-label="跳转到底部"
-        title="跳转到底部（长按持续下滚）"
-      >
-        <ArrowDown className="h-5 w-5" />
-      </button>
+      <TooltipHint text="回到顶部（长按持续上滚）">
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            if (e.button !== 0) return
+            e.preventDefault() // 防按压拖选文本
+            startPress(-1)
+          }}
+          onPointerUp={() => endPress(true)}
+          onPointerLeave={() => {
+            if (pressRef.current?.dir === -1) endPress(false)
+          }}
+          onPointerCancel={() => {
+            if (pressRef.current?.dir === -1) endPress(false)
+          }}
+          // 触屏长按系统菜单与慢滚冲突
+          onContextMenu={(e) => e.preventDefault()}
+          // 键盘：Enter/Space 等价点按（长按无键盘等价）；隐藏态不响应
+          onKeyDown={(e) => {
+            if (!showUp || (e.key !== "Enter" && e.key !== " ")) return
+            e.preventDefault()
+            el?.scrollTo({ top: 0, behavior: "smooth" })
+          }}
+          className={cn(BTN_BASE, showUp ? VISIBLE : HIDDEN)}
+          aria-label="回到顶部"
+        >
+          <ArrowUp className="h-5 w-5" />
+        </button>
+      </TooltipHint>
+      <TooltipHint text="跳转到底部（长按持续下滚）">
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            if (e.button !== 0) return
+            e.preventDefault()
+            startPress(1)
+          }}
+          onPointerUp={() => endPress(true)}
+          onPointerLeave={() => {
+            if (pressRef.current?.dir === 1) endPress(false)
+          }}
+          onPointerCancel={() => {
+            if (pressRef.current?.dir === 1) endPress(false)
+          }}
+          onContextMenu={(e) => e.preventDefault()}
+          onKeyDown={(e) => {
+            if (!showDown || (e.key !== "Enter" && e.key !== " ")) return
+            e.preventDefault()
+            el?.scrollTo({ top: el.scrollHeight, behavior: "smooth" })
+          }}
+          className={cn(BTN_BASE, showDown ? VISIBLE : HIDDEN)}
+          aria-label="跳转到底部"
+        >
+          <ArrowDown className="h-5 w-5" />
+        </button>
+      </TooltipHint>
     </div>
   )
 }

@@ -1,15 +1,12 @@
 "use client"
 
+import { DateField } from "@/components/shared/date-field"
 import * as React from "react"
 import { toast } from "sonner"
-import { format } from "date-fns"
-import { CalendarIcon } from "lucide-react"
 import { DashRing } from "@/components/ui/dash-ring"
-import { zhCN } from "react-day-picker/locale"
 import type { WaybillChange } from "@/lib/logistics"
 
 import { Button } from "@/components/ui/button"
-import { Calendar } from "@/components/ui/calendar"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
@@ -21,11 +18,6 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@/components/ui/popover"
 import { Textarea } from "@/components/ui/textarea"
 import {
   Select,
@@ -62,7 +54,6 @@ export function OrderFormDialog({
   const [factoryId, setFactoryId] = React.useState("")
   const [quantity, setQuantity] = React.useState("")
   const [productionDate, setProductionDate] = React.useState(todayStr())
-  const [dateOpen, setDateOpen] = React.useState(false)
   const [packaged, setPackaged] = React.useState(true)
   const [aux, setAux] = React.useState({ barcode: false, manual: false, bubble: false, warn: false })
   const [note, setNote] = React.useState("")
@@ -204,42 +195,7 @@ export function OrderFormDialog({
             </div>
             <div className="grid gap-1.5">
               <Label htmlFor="of-date">生产日期 *</Label>
-              {/* shadcn 日历选日期（Popover + Calendar 单日期，中文日历） */}
-              <Popover open={dateOpen} onOpenChange={setDateOpen}>
-                <PopoverTrigger
-                  render={
-                    <Button
-                      id="of-date"
-                      type="button"
-                      variant="outline"
-                      className="h-9 w-full min-w-0 justify-start gap-1.5 font-normal"
-                    />
-                  }
-                >
-                  <CalendarIcon className="size-4" />
-                  {productionDate
-                    ? format(new Date(`${productionDate}T00:00:00`), "yyyy/MM/dd")
-                    : "选择日期"}
-                </PopoverTrigger>
-                {dateOpen && (
-                  <PopoverContent align="start" className="w-auto">
-                    <Calendar
-                      mode="single"
-                      selected={
-                        productionDate ? new Date(`${productionDate}T00:00:00`) : undefined
-                      }
-                      onSelect={(d) => {
-                        if (d) {
-                          setProductionDate(format(d, "yyyy-MM-dd"))
-                          setDateOpen(false)
-                        }
-                      }}
-                      locale={zhCN}
-                      autoFocus
-                    />
-                  </PopoverContent>
-                )}
-              </Popover>
+              <DateField id="of-date" value={productionDate} onValueChange={setProductionDate} clearable={false} className="h-9" />
             </div>
           </div>
           <label className="flex items-center gap-2 text-sm">

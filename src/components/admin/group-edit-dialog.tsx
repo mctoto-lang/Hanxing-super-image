@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { Pencil } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -86,17 +87,17 @@ function StalePickRow({
         已失效（不在企业开通范围，点击移除）：
       </span>
       {items.map((it) => (
-        <Badge
-          key={it.id}
-          variant="outline"
-          title={it.id}
-          className="max-w-48 cursor-pointer truncate font-mono text-[10px] text-muted-foreground hover:text-foreground"
-          render={
-            <button type="button" onClick={() => onRemove(it.id)} />
-          }
-        >
-          {it.label}
-        </Badge>
+        <TooltipHint key={it.id} text={it.id} focusable>
+          <Badge
+            variant="outline"
+            className="max-w-48 cursor-pointer truncate font-mono text-[10px] text-muted-foreground hover:text-foreground"
+            render={
+              <button type="button" onClick={() => onRemove(it.id)} />
+            }
+          >
+            {it.label}
+          </Badge>
+        </TooltipHint>
       ))}
     </div>
   )

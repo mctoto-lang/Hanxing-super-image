@@ -43,11 +43,12 @@ export function AdminListFilters({
   const router = useRouter()
   const searchParams = useSearchParams()
   const [search, setSearch] = React.useState(q)
+  const [filters, setOptimisticFilters] = React.useOptimistic({ module, from, to })
   const timerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
 
   // 外部值变化（翻页带回、清除筛选）时同步本地输入框
   React.useEffect(() => {
-    setSearch(q)
+    if (timerRef.current === null) setSearch(q)
   }, [q])
 
   React.useEffect(() => {
@@ -56,28 +57,26 @@ export function AdminListFilters({
     }
   }, [])
 
-  const pushParams = React.useCallback(
-    (updates: Record<string, string>) => {
-      const params = new URLSearchParams(searchParams.toString())
-      for (const [key, value] of Object.entries(updates)) {
-        if (value) params.set(key, value)
-        else params.delete(key)
-      }
-      params.delete("page") // 筛选变化重置回第 1 页
-      const qs = params.toString()
-      router.replace(qs ? `${basePath}?${qs}` : basePath)
-    },
-    [basePath, router, searchParams],
-  )
-
-  const navigateSearch = React.useCallback(
-    (value: string) => pushParams({ q: value }),
-    [pushParams],
-  )
+  function pushParams(updates: Partial<typeof filters>, keyword = search) {
+    if (timerRef.current) clearTimeout(timerRef.current)
+    timerRef.current = null
+    const next = { ...filters, ...updates }
+    const params = new URLSearchParams(searchParams.toString())
+    for (const [key, value] of Object.entries({ ...next, q: keyword.trim() })) {
+      if (value) params.set(key, value)
+      else params.delete(key)
+    }
+    params.delete("page")
+    const qs = params.toString()
+    React.startTransition(() => {
+      setOptimisticFilters(next)
+      router.replace(qs ? `${basePath}?${qs}` : basePath, { scroll: false })
+    })
+  }
 
   const dateValue: DateRange | undefined =
-    from && to
-      ? { from: new Date(`${from}T00:00:00`), to: new Date(`${to}T00:00:00`) }
+    filters.from && filters.to
+      ? { from: new Date(`${filters.from}T00:00:00`), to: new Date(`${filters.to}T00:00:00`) }
       : undefined
 
   return (
@@ -87,31 +86,29 @@ export function AdminListFilters({
         <Input
           value={search}
           onChange={(e) => {
-            setSearch(e.target.value)
+            const keyword = e.target.value
+            setSearch(keyword)
             if (timerRef.current) clearTimeout(timerRef.current)
-            timerRef.current = setTimeout(
-              () => navigateSearch(e.target.value.trim()),
-              300,
-            )
+            timerRef.current = setTimeout(() => pushParams({}, keyword), 300)
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
               e.preventDefault()
-              if (timerRef.current) clearTimeout(timerRef.current)
-              navigateSearch(search.trim())
+              pushParams({})
             }
           }}
           placeholder={searchPlaceholder}
+          aria-label={searchPlaceholder}
           className="pl-8"
         />
       </div>
       <Select
-        value={module || ALL}
+        value={filters.module || ALL}
         onValueChange={(v) => pushParams({ module: v && v !== ALL ? v : "" })}
       >
-        <SelectTrigger className="w-32">
+        <SelectTrigger aria-label="筛选模块" className="w-32">
           <SelectValue>
-            {module ? (MODULE_LABELS[module] ?? module) : "全部模块"}
+            {filters.module ? (MODULE_LABELS[filters.module] ?? filters.module) : "全部模块"}
           </SelectValue>
         </SelectTrigger>
         <SelectContent>
@@ -124,6 +121,7 @@ export function AdminListFilters({
         </SelectContent>
       </Select>
       <HistoryDateRangePicker
+        clearable
         size="default"
         value={dateValue}
         onChange={(range) => {

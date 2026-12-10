@@ -59,7 +59,8 @@ export async function loadTemuOperationStore(job: Pick<OperationRow, "enterprise
     .innerJoin(enterprises, eq(enterprises.id, temuStores.enterpriseId))
     .where(and(eq(temuStores.enterpriseId, job.enterpriseId), eq(temuStores.id, job.storeId),
       exists(temuStoreGrantRows(job.enterpriseId, job.connectionId, [action], job.storeId)),
-      eq(enterprises.status, "active"), isNull(openConnections.revokedAt))).limit(1)
+      eq(enterprises.status, "active"), isNull(openConnections.revokedAt), isNull(openConnections.disabledAt),
+      isNull(openConnections.deletedAt))).limit(1)
   if (!row || !row.modules.includes("open_platform") || !row.modules.includes("temu") || !row.modules.includes(temuWriteActions[action].tab)) {
     throw new OpenApiError(403, "store_permission_denied", "连接、企业或店铺授权已变更")
   }

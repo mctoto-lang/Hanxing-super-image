@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { ChevronDown } from "lucide-react"
 import {
@@ -210,32 +211,34 @@ export function SizePickerPopover({
               <span className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-xs font-medium text-muted-foreground">
                 W
               </span>
-              <Input
-                type="number"
-                min={64}
-                max={8192}
-                value={customW}
-                onChange={handleWidth}
-                disabled={isAuto || !!customSizeHint}
-                title={customSizeHint}
-                className="h-8 w-full pl-6 pr-2 text-right text-sm tabular-nums"
-              />
+              <TooltipHint text={customSizeHint} disabledTarget={isAuto || !!customSizeHint} wrapperClassName="w-full">
+                <Input
+                  type="number"
+                  min={64}
+                  max={8192}
+                  value={customW}
+                  onChange={handleWidth}
+                  disabled={isAuto || !!customSizeHint}
+                  className="h-8 w-full pl-6 pr-2 text-right text-sm tabular-nums"
+                />
+              </TooltipHint>
             </div>
             <span className="shrink-0 text-muted-foreground">×</span>
             <div className="relative flex-1">
               <span className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-xs font-medium text-muted-foreground">
                 H
               </span>
-              <Input
-                type="number"
-                min={64}
-                max={8192}
-                value={customH}
-                onChange={handleHeight}
-                disabled={isAuto || !!customSizeHint}
-                title={customSizeHint}
-                className="h-8 w-full pl-6 pr-2 text-right text-sm tabular-nums"
-              />
+              <TooltipHint text={customSizeHint} disabledTarget={isAuto || !!customSizeHint} wrapperClassName="w-full">
+                <Input
+                  type="number"
+                  min={64}
+                  max={8192}
+                  value={customH}
+                  onChange={handleHeight}
+                  disabled={isAuto || !!customSizeHint}
+                  className="h-8 w-full pl-6 pr-2 text-right text-sm tabular-nums"
+                />
+              </TooltipHint>
             </div>
             <span className="shrink-0 text-[11px] font-medium text-muted-foreground">
               {customSizeHint ? "—" : "PX"}
@@ -277,21 +280,22 @@ function RatioChip({
   children: React.ReactNode
 }) {
   return (
-    <button
-      type="button"
-      disabled={disabled}
-      onClick={disabled ? undefined : onClick}
-      title={disabled ? "该比例未开启" : undefined}
-      className={cn(
-        "inline-flex w-12 shrink-0 flex-col items-center justify-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors",
-        disabled
-          ? "cursor-not-allowed opacity-40"
-          : active
-            ? "bg-background text-foreground shadow-sm"
-            : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
-      )}
-    >
-      {children}
-    </button>
+    <TooltipHint text={disabled ? "该比例未开启" : undefined} disabledTarget={!!disabled} wrapperClassName="shrink-0">
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={disabled ? undefined : onClick}
+        className={cn(
+          "inline-flex w-12 shrink-0 flex-col items-center justify-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors",
+          disabled
+            ? "cursor-not-allowed opacity-40"
+            : active
+              ? "bg-background text-foreground shadow-sm"
+              : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
+        )}
+      >
+        {children}
+      </button>
+    </TooltipHint>
   )
 }

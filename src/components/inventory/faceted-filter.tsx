@@ -36,6 +36,7 @@ export function FacetedFilter({
   className?: string
 }) {
   const [open, setOpen] = React.useState(false)
+  const triggerRef = React.useRef<HTMLButtonElement>(null)
   const selected = new Set(values)
 
   const toggle = (v: string) => {
@@ -47,47 +48,29 @@ export function FacetedFilter({
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger
-        render={
-          <Button
-            variant="outline"
-            size="sm"
-            className={cn("h-8 rounded-lg border-dashed", className)}
-          />
-        }
-      >
-        <PlusCircle className="size-3.5 text-muted-foreground" />
-        {title}
-        {selected.size > 0 ? (
-          <>
+      <div className="inline-flex items-center gap-1">
+        <PopoverTrigger
+          ref={triggerRef}
+          render={<Button type="button" variant="outline" size="sm" className={cn("h-8 rounded-lg border-dashed", className)} />}
+        >
+          <PlusCircle className="size-3.5 text-muted-foreground" />
+          {title}
+          {selected.size > 0 && (
             <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-normal tabular-nums">
               {selected.size}
             </span>
-            <span
-              role="button"
-              tabIndex={0}
-              aria-label={`清除${title}筛选`}
-              className="flex size-3.5 items-center justify-center rounded-full text-muted-foreground hover:text-foreground"
-              onClick={(e) => {
-                e.stopPropagation()
-                onChange([])
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.stopPropagation()
-                  e.preventDefault()
-                  onChange([])
-                }
-              }}
-            >
-              <X className="size-3" />
-            </span>
-          </>
-        ) : null}
-        <ChevronsUpDown className="size-3.5 text-muted-foreground" />
-      </PopoverTrigger>
+          )}
+          <ChevronsUpDown className="size-3.5 text-muted-foreground" />
+        </PopoverTrigger>
+        {selected.size > 0 && (
+          <Button type="button" variant="ghost" size="icon-xs" aria-label={`清除${title}筛选`}
+            onClick={() => { onChange([]); triggerRef.current?.focus() }}>
+            <X className="size-3.5" />
+          </Button>
+        )}
+      </div>
       <PopoverContent className="w-[200px] p-0" align="start">
-        <Command>
+        <Command label={`筛选${title}`}>
           <CommandInput placeholder={`筛${title}…`} className="h-8" />
           <CommandList>
             <CommandEmpty className="py-3 text-sm text-muted-foreground">无匹配</CommandEmpty>
@@ -98,6 +81,7 @@ export function FacetedFilter({
                   <CommandItem
                     key={o.value}
                     value={o.value}
+                    keywords={[o.label]}
                     onSelect={() => toggle(o.value)}
                   >
                     <span

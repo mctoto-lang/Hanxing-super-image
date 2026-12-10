@@ -26,6 +26,7 @@ import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
+  TooltipHint,
 } from "@/components/ui/tooltip"
 import type {
   ExternalFont,
@@ -395,20 +396,22 @@ export function BindingEditorDialog({
               ) : (
                 <span className="w-4" />
               )}
-              <span className="min-w-0 flex-1 truncate text-sm" title={r.layerPath}>
-                {r.name}
-                <span className="ml-2 text-xs text-muted-foreground">
-                  {r.type === "smartObject"
-                    ? "智能对象"
-                    : r.type === "text"
-                      ? "文字"
-                      : r.type === "pixel"
-                        ? "像素"
-                        : r.type === "group"
-                          ? "图层组"
-                          : r.type}
+              <TooltipHint text={r.layerPath} focusable>
+                <span className="min-w-0 flex-1 truncate text-sm">
+                  {r.name}
+                  <span className="ml-2 text-xs text-muted-foreground">
+                    {r.type === "smartObject"
+                      ? "智能对象"
+                      : r.type === "text"
+                        ? "文字"
+                        : r.type === "pixel"
+                          ? "像素"
+                          : r.type === "group"
+                            ? "图层组"
+                            : r.type}
+                  </span>
                 </span>
-              </span>
+              </TooltipHint>
 
               {r.bindable && r.checked ? (
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -474,18 +477,19 @@ export function BindingEditorDialog({
                           ))}
                         </SelectContent>
                       </Select>
-                      <label
-                        className="flex items-center gap-1 text-xs text-muted-foreground"
-                        title="背景图层：AI 生图入口主要面向背景；批量替换时默认固定不轮换"
-                      >
-                        <Checkbox
-                          checked={r.background}
-                          onCheckedChange={(v) =>
-                            patchRow(r.uid, { background: v === true })
-                          }
-                        />
-                        背景
-                      </label>
+                      <TooltipHint text="背景图层：AI 生图入口主要面向背景；批量替换时默认固定不轮换">
+                        <label
+                          className="flex items-center gap-1 text-xs text-muted-foreground"
+                        >
+                          <Checkbox
+                            checked={r.background}
+                            onCheckedChange={(v) =>
+                              patchRow(r.uid, { background: v === true })
+                            }
+                          />
+                          背景
+                        </label>
+                      </TooltipHint>
                     </>
                   ) : null}
                   <label className="flex items-center gap-1 text-xs text-muted-foreground">
@@ -526,15 +530,16 @@ export function BindingEditorDialog({
               v && void handleVisibilityChange(v as "public" | "private")
             }
           >
-            <SelectTrigger
-              size="sm"
-              className="w-[120px] text-xs"
-              title="公开=企业内可见可渲染；非公开=仅自己与企业管理员可见"
-            >
-              <SelectValue>
-                {visibility === "public" ? "可见性：公开" : "可见性：非公开"}
-              </SelectValue>
-            </SelectTrigger>
+            <TooltipHint text="公开=企业内可见可渲染；非公开=仅自己与企业管理员可见">
+              <SelectTrigger aria-label="可见性"
+                size="sm"
+                className="w-[120px] text-xs"
+              >
+                <SelectValue>
+                  {visibility === "public" ? "可见性：公开" : "可见性：非公开"}
+                </SelectValue>
+              </SelectTrigger>
+            </TooltipHint>
             <SelectContent>
               <SelectItem value="public">可见性：公开</SelectItem>
               <SelectItem value="private">可见性：非公开</SelectItem>

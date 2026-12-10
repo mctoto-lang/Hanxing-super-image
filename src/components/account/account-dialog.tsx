@@ -1,5 +1,6 @@
 "use client"
 
+import { TruncateTooltip } from "@/components/ui/truncate-tooltip"
 import * as React from "react"
 import {
   CalendarClock,
@@ -646,12 +647,7 @@ function SubscriptionTab({
             >
               {txs.map((t) => (
                 <div key={t.id} className="flex items-center gap-3 px-4 py-2.5 text-sm">
-                  <span
-                    className="min-w-0 flex-1 truncate text-muted-foreground"
-                    title={t.remark ?? ""}
-                  >
-                    {t.remark || "—"}
-                  </span>
+                  <TruncateTooltip as="span" text={t.remark || "—"} className="min-w-0 flex-1 truncate text-muted-foreground" />
                   <span className="w-20 shrink-0 text-xs text-muted-foreground">
                     {moduleLabelOf(t)}
                   </span>

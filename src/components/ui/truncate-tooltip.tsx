@@ -18,12 +18,18 @@ import {
 export function TruncateTooltip({
   text,
   className,
+  as: Tag = "p",
+  focusable = true,
 }: {
   text: string
+  as?: "p" | "span" | "div"
+  focusable?: boolean
   /** 作用于文本元素（须含 truncate / line-clamp-N 等截断类） */
   className?: string
 }) {
-  const ref = React.useRef<HTMLParagraphElement>(null)
+  const ref = React.useRef<HTMLElement | null>(null)
+  const setRef = React.useCallback((element: HTMLElement | null) => { ref.current = element }, [])
+  const descriptionId = React.useId()
   const [open, setOpen] = React.useState(false)
 
   const isTruncated = () => {
@@ -38,13 +44,13 @@ export function TruncateTooltip({
   return (
     <TooltipProvider>
       <Tooltip open={open} onOpenChange={(next) => setOpen(next && isTruncated())}>
-        {/* tabIndex 使 p 可聚焦——键盘用户 Tab 到截断文本也能看到全文 */}
         <TooltipTrigger
-          render={<p ref={ref} tabIndex={0} className={className} />}
+          render={<Tag ref={setRef} tabIndex={focusable ? 0 : undefined}
+            aria-describedby={open ? descriptionId : undefined} className={className} />}
         >
           {text}
         </TooltipTrigger>
-        <TooltipContent side="top">
+        <TooltipContent side="top" id={descriptionId} role="tooltip">
           <p className="whitespace-pre-wrap break-words text-left">{text}</p>
         </TooltipContent>
       </Tooltip>

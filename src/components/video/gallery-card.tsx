@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import { Check, Download, Heart } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -22,11 +23,15 @@ export function VideoGalleryCard({ row, clips, selecting, selected, onSelect, sa
     {selecting && <span className={cn("pointer-events-none absolute left-2 top-2 z-10 grid size-5 place-items-center rounded-full border border-white/80 bg-black/40 text-white", selected && "border-primary bg-primary")}>{selected && <Check size={13} />}</span>}
     <div className="pointer-events-none absolute inset-0 flex flex-col justify-between bg-gradient-to-t from-black/80 via-transparent to-black/35 p-2 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100">
       <div className="flex justify-end gap-1">
-        <Button size="icon" variant="secondary" className="pointer-events-auto size-7" disabled={!ready || saving}
-          aria-label={row.favoritedAt ? "取消收藏" : "收藏"} title={row.favoritedAt ? "取消收藏" : "收藏"} aria-pressed={!!row.favoritedAt} onClick={onFavorite}>
-          <Heart size={14} className={cn(row.favoritedAt && "fill-rose-500 text-rose-500")} /></Button>
-        <Button size="icon" variant="secondary" className="pointer-events-auto size-7" nativeButton={false}
-          render={<a href={downloadVideoUrl(row.resultUrl)} download />} title="下载视频" aria-label="下载视频"><Download size={14} /></Button>
+        <TooltipHint text={row.favoritedAt ? "取消收藏" : "收藏"} disabledTarget={!ready || saving}>
+          <Button size="icon" variant="secondary" className="pointer-events-auto size-7" disabled={!ready || saving}
+            aria-label={row.favoritedAt ? "取消收藏" : "收藏"} aria-pressed={!!row.favoritedAt} onClick={onFavorite}>
+            <Heart size={14} className={cn(row.favoritedAt && "fill-rose-500 text-rose-500")} /></Button>
+        </TooltipHint>
+        <TooltipHint text="下载视频">
+          <Button size="icon" variant="secondary" className="pointer-events-auto size-7" nativeButton={false}
+            render={<a href={downloadVideoUrl(row.resultUrl)} download />} aria-label="下载视频"><Download size={14} /></Button>
+        </TooltipHint>
       </div>
       <div className="flex items-end justify-between gap-1.5">
         <div className="min-w-0 space-y-1 text-white"><p className="line-clamp-2 text-xs">{row.prompt}</p>

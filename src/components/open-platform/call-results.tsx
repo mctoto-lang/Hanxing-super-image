@@ -1,5 +1,6 @@
 "use client"
 
+import { DisclosureSummary } from "@/components/ui/disclosure-summary"
 import { useState } from "react"
 import { ArrowLeft } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -61,7 +62,7 @@ export function CallResults({ rows, filtered }: { rows: Call[]; filtered: boolea
       </div>)}</dl>
       {active.operationError && <p className="text-sm text-muted-foreground">{active.operationError.message}</p>}
       {active.operationReceipt && <details className="border-t pt-3 text-sm">
-        <summary className="cursor-pointer font-medium">查看业务回执</summary>
+        <DisclosureSummary className="font-medium">查看业务回执</DisclosureSummary>
         <pre className="mt-2 max-h-56 overflow-y-auto rounded-md bg-muted p-3 text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">
           {JSON.stringify(active.operationReceipt, null, 2)}
         </pre>

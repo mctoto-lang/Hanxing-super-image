@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from "lucide-react"
 
 import { cn } from "@/lib/utils"
@@ -76,46 +77,54 @@ export function TablePagination({
           第 {pageIndex + 1} / {pageCount} 页
         </div>
         <div className="flex items-center gap-1">
-          <Button
-            variant="outline"
-            size="sm"
-            className="hidden size-8 p-0 lg:flex"
-            disabled={disabled || pageIndex <= 0}
-            onClick={() => onPageChange(0)}
-            title="首页"
-          >
-            <ChevronsLeft className="size-4" />
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            className="size-8 p-0"
-            disabled={disabled || pageIndex <= 0}
-            onClick={() => onPageChange(pageIndex - 1)}
-            title="上一页"
-          >
-            <ChevronLeft className="size-4" />
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            className="size-8 p-0"
-            disabled={disabled || pageIndex >= pageCount - 1}
-            onClick={() => onPageChange(pageIndex + 1)}
-            title="下一页"
-          >
-            <ChevronRight className="size-4" />
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            className="hidden size-8 p-0 lg:flex"
-            disabled={disabled || pageIndex >= pageCount - 1}
-            onClick={() => onPageChange(pageCount - 1)}
-            title="末页"
-          >
-            <ChevronsRight className="size-4" />
-          </Button>
+          <TooltipHint text={disabled || pageIndex <= 0 ? undefined : "首页"}>
+            <Button
+              variant="outline"
+              size="sm"
+              className="hidden size-8 p-0 lg:flex"
+              disabled={disabled || pageIndex <= 0}
+              onClick={() => onPageChange(0)}
+              aria-label="首页"
+            >
+              <ChevronsLeft className="size-4" />
+            </Button>
+          </TooltipHint>
+          <TooltipHint text={disabled || pageIndex <= 0 ? undefined : "上一页"}>
+            <Button
+              variant="outline"
+              size="sm"
+              className="size-8 p-0"
+              disabled={disabled || pageIndex <= 0}
+              onClick={() => onPageChange(pageIndex - 1)}
+              aria-label="上一页"
+            >
+              <ChevronLeft className="size-4" />
+            </Button>
+          </TooltipHint>
+          <TooltipHint text={disabled || pageIndex >= pageCount - 1 ? undefined : "下一页"}>
+            <Button
+              variant="outline"
+              size="sm"
+              className="size-8 p-0"
+              disabled={disabled || pageIndex >= pageCount - 1}
+              onClick={() => onPageChange(pageIndex + 1)}
+              aria-label="下一页"
+            >
+              <ChevronRight className="size-4" />
+            </Button>
+          </TooltipHint>
+          <TooltipHint text={disabled || pageIndex >= pageCount - 1 ? undefined : "末页"}>
+            <Button
+              variant="outline"
+              size="sm"
+              className="hidden size-8 p-0 lg:flex"
+              disabled={disabled || pageIndex >= pageCount - 1}
+              onClick={() => onPageChange(pageCount - 1)}
+              aria-label="末页"
+            >
+              <ChevronsRight className="size-4" />
+            </Button>
+          </TooltipHint>
         </div>
       </div>
     </div>

@@ -3,6 +3,7 @@
 import * as React from "react"
 import { ChevronDown, ChevronRight } from "lucide-react"
 import { Input } from "@/components/ui/input"
+import { SuggestionInput } from "@/components/ui/suggestion-input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -32,6 +33,8 @@ import { ModelIconUpload } from "@/components/model-form/model-icon-upload"
 import { SizePresetsEditor } from "@/components/model-form/size-presets-editor"
 import { BadgeField } from "@/components/model-form/badge-field"
 import { UpstreamModelFetch } from "@/components/model-form/upstream-model-fetch"
+
+const qualitySuggestions = ["high", "medium", "low", "auto", "hd", "standard"]
 
 /**
  * 生图模型表单共享字段组件 + 表单值助手（企业侧 ModelFormDialog 与超管侧
@@ -625,10 +628,15 @@ export function ImageModelFields({
                 <FormItem>
                   <FormLabel>质量值</FormLabel>
                   <FormControl>
-                    <Input
-                      {...field}
+                    <SuggestionInput
+                      items={qualitySuggestions}
+                      name={field.name}
+                      value={field.value ?? ""}
+                      onValueChange={field.onChange}
+                      onBlur={field.onBlur}
+                      disabled={field.disabled}
+                      ref={field.ref}
                       placeholder="如 high、medium、low、auto、hd、standard"
-                      list="quality-suggestions"
                     />
                   </FormControl>
                   <FormMessage />
@@ -636,14 +644,6 @@ export function ImageModelFields({
               )}
             />
           )}
-          <datalist id="quality-suggestions">
-            <option value="high" />
-            <option value="medium" />
-            <option value="low" />
-            <option value="auto" />
-            <option value="hd" />
-            <option value="standard" />
-          </datalist>
           <FormField
             control={form.control}
             name="responseFormat"

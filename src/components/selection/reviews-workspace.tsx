@@ -1,5 +1,7 @@
 "use client"
 
+import { DateField } from "@/components/shared/date-field"
+import { DisclosureSummary } from "@/components/ui/disclosure-summary"
 import { useEffect, useState, useTransition } from "react"
 import Link from "next/link"
 import Image from "next/image"
@@ -244,12 +246,12 @@ export function ReviewsWorkspace({ data }: { data: Workspace }) {
                   ))}
                 </div>
                 <details className="text-xs text-muted-foreground">
-                  <summary className="cursor-pointer">
+                  <DisclosureSummary>
                     分析范围 ·{" "}
                     {job
                       ? `最多 ${job.scope.maxReviews} 条 · ${job.scope.dateFrom || "不限开始日期"} 至 ${job.scope.dateTo || "最新"}${job.scope.rating ? ` · ${job.scope.rating} 星` : ""}`
                       : "尚未生成报告"}
-                  </summary>
+                  </DisclosureSummary>
                   <Form {...scope}>
                     <form
                       className="mt-3 flex flex-wrap items-end gap-3"
@@ -276,7 +278,7 @@ export function ReviewsWorkspace({ data }: { data: Workspace }) {
                             <FormItem>
                               <FormLabel>评论发布{i ? "结束" : "开始"}日期</FormLabel>
                               <FormControl>
-                                <Input type="date" {...field} />
+                                <DateField name={field.name} value={field.value} onValueChange={field.onChange} onBlur={field.onBlur} ref={field.ref} />
                               </FormControl>
                             </FormItem>
                           )}
@@ -399,9 +401,9 @@ export function ReviewsWorkspace({ data }: { data: Workspace }) {
                     ))}
                     {data.legacy.length > 0 && (
                       <details>
-                        <summary className="cursor-pointer text-muted-foreground">
+                        <DisclosureSummary className="text-muted-foreground">
                           历史旧版摘要（{data.legacy.length}）
-                        </summary>
+                        </DisclosureSummary>
                         {data.legacy.map((l) => (
                           <div key={l.id} className="mt-3 rounded-lg bg-muted p-4">
                             <Badge variant="secondary">旧版摘要 · 无逐条证据映射</Badge>

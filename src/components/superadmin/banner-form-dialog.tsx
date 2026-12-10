@@ -1,5 +1,6 @@
 "use client"
 
+import { DateField } from "@/components/shared/date-field"
 import { useState } from "react"
 import { useRouter } from "next/navigation"
 import { Pencil, Plus, Power } from "lucide-react"
@@ -9,6 +10,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
+import { TooltipHint } from "@/components/ui/tooltip"
 import { MorphingInfinity } from "@/components/ui/morphing-infinity"
 import {
   Dialog,
@@ -113,8 +115,9 @@ function BannerForm({ row, onDone }: { row: BannerRow | null; onDone: () => void
   return (
     <div className="space-y-4">
       <div className="grid gap-2">
-        <Label>标题</Label>
+        <Label htmlFor="banner-title">标题</Label>
         <Input
+          id="banner-title"
           value={title}
           onChange={(e) => setTitle(e.target.value)}
           placeholder="黑五限时大促"
@@ -122,8 +125,9 @@ function BannerForm({ row, onDone }: { row: BannerRow | null; onDone: () => void
         />
       </div>
       <div className="grid gap-2">
-        <Label>内容文案</Label>
+        <Label htmlFor="banner-content">内容文案</Label>
         <Textarea
+          id="banner-content"
           value={content}
           onChange={(e) => setContent(e.target.value)}
           placeholder="活动仅限 24 小时，全场 8 折起，不容错过！"
@@ -133,16 +137,18 @@ function BannerForm({ row, onDone }: { row: BannerRow | null; onDone: () => void
       </div>
       <div className="grid grid-cols-2 gap-4">
         <div className="grid gap-2">
-          <Label>跳转链接（站外，可空）</Label>
+          <Label htmlFor="banner-link-url">跳转链接（站外，可空）</Label>
           <Input
+            id="banner-link-url"
             value={linkUrl}
             onChange={(e) => setLinkUrl(e.target.value)}
             placeholder="https://example.com/promo"
           />
         </div>
         <div className="grid gap-2">
-          <Label>按钮文字</Label>
+          <Label htmlFor="banner-link-label">按钮文字</Label>
           <Input
+            id="banner-link-label"
             value={linkLabel}
             onChange={(e) => setLinkLabel(e.target.value)}
             placeholder="立即查看"
@@ -150,15 +156,15 @@ function BannerForm({ row, onDone }: { row: BannerRow | null; onDone: () => void
           />
         </div>
       </div>
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid gap-4 sm:grid-cols-2">
         <div className="grid gap-2">
-          <Label>图标</Label>
+          <Label htmlFor="banner-icon">图标</Label>
           <Select
             value={icon}
             onValueChange={(v) => setIcon((v ?? "megaphone") as BannerIconName)}
             items={BANNER_ICON_OPTIONS}
           >
-            <SelectTrigger className="w-full">
+            <SelectTrigger id="banner-icon" className="w-full">
               <SelectValue>
                 {BANNER_ICON_OPTIONS.find((o) => o.value === icon)?.label ?? icon}
               </SelectValue>
@@ -172,31 +178,17 @@ function BannerForm({ row, onDone }: { row: BannerRow | null; onDone: () => void
             </SelectContent>
           </Select>
         </div>
-      </div>
-      <div className="grid grid-cols-3 gap-4">
         <div className="grid gap-2">
-          <Label>倒计时截止（可空）</Label>
-          <Input
-            type="datetime-local"
-            value={countdownEndsAt}
-            onChange={(e) => setCountdownEndsAt(e.target.value)}
-          />
+          <Label htmlFor="banner-countdownEndsAt">倒计时截止（可空）</Label>
+          <DateField id="banner-countdownEndsAt" withTime value={countdownEndsAt} onValueChange={setCountdownEndsAt} />
         </div>
         <div className="grid gap-2">
-          <Label>投放开始（可空）</Label>
-          <Input
-            type="datetime-local"
-            value={startsAt}
-            onChange={(e) => setStartsAt(e.target.value)}
-          />
+          <Label htmlFor="banner-startsAt">投放开始（可空）</Label>
+          <DateField id="banner-startsAt" withTime value={startsAt} onValueChange={setStartsAt} />
         </div>
         <div className="grid gap-2">
-          <Label>投放结束（可空）</Label>
-          <Input
-            type="datetime-local"
-            value={endsAt}
-            onChange={(e) => setEndsAt(e.target.value)}
-          />
+          <Label htmlFor="banner-endsAt">投放结束（可空）</Label>
+          <DateField id="banner-endsAt" withTime value={endsAt} onValueChange={setEndsAt} />
         </div>
       </div>
       <label className="flex items-center justify-between rounded-md border p-3">
@@ -251,9 +243,11 @@ export function BannerEditButton({ row }: { row: BannerRow }) {
   const [open, setOpen] = useState(false)
   return (
     <>
-      <Button variant="ghost" size="icon-xs" onClick={() => setOpen(true)}>
-        <Pencil className="size-3.5" />
-      </Button>
+      <TooltipHint text="编辑横幅">
+        <Button variant="ghost" size="icon-xs" aria-label="编辑横幅" onClick={() => setOpen(true)}>
+          <Pencil className="size-3.5" />
+        </Button>
+      </TooltipHint>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="sm:max-w-[520px]">
           <DialogTitle>编辑横幅：{row.title}</DialogTitle>

@@ -461,7 +461,7 @@ export function ImageViewer({
             onMouseEnter={openInfoPanel}
             onMouseLeave={scheduleInfoClose}
           >
-            <button type="button" title="详细信息" className={TOOL_BTN}>
+            <button type="button" aria-label="详细信息" className={TOOL_BTN} onFocus={openInfoPanel} onBlur={scheduleInfoClose}>
               <AlertCircle className="size-4" />
             </button>
           </div>

@@ -30,6 +30,7 @@ import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
+  TooltipHint,
 } from "@/components/ui/tooltip"
 import type {
   MockupBatchDetail,
@@ -399,22 +400,23 @@ function CardDetailDialog({
                               />
                             </button>
                           ) : (
-                            <button
-                              type="button"
-                              className="aspect-square w-full text-muted-foreground transition-colors hover:text-foreground"
-                              title="下载 PSD 源文件"
-                              onClick={() =>
-                                downloadImageFile(
-                                  toImageSrc(img.resultImage),
-                                  img.displayName,
-                                )
-                              }
-                            >
-                              <PsdPlaceholder
-                                label="PSD · 点击下载"
-                                iconClassName="size-6"
-                              />
-                            </button>
+                            <TooltipHint text="下载 PSD 源文件">
+                              <button
+                                type="button"
+                                className="aspect-square w-full text-muted-foreground transition-colors hover:text-foreground"
+                                onClick={() =>
+                                  downloadImageFile(
+                                    toImageSrc(img.resultImage),
+                                    img.displayName,
+                                  )
+                                }
+                              >
+                                <PsdPlaceholder
+                                  label="PSD · 点击下载"
+                                  iconClassName="size-6"
+                                />
+                              </button>
+                            </TooltipHint>
                           )}
                         </div>
                         <p className="truncate text-center text-xs text-muted-foreground">
@@ -647,22 +649,23 @@ function BatchDetailDialog({
                                   />
                                 </button>
                               ) : (
-                                <button
-                                  type="button"
-                                  className="aspect-square w-full text-muted-foreground transition-colors hover:text-foreground"
-                                  title="下载 PSD 源文件"
-                                  onClick={() =>
-                                    downloadImageFile(
-                                      toImageSrc(t.resultImage!),
-                                      label,
-                                    )
-                                  }
-                                >
-                                  <PsdPlaceholder
-                                    label="PSD · 点击下载"
-                                    iconClassName="size-6"
-                                  />
-                                </button>
+                                <TooltipHint text="下载 PSD 源文件">
+                                  <button
+                                    type="button"
+                                    className="aspect-square w-full text-muted-foreground transition-colors hover:text-foreground"
+                                    onClick={() =>
+                                      downloadImageFile(
+                                        toImageSrc(t.resultImage!),
+                                        label,
+                                      )
+                                    }
+                                  >
+                                    <PsdPlaceholder
+                                      label="PSD · 点击下载"
+                                      iconClassName="size-6"
+                                    />
+                                  </button>
+                                </TooltipHint>
                               )
                             ) : t.status === "failed" ? (
                               <div className="flex aspect-square w-full flex-col items-center justify-center gap-2 p-3 text-center">

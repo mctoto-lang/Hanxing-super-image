@@ -1,5 +1,9 @@
 "use client"
 
+import { Textarea } from "@/components/ui/textarea"
+import { Input } from "@/components/ui/input"
+import { SelectField } from "@/components/ui/select"
+import { TooltipHint } from "@/components/ui/tooltip"
 import { useRef, useState, type MouseEvent } from "react"
 import Image from "next/image"
 import { AudioLines, Check, LoaderCircle, Plus, Sparkle, X } from "lucide-react"
@@ -14,7 +18,7 @@ import type { VideoDraft } from "@/server/services/video-tasks"
 import { VideoComposerControls, type GenerationCountControl } from "./composer-controls"
 import { SourcePicker } from "./inputs"
 import { VideoPlayer } from "./player"
-import { fieldClass, uploadMedia, type StudioModel, type Source } from "./common"
+import { uploadMedia, type StudioModel, type Source } from "./common"
 import { adaptDraft, appendMedium, applyVideoPreset, commerceTemplates, estimateVideo, materialCount, presets, referenceMode, supportsReferences, type ReferenceMode, type FrameSlot, type Medium } from "./draft"
 
 const imageTypes = "image/jpeg,image/png,image/webp"
@@ -119,11 +123,13 @@ export function VideoComposer({ draft, models, sources = [], onChange, onSubmit,
             const url = draft.input[slot]
             const label = i === 0 ? "首帧" : "尾帧"
             return url ? <div key={slot} className={tile}>
-              <button type="button" data-frame={slot} onClick={chooseFrame} aria-label={"替换" + label} title={"替换" + label}
-                className="group absolute inset-0 overflow-hidden rounded-lg focus-visible:outline-2 focus-visible:outline-ring">
-                <Image src={url} alt={label} fill unoptimized className="object-cover" />
-                <span className="absolute inset-x-0 bottom-0 bg-black/60 text-center text-[10px] text-white group-hover:bg-black/80">{label}</span>
-              </button>
+              <TooltipHint text={"替换" + label}>
+                <button type="button" data-frame={slot} onClick={chooseFrame} aria-label={"替换" + label}
+                  className="group absolute inset-0 overflow-hidden rounded-lg focus-visible:outline-2 focus-visible:outline-ring">
+                  <Image src={url} alt={label} fill unoptimized className="object-cover" />
+                  <span className="absolute inset-x-0 bottom-0 bg-black/60 text-center text-[10px] text-white group-hover:bg-black/80">{label}</span>
+                </button>
+              </TooltipHint>
               {removeButton(label, () => set({ input: { ...draft.input, [slot]: undefined } }))}
             </div> : <button type="button" key={slot} className={addClass} data-frame={slot} onClick={chooseFrame} aria-label={"上传" + label}>
               <Plus className="size-3.5" />{label}</button>
@@ -150,32 +156,32 @@ export function VideoComposer({ draft, models, sources = [], onChange, onSubmit,
             "描述想保留的镜头、节奏，以及要替换的主体…" : "描述你想拍的画面、主体动作和镜头运动…"} /></PromptInputBody>
         {purpose === "edit" && settings && <div className="mx-4 mb-2 max-h-56 space-y-3 overflow-y-auto rounded-xl bg-muted/45 p-3">
           {draft.scenario === "commerce" && <div className="grid gap-2 sm:grid-cols-2">
-            <label className="space-y-1 text-xs">商品名称<input className={fieldClass} value={brief.product ?? ""} maxLength={300}
+            <label className="space-y-1 text-xs">商品名称<Input value={brief.product ?? ""} maxLength={300}
               onChange={(e) => copyBrief({ product: e.target.value })} /></label>
-            <label className="space-y-1 text-xs">已确认的商品卖点<input className={fieldClass} value={brief.sellingPoints ?? ""} maxLength={2000}
+            <label className="space-y-1 text-xs">已确认的商品卖点<Input value={brief.sellingPoints ?? ""} maxLength={2000}
               onChange={(e) => copyBrief({ sellingPoints: e.target.value })} /></label>
-            <label className="space-y-1 text-xs">带货镜头模板<select className={fieldClass} value={template}
-              onChange={(e) => copyBrief({ template: e.target.value })}>
-              {Object.keys(commerceTemplates).map((name) => <option key={name}>{name}</option>)}</select></label>
+            <label className="space-y-1 text-xs">带货镜头模板<SelectField
+              label="带货镜头模板" className="w-full" value={template} onValueChange={value => copyBrief({ template: value })}
+              items={Object.keys(commerceTemplates).map(name => ({ value: name, label: name }))} /></label>
             <button type="button" className="w-fit self-end rounded-md px-1 py-2 text-xs text-primary hover:underline" disabled={!brief.product?.trim() || !brief.sellingPoints?.trim()}
               onClick={() => set({ prompt: [brief.product, brief.sellingPoints, commerceTemplates[template]].join("。") })}>将模板写入提示词</button>
           </div>}
           {showPresets && <div className="flex flex-wrap gap-2">{presets.map((p) => <Button key={p.name} type="button" size="sm" variant="outline"
             onClick={() => onChange(applyVideoPreset(draft, p))}>{p.name}</Button>)}</div>}
           <label className="block space-y-1 text-xs">英文发布文案<span className="ml-2 text-muted-foreground">单独保存，用于商品页或社媒</span>
-            <textarea lang="en" maxLength={4000} className={fieldClass + " mt-1 min-h-14 py-2"} value={draft.publishCopy ?? ""}
+            <Textarea lang="en" maxLength={4000} className="mt-1 min-h-14" value={draft.publishCopy ?? ""}
               onChange={(e) => set({ publishCopy: e.target.value })} placeholder="Write a caption for this video…" /></label>
-          {cap.supportsSeed && <label className="flex items-center gap-2 text-xs">随机种子<input type="number" aria-label="随机种子"
-            min={0} max={2147483647} placeholder="随机" className={fieldClass + " max-w-32"}
+          {cap.supportsSeed && <label className="flex items-center gap-2 text-xs">随机种子<Input type="number" aria-label="随机种子"
+            min={0} max={2147483647} placeholder="随机" className="max-w-32"
             value={draft.input.seed ?? ""} onChange={(e) => set({ input: { ...draft.input, seed: e.target.value ? Number(e.target.value) : undefined } })} /></label>}
           <SourcePicker sources={sources} onBusy={(value) => { setImporting(value); onBusyChange?.(value) }} select={(name, url) => {
             if (url) importMedium({ url, contentType: "image/jpeg" }, name)
             else { if (name) copyBrief({ product: name }); toast.info("此商品没有主图，请上传商品图") }
           }} />
-          {!!library.length && <label className="block text-xs">已上传的批次素材<select className={fieldClass} value="" onChange={(e) => {
-            const asset = library.find((a) => a.url === e.target.value)
-            if (asset) importMedium(asset)
-          }}><option value="">选择素材</option>{library.map((a) => <option key={a.url} value={a.url}>{a.name}</option>)}</select></label>}
+          {!!library.length && <label className="block text-xs">已上传的批次素材<SelectField
+            label="已上传的批次素材" className="w-full" value=""
+            items={[{ value: "", label: "选择素材" }, ...library.map(a => ({ value: a.url, label: a.name }))]}
+            onValueChange={url => { const asset = library.find(a => a.url === url); if (asset) importMedium(asset) }} /></label>}
         </div>}
         <PromptInputFooter>
           <PromptInputTools className="flex-1 gap-0.5 overflow-x-auto whitespace-nowrap scrollbar-hide [&>*]:shrink-0">
@@ -185,10 +191,14 @@ export function VideoComposer({ draft, models, sources = [], onChange, onSubmit,
               onChange={onChange} onModelChange={next => changeModelOrMode(next, supportsReferences(next.capabilities) ? mode : "frames")} />
           </PromptInputTools>
           <div className="ml-auto flex shrink-0 items-center gap-2">
-            <span title="预计积分，提交前按秒报价" className="inline-flex items-center gap-1 text-xs tabular-nums text-muted-foreground">
-              <Sparkle className="size-3.5 fill-primary text-primary" />{credit == null ? "待报价" : credit * (count?.value ?? 1) + " 积分"}</span>
+            <TooltipHint text="预计积分，提交前按秒报价" focusable>
+              <span className="inline-flex items-center gap-1 text-xs tabular-nums text-muted-foreground">
+                <Sparkle className="size-3.5 fill-primary text-primary" />{credit == null ? "待报价" : credit * (count?.value ?? 1) + " 积分"}</span>
+            </TooltipHint>
             {purpose === "edit" ? <Button size="sm" type="submit" disabled={!draft.prompt.trim()}><Check className="size-3.5" />保存本行</Button> :
-              <PromptInputSubmit aria-label="查看视频生成报价" title="查看报价" disabled={blocked || !draft.prompt.trim()} />}
+              <TooltipHint text="查看报价" disabledTarget={blocked || !draft.prompt.trim()}>
+                <PromptInputSubmit aria-label="查看视频生成报价" disabled={blocked || !draft.prompt.trim()} />
+              </TooltipHint>}
           </div>
         </PromptInputFooter>
       </GenerationComposer>

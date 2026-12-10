@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { Image as ImageIcon, RefreshCw, Settings2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -39,9 +40,11 @@ export function VisibilityBadge({
 /** 归属人标签（外部平台共享模板显示「平台」） */
 export function OwnerLabel({ name }: { name: string | null | undefined }) {
   return (
-    <span className="truncate text-[10px] text-muted-foreground" title={name ?? undefined}>
-      {name ? `归属：${name}` : "归属：平台"}
-    </span>
+    <TooltipHint text={name ?? undefined} focusable>
+      <span className="truncate text-[10px] text-muted-foreground">
+        {name ? `归属：${name}` : "归属：平台"}
+      </span>
+    </TooltipHint>
   )
 }
 
@@ -137,18 +140,20 @@ export function ExternalTemplateCard({
       }`}
     >
       {thumbClick ? (
-        <button
-          type="button"
-          className="block text-left"
-          onClick={thumbClick}
-          title={template.name}
-        >
-          <TemplateThumb
-            templateId={template.templateId}
-            hasThumbnail={template.hasThumbnail}
-            directUrl={template.thumbnailUrl}
-          />
-        </button>
+        <TooltipHint text={template.name}>
+          <button
+            type="button"
+            className="block text-left"
+            onClick={thumbClick}
+            aria-label={template.name}
+          >
+            <TemplateThumb
+              templateId={template.templateId}
+              hasThumbnail={template.hasThumbnail}
+              directUrl={template.thumbnailUrl}
+            />
+          </button>
+        </TooltipHint>
       ) : (
         <TemplateThumb
           templateId={template.templateId}
@@ -172,9 +177,11 @@ export function ExternalTemplateCard({
         </span>
       ) : null}
       <div className="flex flex-1 flex-col gap-1 p-2">
-        <span className="line-clamp-1 text-xs font-medium" title={template.name}>
-          {template.name} <VisibilityBadge visibility={template.visibility} />
-        </span>
+        <TooltipHint text={template.name} focusable>
+          <span className="line-clamp-1 text-xs font-medium">
+            {template.name} <VisibilityBadge visibility={template.visibility} />
+          </span>
+        </TooltipHint>
         <OwnerLabel name={template.ownerName} />
         {footer}
       </div>

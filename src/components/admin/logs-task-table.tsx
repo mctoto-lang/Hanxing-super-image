@@ -1,4 +1,5 @@
 "use client"
+import { TruncateTooltip } from "@/components/ui/truncate-tooltip"
 import { formatDateTime } from "@/lib/datetime"
 import { ConfirmDialog } from "@/components/shared/confirm-dialog"
 
@@ -62,7 +63,6 @@ export const STATUS_LABELS: Record<string, string> = {
  * 数据与分页由服务端页面按 URL 参数取数后传入。
  */
 export function LogsTaskTable({ tasks }: { tasks: TaskLogRow[] }) {
-  const [tasksState, setTasksState] = useState<TaskLogRow[]>(tasks)
   const [detail, setDetail] = useState<TaskLogDetail | null>(null)
   const [detailOpen, setDetailOpen] = useState(false)
   const [loadingDetail, setLoadingDetail] = useState(false)
@@ -94,7 +94,6 @@ export function LogsTaskTable({ tasks }: { tasks: TaskLogRow[] }) {
       const res = await deleteTaskLogAction(deleteTarget.id)
       if (res.ok) {
         toast.success("日志已删除")
-        setTasksState((prev) => prev.filter((t) => t.id !== deleteTarget.id))
         setDeleteTarget(null)
       } else {
         toast.error(res.error ?? "删除失败")
@@ -121,7 +120,7 @@ export function LogsTaskTable({ tasks }: { tasks: TaskLogRow[] }) {
           </TableRow>
         </TableHeader>
         <TableBody>
-          {tasksState.length === 0 ? (
+          {tasks.length === 0 ? (
             <TableRow>
               <TableCell
                 colSpan={7}
@@ -131,7 +130,7 @@ export function LogsTaskTable({ tasks }: { tasks: TaskLogRow[] }) {
               </TableCell>
             </TableRow>
           ) : (
-            tasksState.map((t) => (
+            tasks.map((t) => (
               <TableRow key={t.id}>
                 <TableCell className="font-medium">{t.username ?? "—"}</TableCell>
                 <TableCell>
@@ -147,11 +146,8 @@ export function LogsTaskTable({ tasks }: { tasks: TaskLogRow[] }) {
                 <TableCell className="tabular-nums">
                   {t.creditsCharged}
                 </TableCell>
-                <TableCell
-                  className="max-w-[200px] truncate text-xs text-muted-foreground"
-                  title={t.prompt}
-                >
-                  {t.prompt}
+                <TableCell className="max-w-[200px] text-xs text-muted-foreground">
+                  <TruncateTooltip text={t.prompt} className="truncate" />
                 </TableCell>
                 <TableCell className="text-xs text-muted-foreground">
                   {formatDateTime(t.createdAt)}

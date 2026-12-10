@@ -91,6 +91,11 @@
   --border: oklch(0.922 0 0);
   --input: oklch(0.922 0 0);
   --ring: oklch(0.708 0 0);
+  --scrollbar-track-width: 10px;
+  --scrollbar-thumb-width: 4px;
+  --scrollbar-thumb-hover-width: 6px;
+  --scrollbar-thumb-color: color-mix(in srgb, var(--muted-foreground) 55%, transparent);
+  --scrollbar-thumb-hover-color: color-mix(in srgb, var(--muted-foreground) 80%, transparent);
   /* 数据看板图表色板：1-5 为原五色（蓝/青/紫/琥珀/玫红，500 档亮度、暗色 400 档提亮）；
      6-16 为类目饼图扩展色（切片上限 15+其他），补足绿/橙/靛/黄绿/绯红/天蓝/金黄/春绿/
      紫红/草绿/品红，同族色相靠亮度/饱和度拉开（暗色统一提亮一档）；
@@ -184,6 +189,55 @@
   }
   html {
     @apply font-sans;
+  }
+
+  @media (forced-colors: none) {
+    ::-webkit-scrollbar {
+      width: var(--scrollbar-track-width);
+    }
+    ::-webkit-scrollbar-track:vertical {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      border: 2px solid transparent;
+      border-radius: 999px;
+      background-color: var(--scrollbar-thumb-color);
+      background-clip: padding-box;
+    }
+    ::-webkit-scrollbar-thumb:vertical {
+      border-inline-width: calc((var(--scrollbar-track-width) - var(--scrollbar-thumb-width)) / 2);
+    }
+    ::-webkit-scrollbar-thumb:hover,
+    ::-webkit-scrollbar-thumb:active {
+      background-color: var(--scrollbar-thumb-hover-color);
+    }
+    ::-webkit-scrollbar-thumb:vertical:hover,
+    ::-webkit-scrollbar-thumb:vertical:active {
+      border-inline-width: calc((var(--scrollbar-track-width) - var(--scrollbar-thumb-hover-width)) / 2);
+    }
+
+    @supports not selector(::-webkit-scrollbar) {
+      :where(*) {
+        scrollbar-width: thin;
+        scrollbar-color: var(--scrollbar-thumb-color) transparent;
+      }
+    }
+  }
+
+  [data-slot="scroll-area-scrollbar"][data-orientation="vertical"] [data-slot="scroll-area-thumb"]::before {
+    content: "";
+    position: absolute;
+    inset-block: 0;
+    left: 50%;
+    width: var(--scrollbar-thumb-width);
+    transform: translateX(-50%);
+    border-radius: 999px;
+    background-color: var(--scrollbar-thumb-color);
+    pointer-events: none;
+  }
+  [data-slot="scroll-area-scrollbar"][data-orientation="vertical"]:is(:hover, :active) [data-slot="scroll-area-thumb"]::before {
+    width: var(--scrollbar-thumb-hover-width);
+    background-color: var(--scrollbar-thumb-hover-color);
   }
 }
 

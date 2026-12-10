@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { Pencil, Plus } from "lucide-react"
 import { BadgeCheck } from "lucide-react"
@@ -213,20 +214,21 @@ export function PlanFormDialog({
                         const Icon = BADGE_ICON_MAP[key]
                         const active = field.value === key
                         return (
-                          <button
-                            key={key}
-                            type="button"
-                            title={key}
-                            onClick={() => field.onChange(key)}
-                            className={cn(
-                              "flex aspect-square items-center justify-center rounded-md border transition-colors",
-                              active
-                                ? "border-primary bg-primary/10 text-primary"
-                                : "text-muted-foreground hover:bg-accent",
-                            )}
-                          >
-                            <Icon className="size-5" />
-                          </button>
+                          <TooltipHint key={key} text={key}>
+                            <button
+                              type="button"
+                              aria-label={key}
+                              onClick={() => field.onChange(key)}
+                              className={cn(
+                                "flex aspect-square items-center justify-center rounded-md border transition-colors",
+                                active
+                                  ? "border-primary bg-primary/10 text-primary"
+                                  : "text-muted-foreground hover:bg-accent",
+                              )}
+                            >
+                              <Icon className="size-5" />
+                            </button>
+                          </TooltipHint>
                         )
                       })}
                     </div>
@@ -245,22 +247,23 @@ export function PlanFormDialog({
                   <FormControl>
                     <div className="flex flex-wrap items-center gap-2">
                       {PRESET_COLORS.map((c) => (
-                        <button
-                          key={c}
-                          type="button"
-                          title={c}
-                          onClick={() => field.onChange(c)}
-                          className={cn(
-                            "flex size-7 items-center justify-center rounded-md border transition-transform hover:scale-110",
-                            field.value.toUpperCase() === c.toUpperCase() &&
-                              "ring-2 ring-primary ring-offset-1",
-                          )}
-                          style={{ backgroundColor: c }}
-                        >
-                          {field.value.toUpperCase() === c.toUpperCase() ? (
-                            <BadgeCheck className="size-4 text-white/90" />
-                          ) : null}
-                        </button>
+                        <TooltipHint key={c} text={c}>
+                          <button
+                            type="button"
+                            aria-label={c}
+                            onClick={() => field.onChange(c)}
+                            className={cn(
+                              "flex size-7 items-center justify-center rounded-md border transition-transform hover:scale-110",
+                              field.value.toUpperCase() === c.toUpperCase() &&
+                                "ring-2 ring-primary ring-offset-1",
+                            )}
+                            style={{ backgroundColor: c }}
+                          >
+                            {field.value.toUpperCase() === c.toUpperCase() ? (
+                              <BadgeCheck className="size-4 text-white/90" />
+                            ) : null}
+                          </button>
+                        </TooltipHint>
                       ))}
                       <Input
                         value={field.value}
@@ -406,9 +409,11 @@ export function PlanEditButton({ plan }: { plan: PlanFormValues }) {
     <PlanFormDialog
       plan={plan}
       trigger={
-        <Button variant="ghost" size="icon-sm" title="编辑">
-          <Pencil className="size-4" />
-        </Button>
+        <TooltipHint text="编辑">
+          <Button variant="ghost" size="icon-sm" aria-label="编辑">
+            <Pencil className="size-4" />
+          </Button>
+        </TooltipHint>
       }
     />
   )

@@ -1,5 +1,6 @@
 "use client"
 
+import { SelectField } from "@/components/ui/select"
 import { useSearchParams } from "next/navigation"
 import { Search } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -41,10 +42,9 @@ export function ToolDirectory({ entries, version, docsPath }: { entries: Directo
         <Input type="search" maxLength={160} className="h-10 w-full pl-9" value={filters.q}
           placeholder="搜索工具名、动作或路径" onChange={event => update({ q: event.target.value, page: 1 })} />
       </label>
-      <select aria-label="工具模块" className="h-10 min-w-0 rounded-lg border bg-background px-2 text-sm sm:w-44 sm:px-3"
-        value={filters.module} onChange={event => update({ module: directoryModules.find(option => option.id === event.target.value)?.id ?? "all", page: 1 })}>
-        {directoryModules.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
-      </select>
+      <SelectField label="工具模块" className="min-w-0 data-[size=default]:h-10 sm:w-44" value={filters.module}
+        items={directoryModules.map(option => ({ value: option.id, label: option.label }))}
+        onValueChange={module => update({ module, page: 1 })} />
     </div>
 
     {visible.length > 0 ? <>

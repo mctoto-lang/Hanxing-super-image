@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -48,19 +49,20 @@ export function BadgeField({
 
       <div className="flex flex-wrap items-center gap-1.5">
         {MODEL_BADGE_COLOR_OPTIONS.map((opt) => (
-          <button
-            key={opt.key}
-            type="button"
-            title={opt.label}
-            onClick={() => onColorChange(opt.key)}
-            className={cn(
-              "flex size-6 items-center justify-center rounded-full ring-2 ring-offset-1 ring-offset-background transition",
-              opt.swatch,
-              activeColor === opt.key
-                ? "ring-foreground"
-                : "ring-transparent hover:ring-border",
-            )}
-          />
+          <TooltipHint key={opt.key} text={opt.label}>
+            <button
+              type="button"
+              aria-label={opt.label}
+              onClick={() => onColorChange(opt.key)}
+              className={cn(
+                "flex size-6 items-center justify-center rounded-full ring-2 ring-offset-1 ring-offset-background transition",
+                opt.swatch,
+                activeColor === opt.key
+                  ? "ring-foreground"
+                  : "ring-transparent hover:ring-border",
+              )}
+            />
+          </TooltipHint>
         ))}
       </div>
     </div>

@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { ChevronDown, Check, Cpu, Coins } from "lucide-react"
 import {
@@ -125,22 +126,23 @@ export function ChatModelPicker({
                         className="line-clamp-1 text-xs text-muted-foreground"
                       />
                     ) : null}
-                    <p
-                      className="mt-0.5 flex items-center gap-1 text-[11px] text-muted-foreground tabular-nums"
-                      title="输入 / 输出 积分 · 每百万 tokens（M = 100 万）"
-                    >
-                      <Coins className="size-3" />
-                      {free ? (
-                        <>免费</>
-                      ) : (
-                        <>
-                          {trimPrice(formatPricePerMillion(m.inputPriceCenticredits))}
-                          /
-                          {trimPrice(formatPricePerMillion(m.outputPriceCenticredits))}{" "}
-                          M
-                        </>
-                      )}
-                    </p>
+                    <TooltipHint text="输入 / 输出 积分 · 每百万 tokens（M = 100 万）">
+                      <p
+                        className="mt-0.5 flex items-center gap-1 text-[11px] text-muted-foreground tabular-nums"
+                      >
+                        <Coins className="size-3" />
+                        {free ? (
+                          <>免费</>
+                        ) : (
+                          <>
+                            {trimPrice(formatPricePerMillion(m.inputPriceCenticredits))}
+                            /
+                            {trimPrice(formatPricePerMillion(m.outputPriceCenticredits))}{" "}
+                            M
+                          </>
+                        )}
+                      </p>
+                    </TooltipHint>
                   </div>
                   {active && <Check className="size-4 shrink-0 text-primary" />}
                 </button>

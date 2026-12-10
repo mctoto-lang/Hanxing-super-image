@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import {
   ChevronsUpDown,
@@ -141,16 +142,18 @@ export function NavUser({
                 <span className="truncate font-semibold">{user.name}</span>
                 {/* 侧边栏收起区只显示套餐图标（悬停提示套餐名），展开面板仍用药丸 */}
                 {user.plan ? (
-                  <span title={user.plan.planName}>
-                    <BadgeIcon
-                      iconKey={user.plan.iconKey}
-                      color={user.plan.color}
-                      className={cn(
-                        "shrink-0",
-                        user.plan.isExpired && "opacity-45 saturate-0",
-                      )}
-                    />
-                  </span>
+                  <TooltipHint text={user.plan.planName} focusable>
+                    <span>
+                      <BadgeIcon
+                        iconKey={user.plan.iconKey}
+                        color={user.plan.color}
+                        className={cn(
+                          "shrink-0",
+                          user.plan.isExpired && "opacity-45 saturate-0",
+                        )}
+                      />
+                    </span>
+                  </TooltipHint>
                 ) : null}
               </span>
               <span className="truncate text-xs text-muted-foreground">

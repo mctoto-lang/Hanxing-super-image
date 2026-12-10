@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -39,17 +40,18 @@ export function GroupDeleteDialog({
 
   return (
     <>
-      <Button
-        variant="ghost"
-        size="sm"
-        className="text-destructive"
-        aria-label={`删除权限组 ${group.name}`}
-        disabled={hasMembers}
-        title={hasMembers ? "组内仍有成员，请先在成员数入口整组转移" : undefined}
-        onClick={() => setOpen(true)}
-      >
-        <Trash2 className="size-3.5" />
-      </Button>
+      <TooltipHint text={hasMembers ? "组内仍有成员，请先在成员数入口整组转移" : undefined} disabledTarget={hasMembers}>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="text-destructive"
+          aria-label={`删除权限组 ${group.name}`}
+          disabled={hasMembers}
+          onClick={() => setOpen(true)}
+        >
+          <Trash2 className="size-3.5" />
+        </Button>
+      </TooltipHint>
       <ConfirmDialog
         open={open}
         onOpenChange={setOpen}

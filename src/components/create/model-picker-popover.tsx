@@ -1,5 +1,7 @@
 "use client"
 
+import { TruncateTooltip } from "@/components/ui/truncate-tooltip"
+import { TooltipHint } from "@/components/ui/tooltip"
 import { useRef, useState, useSyncExternalStore } from "react"
 import { ChevronDown, Check, Cpu, Pin, PinOff, Search } from "lucide-react"
 import { toast } from "sonner"
@@ -161,21 +163,23 @@ export function ModelPickerPopover({
                         </span>
                         <span className="min-w-0 flex-1">
                           <span className="flex items-center gap-1.5">
-                            <span title={name} className="truncate text-sm font-medium">{name}</span>
+                            <TruncateTooltip as="span" focusable={false} text={name} className="truncate text-sm font-medium" />
                             {badge && <ModelBadge text={badge} color={model.badgeColor} />}
                           </span>
-                          {description && <span title={description} className="block truncate text-xs text-muted-foreground">{description}</span>}
+                          {description && <TruncateTooltip as="span" focusable={false} text={description} className="block truncate text-xs text-muted-foreground" />}
                         </span>
                       </button>
                       <span className="pointer-events-none absolute right-2.5 flex items-center gap-1.5">
-                        {key && <button type="button" aria-label={pinLabel} aria-pressed={isPinned} title={pinLabel}
-                          disabled={disabled} onClick={() => togglePin(model.id)}
-                          className={cn(
-                            "pointer-events-auto grid size-8 place-items-center rounded-lg text-muted-foreground hover:bg-background/80 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
-                            isPinned ? "text-primary" : "[@media(hover:hover)]:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
-                          )}>
-                          {isPinned ? <PinOff aria-hidden className="size-4" /> : <Pin aria-hidden className="size-4" />}
-                        </button>}
+                        {key && <TooltipHint text={pinLabel} disabledTarget={!!disabled} wrapperClassName="pointer-events-auto">
+                          <button type="button" aria-label={pinLabel} aria-pressed={isPinned}
+                            disabled={disabled} onClick={() => togglePin(model.id)}
+                            className={cn(
+                              "pointer-events-auto grid size-8 place-items-center rounded-lg text-muted-foreground hover:bg-background/80 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
+                              isPinned ? "text-primary" : "[@media(hover:hover)]:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
+                            )}>
+                            {isPinned ? <PinOff aria-hidden className="size-4" /> : <Pin aria-hidden className="size-4" />}
+                          </button>
+                        </TooltipHint>}
                         <span className="grid size-5 place-items-center">
                           {active && <Check aria-hidden className="size-4" />}
                         </span>

@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { toast } from "sonner"
 import {
@@ -83,11 +84,13 @@ export function ProductDetailSheet({
     [
       "条码",
       product?.barcodePrePasted ? (
-        <span title="出厂已预贴，无需打印">已预贴</span>
+        <TooltipHint text="出厂已预贴，无需打印" focusable><span>已预贴</span></TooltipHint>
       ) : (
-        <span className="text-muted-foreground" title="未预贴，发货时一并打印">
-          未预贴
-        </span>
+        <TooltipHint text="未预贴，发货时一并打印" focusable>
+          <span className="text-muted-foreground">
+            未预贴
+          </span>
+        </TooltipHint>
       ),
     ],
   ]
@@ -183,7 +186,9 @@ export function ProductDetailSheet({
                     {MOVEMENT_TYPE_LABELS[m.type] ?? m.type}
                   </InvBadge>
                   <span className="min-w-0 text-muted-foreground">{m.warehouseName}
-                    {m.connectionName && <span className="block break-all" title={m.operationId ?? undefined}>Agent · {m.connectionName}</span>}
+                    {m.connectionName && <TooltipHint text={m.operationId ?? undefined} focusable>
+                      <span className="block break-all">Agent · {m.connectionName}</span>
+                    </TooltipHint>}
                   </span>
                   <span
                     className={`font-normal tabular-nums ${

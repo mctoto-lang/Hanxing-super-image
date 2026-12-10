@@ -1,5 +1,6 @@
 "use client"
 
+import { TruncateTooltip } from "@/components/ui/truncate-tooltip"
 import * as React from "react"
 import { toast } from "sonner"
 import { AlertTriangle, PackagePlus } from "lucide-react"
@@ -154,9 +155,7 @@ export function ReplenishPanel() {
               )}
               <div className="min-w-0">
                 <div className="font-normal">{r.productCode}</div>
-                <div className="max-w-40 truncate text-muted-foreground" title={r.name}>
-                  {r.name}
-                </div>
+                <TruncateTooltip as="div" text={r.name} className="max-w-40 truncate text-muted-foreground" />
               </div>
             </div>
           )

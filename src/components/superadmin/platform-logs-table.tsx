@@ -1,4 +1,5 @@
 "use client"
+import { TruncateTooltip } from "@/components/ui/truncate-tooltip"
 import { formatDateTime } from "@/lib/datetime"
 
 import { useState, useCallback } from "react"
@@ -126,11 +127,8 @@ export function PlatformLogsTaskTable({ tasks }: { tasks: PlatformTaskLogRow[] }
                 <TableCell className="tabular-nums">
                   {t.creditsCharged}
                 </TableCell>
-                <TableCell
-                  className="max-w-[200px] truncate text-xs text-muted-foreground"
-                  title={t.prompt}
-                >
-                  {t.prompt}
+                <TableCell className="max-w-[200px] text-xs text-muted-foreground">
+                  <TruncateTooltip text={t.prompt} className="truncate" />
                 </TableCell>
                 <TableCell className="text-xs text-muted-foreground">
                   {formatDateTime(t.createdAt)}

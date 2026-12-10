@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { ChevronDown, Settings2 } from "lucide-react"
 import { DashRing } from "@/components/ui/dash-ring"
@@ -161,21 +162,22 @@ export function MockupGenerationConfigButton({
 
   return (
     <>
-      <Button
-        size="sm"
-        variant="outline"
-        onClick={() => setOpen(true)}
-        title="AI背景/AI渲染 使用的模型与尺寸"
-      >
-        <Settings2 className="size-4" />
-        生成配置
-        {summary ? (
-          <span className="max-w-[160px] truncate text-xs text-muted-foreground">
-            {summary}
-          </span>
-        ) : null}
-        <ChevronDown className="size-3.5 opacity-60" />
-      </Button>
+      <TooltipHint text="AI背景/AI渲染 使用的模型与尺寸">
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => setOpen(true)}
+        >
+          <Settings2 className="size-4" />
+          生成配置
+          {summary ? (
+            <span className="max-w-[160px] truncate text-xs text-muted-foreground">
+              {summary}
+            </span>
+          ) : null}
+          <ChevronDown className="size-3.5 opacity-60" />
+        </Button>
+      </TooltipHint>
 
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="sm:max-w-[460px]">

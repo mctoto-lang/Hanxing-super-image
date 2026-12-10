@@ -4,11 +4,15 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { and, eq, inArray } from "drizzle-orm"
 import { db } from "@/db/client"
-import { enterprises, inventoryMovements, inventoryProducts, inventoryStocks, inventoryWarehouses, openCalls, openConnections, openOperations, users } from "@/db/schema"
+import { enterprises, inventoryMovements, inventoryProducts, inventoryStocks, inventoryWarehouses, openCalls, openConnections, openOperations, permissionGroups, users, type ModuleName } from "@/db/schema"
 import { GET as restGet, POST as restPost } from "@/app/api/open/v1/[...path]/route"
 import { GET as mcpGet, POST as mcpPost } from "@/app/api/open/mcp/route"
 import { updateModulesAction } from "@/server/actions/platform"
-import { createOpenConnection, listOpenCalls, listOpenConnections, listOpenStoreOptions, listOpenTemuAppOptions, revokeOpenConnection, setOpenConnectionScopes, updateOpenGrantMatrix, type OpenGrantChange } from "@/server/actions/open-platform"
+import {
+  createOpenConnection, deleteOpenConnection, listOpenCallConnections, listOpenCalls, listOpenConnections,
+  listOpenStoreOptions, listOpenTemuAppOptions, revealOpenConnectionKey, revokeOpenConnection, rotateOpenConnectionKey,
+  setOpenConnectionEnabled, setOpenConnectionScopes, updateOpenGrantMatrix, type OpenGrantChange,
+} from "@/server/actions/open-platform"
 import { keyDigest } from "@/server/services/open-platform/access"
 import { redis } from "@/lib/redis"
 import { actionNames, connectionLimit, inventoryScopeOptions, openActions, outputSchema, stockReadScope } from "@/lib/open-platform/catalog"
@@ -75,7 +79,7 @@ const tenantIds: string[] = []
 const userIds: string[] = []
 let own: string, other: string, owner: string, otherOwner: string, member: string, admin: string
 let key: string, id: string, warehouseId: string
-async function makeUser(enterpriseId: string | null, role: "owner" | "member", superAdmin = false) {
+async function makeUser(enterpriseId: string | null, role: "owner" | "admin" | "member", superAdmin = false) {
   const username = "open-" + randomUUID()
   const [u] = await db.insert(users).values({ enterpriseId, enterpriseRole: role, isSuperAdmin: superAdmin,
     username, email: username + "@example.invalid", name: "测试", passwordHash: "test" }).returning({ id: users.id })
@@ -130,8 +134,117 @@ describe("企业开放平台", () => {
     expect(stored!.keyHash).toBe(keyDigest(key))
     const connections = await listOpenConnections()
     expect(connections[0]).not.toHaveProperty("keyHash")
+    expect(connections[0]).not.toHaveProperty("encryptedKey")
+    expect(stored!.encryptedKey).toBeTruthy()
+    expect(stored!.encryptedKey).not.toContain(key)
     expect((await read("access")).status).toBe(401)
     expect((await read("access", "invalid")).status).toBe(401)
+  })
+  it("重复查看、即时换钥、启停与删除保留原连接的审计关联", async () => {
+    session.id = owner
+    const created = await createOpenConnection({ name: "密钥管理验收", scopes: [stockReadScope, "inventory.outbound"] })
+    if (!created.ok) throw Error(created.error)
+    const connectionId = created.id
+    try {
+      expect(await revealOpenConnectionKey(connectionId)).toEqual({ ok: true, key: created.key })
+      await db.update(openConnections).set({ encryptedKey: null }).where(eq(openConnections.id, connectionId))
+      expect(await revealOpenConnectionKey(connectionId)).toMatchObject({ ok: false })
+
+      const operationId = randomUUID()
+      const call = await post("inventory/outbound", created.key, {
+        operationId, productCode: "SAME", quantity: 1000, reason: "库存不足验收",
+      })
+      expect((await call.json()).error.code).toBe("insufficient_stock")
+      const requestId = call.headers.get("x-request-id")!
+
+      session.id = member
+      await expect(revealOpenConnectionKey(connectionId)).rejects.toThrow()
+      session.id = otherOwner
+      expect(await revealOpenConnectionKey(connectionId)).toMatchObject({ ok: false })
+      expect(await rotateOpenConnectionKey(connectionId)).toMatchObject({ ok: false })
+      expect(await setOpenConnectionEnabled(connectionId, false)).toMatchObject({ ok: false })
+      expect(await deleteOpenConnection(connectionId)).toMatchObject({ ok: false })
+      session.id = owner
+
+      const rotated = await rotateOpenConnectionKey(connectionId)
+      if (!rotated.ok) throw Error(rotated.error)
+      expect(rotated.key).not.toBe(created.key)
+      expect((await listOpenConnections()).find(row => row.id === connectionId)?.scopes)
+        .toEqual([stockReadScope, "inventory.outbound"])
+      for (let n = 0; n < 2; n++) {
+        expect(await revealOpenConnectionKey(connectionId)).toEqual({ ok: true, key: rotated.key })
+      }
+      expect((await read("access", created.key)).status).toBe(401)
+      expect((await mcp(created.key, "tools/list")).status).toBe(401)
+      expect((await read("operations/receipt?operationId=" + operationId, rotated.key)).status).toBe(200)
+
+      expect(await setOpenConnectionEnabled(connectionId, false)).toEqual({ ok: true })
+      expect((await read("access", rotated.key)).status).toBe(401)
+      expect((await mcp(rotated.key, "tools/list")).status).toBe(401)
+      expect(await setOpenConnectionEnabled(connectionId, true)).toEqual({ ok: true })
+      expect((await read("access", rotated.key)).status).toBe(200)
+      expect((await mcp(rotated.key, "tools/list")).status).toBe(200)
+
+      expect(await deleteOpenConnection(connectionId)).toEqual({ ok: true })
+      expect((await read("access", rotated.key)).status).toBe(401)
+      expect((await mcp(rotated.key, "tools/list")).status).toBe(401)
+      expect(await revealOpenConnectionKey(connectionId)).toMatchObject({ ok: false })
+      expect(await setOpenConnectionEnabled(connectionId, true)).toMatchObject({ ok: false })
+      expect(await updateOpenGrantMatrix([{ kind: "stock", connectionId, scope: stockReadScope, granted: false }]))
+        .toMatchObject({ ok: false })
+      expect((await listOpenConnections()).some(row => row.id === connectionId)).toBe(false)
+      expect(await listOpenCallConnections()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: connectionId, deletedAt: expect.any(Date) }),
+      ]))
+      const [stored] = await db.select({ encryptedKey: openConnections.encryptedKey }).from(openConnections)
+        .where(eq(openConnections.id, connectionId))
+      expect(stored?.encryptedKey).toBeNull()
+      expect((await listOpenCalls({ connectionId, requestId })).rows).toMatchObject([
+        { operationId, operationState: "rejected", operationError: { code: "insufficient_stock" } },
+      ])
+    } finally {
+      session.id = owner
+      await redis.del("hanxing:open:" + connectionId + ":rate")
+    }
+  })
+  it("查看、换钥和重新启用须覆盖主仓、应用以及旧逐店授权", async () => {
+    const modules: ModuleName[] = ["open_platform", "inventory", "temu", "temu_products", "temu_ship"]
+    const [tenant] = await db.insert(enterprises).values({ name: "密钥权限验收", slug: "open-" + randomUUID(),
+      enabledModules: modules }).returning({ id: enterprises.id })
+    const enterpriseId = tenant!.id
+    tenantIds.push(enterpriseId)
+    const manager = await makeUser(enterpriseId, "admin")
+    const [group] = await db.insert(permissionGroups).values({ enterpriseId, name: "连接管理员", allowedPages: modules }).returning()
+    await db.update(users).set({ groupId: group!.id }).where(eq(users.id, manager))
+    const [app] = await db.insert(temuApps).values({ enterpriseId, name: "授权应用" }).returning()
+    const [store] = await db.insert(temuStores).values({ enterpriseId, name: "历史授权店铺" }).returning()
+    session.id = manager
+    try {
+      const created = await createOpenConnection({ name: "组合授权", scopes: [stockReadScope],
+        appGrants: [{ appId: app!.id, action: "temu_list_products" }],
+        storeGrants: [{ storeId: store!.id, action: "temu_list_shipments" }] })
+      if (!created.ok) throw Error(created.error)
+      expect((await setOpenConnectionEnabled(created.id, false)).ok).toBe(true)
+
+      for (const missing of ["inventory", "temu_products", "temu_ship", "temu"]) {
+        await db.update(permissionGroups).set({ allowedPages: modules.filter(page => page !== missing) })
+          .where(eq(permissionGroups.id, group!.id))
+        expect((await listOpenConnections())[0]?.canManageKey).toBe(false)
+        expect((await revealOpenConnectionKey(created.id)).ok).toBe(false)
+        expect((await rotateOpenConnectionKey(created.id)).ok).toBe(false)
+        expect((await setOpenConnectionEnabled(created.id, true)).ok).toBe(false)
+      }
+      const [stored] = await db.select({ hash: openConnections.keyHash, disabledAt: openConnections.disabledAt })
+        .from(openConnections).where(eq(openConnections.id, created.id))
+      expect(stored).toMatchObject({ hash: keyDigest(created.key), disabledAt: expect.any(Date) })
+      await db.update(permissionGroups).set({ allowedPages: modules }).where(eq(permissionGroups.id, group!.id))
+      expect((await listOpenConnections())[0]?.canManageKey).toBe(true)
+      expect(await revealOpenConnectionKey(created.id)).toEqual({ ok: true, key: created.key })
+      expect((await rotateOpenConnectionKey(created.id)).ok).toBe(true)
+      expect((await setOpenConnectionEnabled(created.id, true)).ok).toBe(true)
+    } finally {
+      session.id = owner
+    }
   })
   it("同货号只读本企业主仓，缺记录为零，另一企业专有货号不可见", async () => {
     const result = await read("inventory/stock?productCode=SAME", key)
@@ -557,6 +670,14 @@ describe("企业开放平台", () => {
         expect(writeCount("bg.shiporder.packing.send")).toBe(index + 2)
       }
 
+      const disabledJob = input("temu_apply_stocking")
+      expect((await submit("temu_apply_stocking", disabledJob)).status).toBe(202)
+      expect(await setOpenConnectionEnabled(writer.id, false)).toEqual({ ok: true })
+      await drain()
+      expect(writeCount("bg.purchaseorder.apply")).toBe(1)
+      expect(await setOpenConnectionEnabled(writer.id, true)).toEqual({ ok: true })
+      expect(await receipt(disabledJob.operationId)).toMatchObject({ state: "rejected", error: { code: "store_permission_denied" } })
+
       const pending = input("temu_apply_stocking")
       expect((await submit("temu_apply_stocking", pending)).status).toBe(202)
       expect((await updateOpenGrantMatrix([{
@@ -568,6 +689,17 @@ describe("企业开放平台", () => {
       const [denied] = await db.select().from(openOperations).where(eq(openOperations.operationId, pending.operationId))
       expect(denied).toMatchObject({ state: "rejected", payload: null, error: { code: "store_permission_denied" } })
       expect(JSON.stringify(logs)).not.toContain(token)
+
+      expect(await updateOpenGrantMatrix([{
+        kind: "temu-app", connectionId: writer.id, appId: app!.id, action: "temu_apply_stocking", granted: true,
+      }])).toEqual({ ok: true })
+      const deletedJob = input("temu_apply_stocking")
+      expect((await submit("temu_apply_stocking", deletedJob)).status).toBe(202)
+      expect(await deleteOpenConnection(writer.id)).toEqual({ ok: true })
+      await drain()
+      expect(writeCount("bg.purchaseorder.apply")).toBe(1)
+      const removedLogs = await listOpenCalls({ connectionId: writer.id, operationId: deletedJob.operationId })
+      expect(removedLogs.rows[0]).toMatchObject({ operationState: "rejected", operationError: { code: "store_permission_denied" } })
     } finally {
       vi.unstubAllGlobals()
       await redis.del("hanxing:open:" + writer.id + ":rate")

@@ -68,6 +68,7 @@ const ROUTE_TITLES: { prefix: string; title: string }[] = [
   { prefix: "/platform/enterprises", title: "企业管理" },
   { prefix: "/platform/plans", title: "订阅套餐" },
   { prefix: "/platform/users", title: "平台用户" },
+  { prefix: "/platform/logs", title: "平台日志" },
   { prefix: "/platform/models", title: "生图模型" },
   { prefix: "/platform/chat-models", title: "对话模型" },
   { prefix: "/platform/video-models", title: "视频模型" },

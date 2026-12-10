@@ -13,7 +13,7 @@ import { isEnterpriseAdmin } from "@/lib/auth/permissions"
 import { getCurrentUserContext } from "@/lib/auth/session"
 import { readCallFilters } from "@/lib/open-platform/call-filters"
 import { actionNames, platformPaths } from "@/lib/open-platform/catalog"
-import { listOpenCalls, listOpenConnections, listOpenStoreOptions, listOpenTemuAppOptions } from "@/server/actions/open-platform"
+import { listOpenCallConnections, listOpenCalls, listOpenConnections, listOpenStoreOptions, listOpenTemuAppOptions } from "@/server/actions/open-platform"
 
 export const dynamic = "force-dynamic"
 
@@ -45,7 +45,7 @@ async function PlatformContent({ tab, query, canGrantStock }: { tab: PlatformTab
   const page = Math.min(100000, Math.max(1, Math.floor(Number(query.get("page")) || 1)))
   const filters = readCallFilters(query)
   const [connections, options, calls] = await Promise.all([
-    listOpenConnections(), listOpenStoreOptions(),
+    listOpenCallConnections(), listOpenStoreOptions(),
     filters.input ? listOpenCalls({ ...filters.input, page }) : null,
   ])
 
@@ -57,7 +57,8 @@ async function PlatformContent({ tab, query, canGrantStock }: { tab: PlatformTab
   return <section className="min-w-0 space-y-4" aria-label="调用记录">
     <h2 className="text-lg font-semibold">调用记录</h2>
     <CallFilters key={filters.key} basePath={platformPaths.admin} values={filters.values} errors={filters.errors}
-      connections={connections.map(({ id, name }) => ({ id, name }))} stores={options.stores.map(({ id, name }) => ({ id, name }))} actions={actionOptions} />
+      connections={connections.map(({ id, name, deletedAt }) => ({ id, name: deletedAt ? name + "（已删除）" : name }))}
+      stores={options.stores.map(({ id, name }) => ({ id, name }))} actions={actionOptions} />
     {calls ? <CallResults key={filters.key + "/" + page} rows={calls.rows} filtered={Object.keys(filters.values).length > 0} />
       : <p className="rounded-lg border border-dashed p-5 text-sm text-muted-foreground">修正标出的条件后，点击「筛选」查看调用记录。</p>}
     {calls && (page > 1 || calls.hasMore) && <nav aria-label="调用记录分页" className="flex items-center justify-end gap-2">

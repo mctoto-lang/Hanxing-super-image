@@ -8,6 +8,7 @@ import { ChevronDown } from "lucide-react"
 import { DateRangePicker } from "@/components/shared/date-range-picker"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { SuggestionInput } from "@/components/ui/suggestion-input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { validateCallFilters, type CallFilterField, type CallFilterValues } from "@/lib/open-platform/call-filters"
 import { cn } from "@/lib/utils"
@@ -76,7 +77,7 @@ export function CallFilters({ basePath, values, errors: appliedErrors, connectio
         <legend className="mb-1.5 text-xs font-medium text-muted-foreground">调用日期（北京）</legend>
         <DateRangePicker value={from || to ? { from, to } : undefined}
           onChange={next => setDraft(current => ({ ...current, from: next?.from ? format(next.from, "yyyy-MM-dd") : "", to: next?.to ? format(next.to, "yyyy-MM-dd") : "" }))}
-          placeholder="全部日期" className="w-full justify-start" resetOnSelect allowOpenEnded />
+          placeholder="全部日期" className="w-full justify-start" clearable resetOnSelect allowOpenEnded />
         <input type="hidden" name="from" value={draft.from ?? ""} /><input type="hidden" name="to" value={draft.to ?? ""} />
         {fieldError("from")}{fieldError("to")}
       </fieldset>
@@ -87,21 +88,25 @@ export function CallFilters({ basePath, values, errors: appliedErrors, connectio
           <ChevronDown className={cn("size-3.5", expanded && "rotate-180")} />
         </Button>
         {hasApplied ? <Link href={basePath + "?tab=calls"} scroll={false} className={buttonVariants({ variant: "ghost", size: "sm", className: "text-muted-foreground" })}>清除筛选</Link>
-          : Object.values(draft).some(Boolean) && <Button type="button" variant="ghost" size="sm" onClick={() => setDraft({})}>清除筛选</Button>}
+          : <Button type="button" variant="ghost" size="sm" disabled={!Object.values(draft).some(Boolean)} onClick={() => setDraft({})}>清除筛选</Button>}
       </div>
     </div>
     <div id="advanced-call-filters" className={cn("grid min-w-0 gap-3 border-t pt-3 sm:grid-cols-2 xl:grid-cols-4", !expanded && "hidden")}>
       {selectField("storeId", "店铺", optionList("全部店铺", stores))}
-      {([["action", "动作"], ["requestId", "请求编号"], ["operationId", "业务操作号"]] as const).map(([name, label]) =>
+      <div className="min-w-0 space-y-1.5">
+        <label htmlFor="filter-action" className="text-xs font-medium text-muted-foreground">动作</label>
+        <SuggestionInput id="filter-action" name="action" items={actions} value={draft.action ?? ""} onValueChange={value => edit("action", value)}
+          placeholder="输入或选择动作" maxLength={80} aria-invalid={Boolean(errors.action)} aria-describedby={errors.action ? "error-action" : undefined} />
+        {fieldError("action")}
+      </div>
+      {([["requestId", "请求编号"], ["operationId", "业务操作号"]] as const).map(([name, label]) =>
         <div key={name} className="min-w-0 space-y-1.5">
           <label htmlFor={"filter-" + name} className="text-xs font-medium text-muted-foreground">{label}</label>
-          <Input id={"filter-" + name} name={name} placeholder={name === "action" ? "输入或选择动作" : "输入 UUID"}
-            list={name === "action" ? "open-actions" : undefined} maxLength={name === "action" ? 80 : undefined}
+          <Input id={"filter-" + name} name={name} placeholder="输入 UUID"
             aria-invalid={Boolean(errors[name])} aria-describedby={errors[name] ? "error-" + name : undefined}
             value={draft[name] ?? ""} onChange={event => edit(name, event.target.value)} />
           {fieldError(name)}
         </div>)}
-      <datalist id="open-actions">{actions.map(action => <option key={action} value={action} />)}</datalist>
     </div>
   </Form>
 }

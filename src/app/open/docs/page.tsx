@@ -1,3 +1,4 @@
+import { DisclosureSummary } from "@/components/ui/disclosure-summary"
 import Link from "next/link"
 import { ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, Braces, FileText, ListChecks, Terminal } from "lucide-react"
 import { z } from "zod"
@@ -97,7 +98,7 @@ function ActionArticle({ name, backHref }: { name: OpenAction; backHref: string 
             </div>)}</dl> : <p className="text-sm text-muted-foreground">无需传入参数。</p>}
         </section>
         <details className="border-t pt-3 text-sm">
-          <summary className="cursor-pointer font-semibold">返回字段</summary>
+          <DisclosureSummary className="font-semibold">返回字段</DisclosureSummary>
           <p className="my-3 leading-6 text-muted-foreground"><code>requestId</code> 用于核对调用记录。业务结果位于 <code>data</code>。</p>
           <dl className="divide-y">{resultFields.map(([key, field]) =>
             <div key={key} className="flex flex-wrap items-baseline justify-between gap-2 py-1.5">
@@ -169,7 +170,7 @@ export default async function OpenDocs({ searchParams }: { searchParams: Promise
             <article className="min-w-0 space-y-4">
               <h2 className="text-2xl font-semibold tracking-tight">快速接入</h2>
               <ol className="list-decimal space-y-3 pl-5 text-sm leading-7">
-                <li>请企业管理员在「开放平台 → MCP 工具」创建连接，选择主仓或 TEMU 自研应用的动作权限，并保存仅展示一次的企业密钥。</li>
+                <li>请企业管理员在「开放平台 → MCP 工具」创建连接，选择主仓或 TEMU 自研应用的动作权限。具备该连接全部业务权限的管理员可在「连接与密钥」查看、更新和重新启用密钥。</li>
                 <li>支持远程 MCP 的客户端配置本站的 <code>{platformPaths.mcp}</code> 地址和 Bearer 密钥。使用 stdio 时，下载连接器，交给 Node.js 22.18 或更高版本运行。</li>
                 <li>用 <code>tools/list</code> 发现可用工具，再用 <code>access_get_scope</code> 核对授权。管理员可凭 <code>requestId</code> 查到调用记录。</li>
                 <li>写入前生成唯一的 <code>operationId</code>。同一笔操作重试时沿用原编号和原参数，也可用该编号查询回执。</li>

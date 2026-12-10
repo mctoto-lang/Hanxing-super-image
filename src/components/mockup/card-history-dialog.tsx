@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { AlertTriangle, History } from "lucide-react"
 import { DashRing } from "@/components/ui/dash-ring"
@@ -80,41 +81,41 @@ export function CardHistoryDialog({
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {batch.tasks.map((t) => (
-                    <div
-                      key={t.taskId}
-                      className="flex w-[104px] flex-col gap-1"
-                      title={
+                    <TooltipHint key={t.taskId} text={
                         t.status === "failed"
                           ? `${t.errorMessage ?? "渲染失败"}（已退款）`
                           : t.displayName
-                      }
-                    >
-                      {t.resultImage ? (
-                        <a
-                          href={toImageSrc(t.resultImage)}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="block aspect-square overflow-hidden rounded-md border"
-                        >
-                          <SmartImage
-                            src={toImageSrc(t.resultImage, { width: 200 })}
-                            alt={t.displayName}
-                            className="size-full object-cover"
-                          />
-                        </a>
-                      ) : (
-                        <span className="flex aspect-square items-center justify-center rounded-md border border-dashed text-muted-foreground">
-                          {t.status === "failed" ? (
-                            <AlertTriangle className="size-5 text-destructive" />
-                          ) : (
-                            t.displayName.slice(0, 4)
-                          )}
+                      } focusable>
+                      <div
+                        className="flex w-[104px] flex-col gap-1"
+                      >
+                        {t.resultImage ? (
+                          <a
+                            href={toImageSrc(t.resultImage)}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="block aspect-square overflow-hidden rounded-md border"
+                          >
+                            <SmartImage
+                              src={toImageSrc(t.resultImage, { width: 200 })}
+                              alt={t.displayName}
+                              className="size-full object-cover"
+                            />
+                          </a>
+                        ) : (
+                          <span className="flex aspect-square items-center justify-center rounded-md border border-dashed text-muted-foreground">
+                            {t.status === "failed" ? (
+                              <AlertTriangle className="size-5 text-destructive" />
+                            ) : (
+                              t.displayName.slice(0, 4)
+                            )}
+                          </span>
+                        )}
+                        <span className="line-clamp-1 text-[10px] text-muted-foreground">
+                          {t.displayName}
                         </span>
-                      )}
-                      <span className="line-clamp-1 text-[10px] text-muted-foreground">
-                        {t.displayName}
-                      </span>
-                    </div>
+                      </div>
+                    </TooltipHint>
                   ))}
                 </div>
               </div>

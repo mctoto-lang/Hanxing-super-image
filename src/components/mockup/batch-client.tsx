@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import { parseCsv } from "@/lib/csv/parse"
 
 import * as React from "react"
@@ -732,45 +733,46 @@ export function MockupBatchClient({
                                 {files.length > 0 ? (
                                   <div className="flex gap-1.5 overflow-x-auto pb-1">
                                     {files.slice(0, 20).map((it) => (
-                                      <span
-                                        key={it.url}
-                                        className="relative size-12 shrink-0 overflow-hidden rounded border bg-muted/50"
-                                        title={`${it.name}${
+                                      <TooltipHint key={it.url} text={`${it.name}${
                                           it.status === "failed" && it.error ? `：${it.error}` : ""
-                                        }`}
-                                      >
-                                        <SmartImage
-                                          src={toImageSrc(it.url, { width: 96 })}
-                                          alt={it.name}
-                                          className="size-full object-cover"
-                                        />
-                                        {it.status !== "ready" ? (
-                                          <span
-                                            className={`absolute inset-0 flex items-center justify-center bg-background/60 ${
-                                              it.status === "failed" ? "text-destructive" : ""
-                                            }`}
-                                          >
-                                            {it.status === "prewarming" ? (
-                                              <DashRing className="size-4" />
-                                            ) : (
-                                              <AlertCircle className="size-4" />
-                                            )}
-                                          </span>
-                                        ) : null}
-                                        {it.status === "failed" ? (
-                                          <span className="absolute inset-0 ring-2 ring-inset ring-destructive" />
-                                        ) : null}
-                                      </span>
+                                        }`} focusable>
+                                        <span
+                                          className="relative size-12 shrink-0 overflow-hidden rounded border bg-muted/50"
+                                        >
+                                          <SmartImage
+                                            src={toImageSrc(it.url, { width: 96 })}
+                                            alt={it.name}
+                                            className="size-full object-cover"
+                                          />
+                                          {it.status !== "ready" ? (
+                                            <span
+                                              className={`absolute inset-0 flex items-center justify-center bg-background/60 ${
+                                                it.status === "failed" ? "text-destructive" : ""
+                                              }`}
+                                            >
+                                              {it.status === "prewarming" ? (
+                                                <DashRing className="size-4" />
+                                              ) : (
+                                                <AlertCircle className="size-4" />
+                                              )}
+                                            </span>
+                                          ) : null}
+                                          {it.status === "failed" ? (
+                                            <span className="absolute inset-0 ring-2 ring-inset ring-destructive" />
+                                          ) : null}
+                                        </span>
+                                      </TooltipHint>
                                     ))}
                                     {files.length > 20 ? (
-                                      <button
-                                        type="button"
-                                        title="打开图片库查看全部素材"
-                                        onClick={() => setMaterialBinding(def.bindingId)}
-                                        className="flex size-12 shrink-0 cursor-pointer items-center justify-center rounded border text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:bg-accent hover:text-foreground"
-                                      >
-                                        +{files.length - 20}
-                                      </button>
+                                      <TooltipHint text="打开图片库查看全部素材">
+                                        <button
+                                          type="button"
+                                          onClick={() => setMaterialBinding(def.bindingId)}
+                                          className="flex size-12 shrink-0 cursor-pointer items-center justify-center rounded border text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:bg-accent hover:text-foreground"
+                                        >
+                                          +{files.length - 20}
+                                        </button>
+                                      </TooltipHint>
                                     ) : null}
                                   </div>
                                 ) : (

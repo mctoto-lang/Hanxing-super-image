@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import { Check } from "lucide-react"
 import { Label } from "@/components/ui/label"
 import {
@@ -66,27 +67,28 @@ export function ColorPickerField({
               {group.colors.map((c) => {
                 const active = value.hex.toUpperCase() === c.hex.toUpperCase()
                 return (
-                  <button
-                    key={c.hex}
-                    type="button"
-                    title={`${c.name} ${c.hex}`}
-                    onClick={() => applyHex(c.hex, c.name)}
-                    className={cn(
-                      "flex size-7 items-center justify-center rounded-md border transition-transform hover:scale-110",
-                      active ? "ring-2 ring-primary ring-offset-1" : "",
-                    )}
-                    style={{ backgroundColor: c.hex }}
-                  >
-                    {active && (
-                      <Check
-                        className={cn(
-                          "size-3.5",
-                          // 深色背景用白勾、浅色用黑勾
-                          isLightColor(c.hex) ? "text-black/70" : "text-white",
-                        )}
-                      />
-                    )}
-                  </button>
+                  <TooltipHint key={c.hex} text={`${c.name} ${c.hex}`}>
+                    <button
+                      type="button"
+                      aria-label={`${c.name} ${c.hex}`}
+                      onClick={() => applyHex(c.hex, c.name)}
+                      className={cn(
+                        "flex size-7 items-center justify-center rounded-md border transition-transform hover:scale-110",
+                        active ? "ring-2 ring-primary ring-offset-1" : "",
+                      )}
+                      style={{ backgroundColor: c.hex }}
+                    >
+                      {active && (
+                        <Check
+                          className={cn(
+                            "size-3.5",
+                            // 深色背景用白勾、浅色用黑勾
+                            isLightColor(c.hex) ? "text-black/70" : "text-white",
+                          )}
+                        />
+                      )}
+                    </button>
+                  </TooltipHint>
                 )
               })}
             </div>
@@ -101,17 +103,18 @@ export function ColorPickerField({
         <div className="flex items-center gap-2">
           {/* SV 选色面板 + 色相滑杆 + 格式输入（点击展开弹窗） */}
           <Popover>
-            <PopoverTrigger
-              aria-label="打开取色面板"
-              title="打开取色面板"
-              className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md border border-input bg-transparent px-2 text-xs transition-colors hover:bg-accent/50"
-            >
-              <span
-                className="size-4 shrink-0 rounded-[4px] border border-black/10"
-                style={{ backgroundColor: value.hex }}
-              />
-              <span className="truncate font-mono uppercase">{value.hex}</span>
-            </PopoverTrigger>
+            <TooltipHint text="打开取色面板">
+              <PopoverTrigger
+                aria-label="打开取色面板"
+                className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md border border-input bg-transparent px-2 text-xs transition-colors hover:bg-accent/50"
+              >
+                <span
+                  className="size-4 shrink-0 rounded-[4px] border border-black/10"
+                  style={{ backgroundColor: value.hex }}
+                />
+                <span className="truncate font-mono uppercase">{value.hex}</span>
+              </PopoverTrigger>
+            </TooltipHint>
             <PopoverContent align="start" className="w-72 gap-2">
               <ColorPicker value={value.hex} onChange={applyHex}>
                 <ColorPickerSelection />

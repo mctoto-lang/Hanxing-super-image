@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import { useEffect, useState } from "react"
 import { Wand2 } from "lucide-react"
 import { toast } from "sonner"
@@ -157,26 +158,26 @@ export function ColorForm({
                 const active =
                   color.hex.toUpperCase() === c.hex.toUpperCase()
                 return (
-                  <button
-                    key={`${c.hex}-${i}`}
-                    type="button"
-                    title={`${c.name} ${c.hex}`}
-                    onClick={() =>
-                      setColor({ name: c.name, hex: c.hex })
-                    }
-                    className={cn(
-                      "flex h-7 items-center gap-1 rounded-md border px-1.5 text-[11px] transition-colors",
-                      active
-                        ? "border-primary bg-primary/5 text-foreground"
-                        : "text-muted-foreground hover:border-primary/40",
-                    )}
-                  >
-                    <span
-                      className="size-4 rounded border"
-                      style={{ backgroundColor: c.hex }}
-                    />
-                    <span className="max-w-14 truncate">{c.name}</span>
-                  </button>
+                  <TooltipHint key={`${c.hex}-${i}`} text={`${c.name} ${c.hex}`}>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setColor({ name: c.name, hex: c.hex })
+                      }
+                      className={cn(
+                        "flex h-7 items-center gap-1 rounded-md border px-1.5 text-[11px] transition-colors",
+                        active
+                          ? "border-primary bg-primary/5 text-foreground"
+                          : "text-muted-foreground hover:border-primary/40",
+                      )}
+                    >
+                      <span
+                        className="size-4 rounded border"
+                        style={{ backgroundColor: c.hex }}
+                      />
+                      <span className="max-w-14 truncate">{c.name}</span>
+                    </button>
+                  </TooltipHint>
                 )
               })}
             </div>

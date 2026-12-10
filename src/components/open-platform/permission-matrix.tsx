@@ -1,5 +1,6 @@
 "use client"
 
+import { Checkbox } from "@/components/ui/checkbox"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useState, useTransition } from "react"
@@ -194,7 +195,7 @@ export function PermissionMatrix({ connections, options, canGrantStock, focusedI
                 )}>
                   <Link className="underline-offset-4 hover:underline focus-visible:underline" href={platformPaths.admin + "?tab=connections&connectionId=" + connection.id}
                     onNavigate={event => onNavigate(platformPaths.admin + "?tab=connections&connectionId=" + connection.id, event)}>{connection.name}</Link>
-                  {connection.revokedAt && <span className="mt-1 block font-normal">已撤销</span>}
+                  {(connection.revokedAt || connection.disabledAt) && <span className="mt-1 block font-normal">{connection.revokedAt ? "已撤销" : "已停用"}</span>}
                 </th>)}
               </tr>
             </thead>
@@ -215,9 +216,8 @@ export function PermissionMatrix({ connections, options, canGrantStock, focusedI
                   return <td key={connection.id} className={cn("border-t p-0 text-center", edit && (edit.granted ? "bg-emerald-50 dark:bg-emerald-950/40" : "bg-amber-50 dark:bg-amber-950/35"))}>
                     <div className="flex min-h-11 flex-wrap items-center justify-center gap-x-1.5 px-1 py-1 text-xs">
                       {!legacy && <label className="inline-flex min-h-8 min-w-8 items-center justify-center">
-                        <input type="checkbox" aria-label={label} checked={checked} disabled={disabled || (!saved && !action.canAdd)}
-                          className="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed"
-                          onChange={event => stage(connection, scope, action, event.target.checked, saved)} />
+                        <Checkbox aria-label={label} checked={checked} disabled={disabled || (!saved && !action.canAdd)}
+                          onCheckedChange={value => stage(connection, scope, action, value, saved)} />
                       </label>}
                       {edit && <span className={cn("font-medium", edit.granted ? "text-emerald-800 dark:text-emerald-300" : "text-amber-900 dark:text-amber-200")}>{edit.granted ? "新增" : "移除"}</span>}
                       {legacy && (edit ? <Button variant="ghost" size="xs" disabled={disabled} onClick={() => undo(key)} aria-label={"撤销修改 · " + label}>撤销</Button>
@@ -272,13 +272,13 @@ export function PermissionMatrix({ connections, options, canGrantStock, focusedI
           {matchingConnections.map(connection => {
             const selected = columns.some(column => column.id === connection.id)
             return <label key={connection.id} className="flex min-h-10 items-center gap-2 rounded-md px-2 text-sm hover:bg-muted">
-              <input type="checkbox" className="size-4 shrink-0 accent-primary" checked={selected}
+              <Checkbox checked={selected}
                 disabled={selected ? columns.length === 1 : columns.length === comparisonSize}
-                onChange={event => setPickedIds(event.target.checked
+                onCheckedChange={checked => setPickedIds(checked
                   ? [...columns.map(column => column.id), connection.id]
                   : columns.filter(column => column.id !== connection.id).map(column => column.id))} />
               <span className="min-w-0 flex-1 break-all">{connection.name}</span>
-              {connection.revokedAt && <span className="shrink-0 text-xs text-muted-foreground">已撤销</span>}
+              {(connection.revokedAt || connection.disabledAt) && <span className="shrink-0 text-xs text-muted-foreground">{connection.revokedAt ? "已撤销" : "已停用"}</span>}
             </label>
           })}
         </div>

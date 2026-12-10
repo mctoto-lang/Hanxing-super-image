@@ -1,5 +1,7 @@
 "use client"
 
+import { Textarea } from "@/components/ui/textarea"
+import { TooltipHint } from "@/components/ui/tooltip"
 import { useLayoutEffect, useRef, useState } from "react"
 import Image from "next/image"
 import Link from "next/link"
@@ -169,14 +171,16 @@ export function VideoToolWorkspace({ page, userId, models, historyModels, initia
     ? <VideoComposerControls models={allowed} model={model} draft={draft} pinScope={pinScope} disabled={locked} onChange={setDraft} onModelChange={changeModel} />
     : !!allowed.length && <ModelPickerPopover label="视频模型" models={allowed} value="" pinScope={pinScope} disabled={locked}
         onChange={id => { const next = allowed.find(m => m.id === id); if (next) changeModel(next) }} />}</div>
-  const cta = <Button type="button" title="查看按秒报价" disabled={locked || !!missing} onClick={() => void request([forToolSubmission(draft)])}
-    className={home ? "h-10 rounded-xl px-4 sm:h-24 sm:w-24 sm:flex-col" : "h-11 w-full rounded-xl"}>
-    {locked ? <LoaderCircle className="size-4 animate-spin" /> : <ArrowUp className="size-4" />}生成
-    {model && <span className="text-xs opacity-80">{quote == null ? "待报价" : quote + " 积分"}</span>}</Button>
+  const cta = <TooltipHint text="查看按秒报价" disabledTarget={locked || !!missing}>
+    <Button type="button" disabled={locked || !!missing} onClick={() => void request([forToolSubmission(draft)])}
+      className={home ? "h-10 rounded-xl px-4 sm:h-24 sm:w-24 sm:flex-col" : "h-11 w-full rounded-xl"}>
+      {locked ? <LoaderCircle className="size-4 animate-spin" /> : <ArrowUp className="size-4" />}生成
+      {model && <span className="text-xs opacity-80">{quote == null ? "待报价" : quote + " 积分"}</span>}</Button>
+  </TooltipHint>
   const status = uploading || (!model ? (allowed.length ? "请选择当前可用的视频模型" : missing) : "")
   const notice = status && <div role="status" className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">{status}
     {!uploading && !allowed.length && showModelSettings && <Link href="/admin/video-models" className="text-primary hover:underline">配置视频模型</Link>}</div>
-  const prompt = <textarea aria-label="补充要求" maxLength={16000} value={draft.prompt}
+  const prompt = <Textarea aria-label="补充要求" maxLength={16000} value={draft.prompt}
     onChange={e => setDraft({ ...draft, prompt: e.target.value })} placeholder={commerce ? "补充要求：填写商品名称、卖点和拍摄要求…" : "描述主体、动作和想拍的镜头…"}
     className={"min-h-20 min-w-0 resize-y rounded-xl bg-muted/60 p-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring " + (home ? "w-full flex-1" : "w-full")} />
   const picker = <StylePicker id={brief.styleId} select={chooseStyle} compact={home} />

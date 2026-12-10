@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import {
@@ -975,9 +976,11 @@ export function ToolPanel({
         ) : (
           <div className="flex h-full w-full items-center justify-center bg-muted/60">
             {isFailed ? (
-              <span title={image.errorMessage || "生成失败"}>
-                <AlertCircle className="h-4 w-4 text-destructive/70" />
-              </span>
+              <TooltipHint text={image.errorMessage || "生成失败"} focusable>
+                <span>
+                  <AlertCircle className="h-4 w-4 text-destructive/70" />
+                </span>
+              </TooltipHint>
             ) : (
               <MorphingInfinity className="h-4 w-4 text-muted-foreground" />
             )}
@@ -1425,12 +1428,14 @@ export function ToolPanel({
                     细化提示词
                   </Button>
                   <DropdownMenu>
-                    <DropdownMenuTrigger
-                      className="inline-flex size-8 shrink-0 items-center justify-center rounded-md border border-border/60 bg-card/80 text-muted-foreground shadow-sm transition-colors hover:bg-accent hover:text-foreground"
-                      title="更多操作"
-                    >
-                      <MoreHorizontal className="size-4" />
-                    </DropdownMenuTrigger>
+                    <TooltipHint text="更多操作">
+                      <DropdownMenuTrigger
+                        className="inline-flex size-8 shrink-0 items-center justify-center rounded-md border border-border/60 bg-card/80 text-muted-foreground shadow-sm transition-colors hover:bg-accent hover:text-foreground"
+                        aria-label="更多操作"
+                      >
+                        <MoreHorizontal className="size-4" />
+                      </DropdownMenuTrigger>
+                    </TooltipHint>
                     <DropdownMenuContent
                       side="top"
                       align="end"

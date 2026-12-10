@@ -33,7 +33,7 @@ function initialPrices(protocol: VideoProtocol, name: string): VideoPrices {
   ))
 }
 
-function VideoModelEditor({ scope, row }: { scope: Scope; row?: VideoModelAdminRow }) {
+export function VideoModelEditor({ scope, row }: { scope: Scope; row?: VideoModelAdminRow }) {
   const [open, setOpen] = useState(false)
   const [error, setError] = useState("")
   const [checking, setChecking] = useState(false)
@@ -200,8 +200,9 @@ function VideoModelEditor({ scope, row }: { scope: Scope; row?: VideoModelAdminR
 }
 
 export function VideoModelManager({ scope, rows, canManage }: { scope: Scope; rows: VideoModelAdminRow[]; canManage: boolean }) {
-  return <Card><CardHeader className="flex flex-row items-center justify-between"><CardTitle>视频模型</CardTitle>
-    {canManage ? <VideoModelEditor scope={scope} /> : <Badge variant="outline">平台已关闭企业自配</Badge>}
+  return <Card><CardHeader className="flex flex-row items-center justify-between">
+    <CardTitle>{scope === "enterprise" ? "模型列表" : "视频模型"}</CardTitle>
+    {scope === "platform" && (canManage ? <VideoModelEditor scope={scope} /> : <Badge variant="outline">平台已关闭企业自配</Badge>)}
   </CardHeader><CardContent>
     <Table><TableHeader><TableRow>
       {["模型", "来源", "协议", "分辨率与秒价", "并发", "状态", "操作"].map((text) => <TableHead key={text}>{text}</TableHead>)}

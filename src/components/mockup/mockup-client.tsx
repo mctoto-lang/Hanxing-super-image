@@ -1,5 +1,7 @@
 "use client"
 
+import { TruncateTooltip } from "@/components/ui/truncate-tooltip"
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { DashRing } from "@/components/ui/dash-ring"
 import {
@@ -718,12 +720,7 @@ export function MockupClient({
                     <span className="shrink-0 text-sm font-medium tabular-nums">
                       {cardIndex + 1}
                     </span>
-                    <span
-                      className="min-w-0 truncate text-sm font-semibold"
-                      title={card.groupName}
-                    >
-                      {card.groupName}
-                    </span>
+                    <TruncateTooltip as="span" text={card.groupName} className="min-w-0 truncate text-sm font-semibold" />
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
                     <Button
@@ -766,23 +763,27 @@ export function MockupClient({
                         )}
                       </span>
                     </Button>
-                    <Button
-                      size="icon-sm"
-                      variant="outline"
-                      title="历史"
-                      onClick={() => setHistoryCard(card)}
-                    >
-                      <History className="size-3.5" />
-                    </Button>
-                    <Button
-                      size="icon-sm"
-                      variant="outline"
-                      title="删除"
-                      className="text-destructive hover:text-destructive"
-                      onClick={() => setDeleteCard(card)}
-                    >
-                      <Trash2 className="size-3.5" />
-                    </Button>
+                    <TooltipHint text="历史">
+                      <Button
+                        size="icon-sm"
+                        variant="outline"
+                        aria-label="历史"
+                        onClick={() => setHistoryCard(card)}
+                      >
+                        <History className="size-3.5" />
+                      </Button>
+                    </TooltipHint>
+                    <TooltipHint text="删除">
+                      <Button
+                        size="icon-sm"
+                        variant="outline"
+                        aria-label="删除"
+                        className="text-destructive hover:text-destructive"
+                        onClick={() => setDeleteCard(card)}
+                      >
+                        <Trash2 className="size-3.5" />
+                      </Button>
+                    </TooltipHint>
                   </div>
                 </div>
 

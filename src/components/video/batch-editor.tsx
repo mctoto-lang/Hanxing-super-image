@@ -1,5 +1,6 @@
 "use client"
 
+import { DisclosureSummary } from "@/components/ui/disclosure-summary"
 import { useRef, useState } from "react"
 import { Plus, Trash2, Upload } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -76,7 +77,7 @@ export function VideoBatchEditor({ models, rows, defaults, onChange, onBusyChang
         }} />
       </div>
       <details className="rounded-lg border p-3">
-        <summary className="cursor-pointer text-sm font-medium">粘贴多条提示词或表格</summary>
+        <DisclosureSummary className="text-sm font-medium">粘贴多条提示词或表格</DisclosureSummary>
         <p className="my-2 text-xs text-muted-foreground">每行一条提示词。CSV 可用列为提示词、模型、分辨率、时长、画幅、首帧、尾帧、参考图、参考视频、参考音频。素材填写已上传文件名，多文件用 | 分隔。</p>
         <Textarea aria-label="批量提示词或表格" value={text} onChange={(e) => setText(e.target.value)} />
         <Button className="mt-2" size="sm" type="button" variant="outline" onClick={() => append(text)}>加入批次</Button>

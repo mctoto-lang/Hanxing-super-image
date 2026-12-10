@@ -1,5 +1,6 @@
 "use client"
 
+import { DateField } from "@/components/shared/date-field"
 import * as React from "react"
 import { CalendarClock, Crown } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -12,7 +13,6 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
 import {
   Form,
   FormControl,
@@ -300,7 +300,7 @@ export function PlanAssignDialog({
                       到期时间{isRenew ? "（续期需晚于当前到期时间）" : ""}
                     </FormLabel>
                     <FormControl>
-                      <Input type="datetime-local" {...field} />
+                      <DateField withTime name={field.name} value={field.value} onValueChange={field.onChange} onBlur={field.onBlur} ref={field.ref} />
                     </FormControl>
                     <FormMessage />
                   </FormItem>

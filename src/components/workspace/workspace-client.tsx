@@ -1,5 +1,6 @@
 "use client"
 
+import { TruncateTooltip } from "@/components/ui/truncate-tooltip"
 import { useState, useEffect, useCallback, useMemo, useRef, memo } from "react"
 import { useRouter } from "next/navigation"
 import {
@@ -61,6 +62,7 @@ import {
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
+  TooltipHint,
 } from "@/components/ui/tooltip"
 import { cn, toImageSrc } from "@/lib/utils"
 import { SmartImage } from "@/components/ui/smart-image"
@@ -508,14 +510,15 @@ const TaskCard = memo(function TaskCard({
       {/* hover 出现的「更多」菜单：置顶/重命名/删除 */}
       {showTaskActions && (
         <DropdownMenu>
-          <DropdownMenuTrigger
-            onClick={(e) => e.stopPropagation()}
-            className="absolute right-2 top-2 z-10 cursor-pointer rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 data-[popup-open]:opacity-100"
-            aria-label="更多操作"
-            title="更多操作"
-          >
-            <MoreVertical className="size-4" />
-          </DropdownMenuTrigger>
+          <TooltipHint text="更多操作">
+            <DropdownMenuTrigger
+              onClick={(e) => e.stopPropagation()}
+              className="absolute right-2 top-2 z-10 cursor-pointer rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 data-[popup-open]:opacity-100"
+              aria-label="更多操作"
+            >
+              <MoreVertical className="size-4" />
+            </DropdownMenuTrigger>
+          </TooltipHint>
           <DropdownMenuContent
             align="end"
             className="w-32"
@@ -2992,12 +2995,7 @@ export function WorkspaceClient({
             </p>
             {deleteConfirmTask && (
               <div className="rounded-md border border-border bg-muted/40 px-3 py-2">
-                <div
-                  className="font-medium text-foreground truncate"
-                  title={deleteConfirmTask.title}
-                >
-                  {deleteConfirmTask.title}
-                </div>
+                <TruncateTooltip as="div" text={deleteConfirmTask.title} className="font-medium text-foreground truncate" />
                 <div className="mt-1 text-xs text-muted-foreground">
                   {deleteConfirmTask.cardCount} 张卡片
                 </div>

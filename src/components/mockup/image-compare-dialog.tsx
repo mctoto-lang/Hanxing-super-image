@@ -1,5 +1,6 @@
 "use client"
 
+import { TooltipHint } from "@/components/ui/tooltip"
 import * as React from "react"
 import { Download, X } from "lucide-react"
 import {
@@ -114,12 +115,13 @@ export function ImageCompareDialog({
         {/* 提示词（最多 2 行） */}
         {current.prompt ? (
           <div className="mx-auto w-full max-w-3xl px-6 pb-2">
-            <p
-              className="line-clamp-2 text-xs leading-5 text-white/70"
-              title={current.prompt}
-            >
-              提示词：{current.prompt}
-            </p>
+            <TooltipHint text={current.prompt} focusable>
+              <p
+                className="line-clamp-2 text-xs leading-5 text-white/70"
+              >
+                提示词：{current.prompt}
+              </p>
+            </TooltipHint>
           </div>
         ) : null}
 
@@ -127,24 +129,25 @@ export function ImageCompareDialog({
         <div className="flex items-center justify-center gap-2 px-6 pb-5 pt-1">
           <div className="flex max-w-full items-center gap-2 overflow-x-auto">
             {entries.map((entry, i) => (
-              <button
-                key={entry.key}
-                type="button"
-                title={`${entry.label} · ${new Date(entry.createdAt).toLocaleString("zh-CN")}`}
-                onClick={() => setIndex(i)}
-                className={cn(
-                  "size-14 shrink-0 overflow-hidden rounded-md border-2 transition",
-                  i === safeIndex
-                    ? "border-white opacity-100"
-                    : "border-transparent opacity-60 hover:opacity-90",
-                )}
-              >
-                <SmartImage
-                  src={toImageSrc(entry.imageUrl, { width: 96 })}
-                  alt={`${entry.label} ${i + 1}`}
-                  className="size-full object-cover"
-                />
-              </button>
+              <TooltipHint key={entry.key} text={`${entry.label} · ${new Date(entry.createdAt).toLocaleString("zh-CN")}`}>
+                <button
+                  type="button"
+                  aria-label={`${entry.label} · ${new Date(entry.createdAt).toLocaleString("zh-CN")}`}
+                  onClick={() => setIndex(i)}
+                  className={cn(
+                    "size-14 shrink-0 overflow-hidden rounded-md border-2 transition",
+                    i === safeIndex
+                      ? "border-white opacity-100"
+                      : "border-transparent opacity-60 hover:opacity-90",
+                  )}
+                >
+                  <SmartImage
+                    src={toImageSrc(entry.imageUrl, { width: 96 })}
+                    alt={`${entry.label} ${i + 1}`}
+                    className="size-full object-cover"
+                  />
+                </button>
+              </TooltipHint>
             ))}
           </div>
         </div>
@@ -154,20 +157,21 @@ export function ImageCompareDialog({
             的 download 属性会被浏览器忽略（降级为新标签打开原图），且大文件
             无进度/重试 */}
         <div className="absolute right-4 top-4 z-10 flex gap-2">
-          <button
-            type="button"
-            onClick={() =>
-              void downloadImageFile(
-                current.imageUrl,
-                `hanxing-compare-${Date.now()}`,
-              )
-            }
-            aria-label="下载比对图"
-            title="下载比对图"
-            className="flex size-9 items-center justify-center rounded-full bg-black/50 text-white backdrop-blur transition-colors hover:bg-black/70"
-          >
-            <Download className="size-5" />
-          </button>
+          <TooltipHint text="下载比对图">
+            <button
+              type="button"
+              onClick={() =>
+                void downloadImageFile(
+                  current.imageUrl,
+                  `hanxing-compare-${Date.now()}`,
+                )
+              }
+              aria-label="下载比对图"
+              className="flex size-9 items-center justify-center rounded-full bg-black/50 text-white backdrop-blur transition-colors hover:bg-black/70"
+            >
+              <Download className="size-5" />
+            </button>
+          </TooltipHint>
           <button
             type="button"
             onClick={() => onOpenChange(false)}

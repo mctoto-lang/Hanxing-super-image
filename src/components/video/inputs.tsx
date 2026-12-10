@@ -1,12 +1,14 @@
 "use client"
 
+import { Input } from "@/components/ui/input"
+import { SelectField } from "@/components/ui/select"
 import { useEffect, useState } from "react"
 import Image from "next/image"
 import { Button } from "@/components/ui/button"
 import { toast } from "sonner"
 import { ImagePlus } from "lucide-react"
 import { findVideoSourcesAction, selectVideoSourceAction } from "@/server/actions/video-sources"
-import { fieldClass, sourcesLabel, type Source } from "./common"
+import { sourcesLabel, type Source } from "./common"
 
 export function SourcePicker({
   sources,
@@ -49,23 +51,10 @@ export function SourcePicker({
       {open && (
         <div className="space-y-2 rounded-lg border p-3">
           <div className="grid grid-cols-[8rem_1fr] gap-2">
-            <select
-              className={fieldClass}
-              aria-label="素材来源"
-              value={source}
-              onChange={(e) => {
-                setItems([])
-                setSource(e.target.value as Source)
-              }}
-            >
-              {sources.map((s) => (
-                <option key={s} value={s}>
-                  {sourcesLabel[s]}
-                </option>
-              ))}
-            </select>
-            <input
-              className={fieldClass}
+            <SelectField label="素材来源" className="w-full" value={source}
+              items={sources.map(value => ({ value, label: sourcesLabel[value] }))}
+              onValueChange={value => { setItems([]); setSource(value) }} />
+            <Input
               aria-label="搜索素材"
               placeholder="搜索名称或货号"
               value={search}

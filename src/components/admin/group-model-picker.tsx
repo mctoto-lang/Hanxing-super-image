@@ -1,5 +1,6 @@
 "use client"
 
+import { TruncateTooltip } from "@/components/ui/truncate-tooltip"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -75,9 +76,7 @@ export function GroupModelPicker({
                   checked={selected.has(o.id)}
                   onCheckedChange={(checked) => toggle(o.id, checked)}
                 />
-                <span className="min-w-0 truncate" title={o.displayName}>
-                  {o.displayName}
-                </span>
+                <TruncateTooltip as="span" focusable={false} text={o.displayName} className="min-w-0 truncate" />
                 {!o.isActive ? (
                   <Badge variant="outline" className="shrink-0 text-[10px]">
                     停用

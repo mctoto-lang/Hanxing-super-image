@@ -35,6 +35,7 @@ export function ActionButton({
             variant="ghost"
             size="sm"
             className="size-7 p-0"
+            aria-label={title}
             onClick={onClick}
           />
         }
