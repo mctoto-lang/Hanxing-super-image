@@ -150,11 +150,12 @@ const DEFAULT_RANGE_DAYS = 7
 function outboundRange(
   dateFrom?: string,
   dateTo?: string,
+  asOf?: Date,
 ): { from: string; to: string; start: number; end: number } {
   const fallback = lastDaysRange(DEFAULT_RANGE_DAYS)
   const from = dateFrom ?? toBjDay(fallback.from)
   const to = dateTo ?? toBjDay(fallback.to)
-  const ms = bjDayRangeToInclusiveMs(from, to) ?? bjDayRangeToInclusiveMs(to, to)!
+  const ms = bjDayRangeToInclusiveMs(from, to, asOf) ?? bjDayRangeToInclusiveMs(to, to)!
   return { from, to, start: ms.start, end: ms.end }
 }
 
@@ -196,8 +197,11 @@ export interface TemuReturnPackageRow {
   reason: string | null
 }
 
+type ReturnPage<Row> = { ok: true; rows: Row[]; total: number; sourceTotal: number | null; windowMs: { start: number; end: number } } | { ok: false; error: string }
+
 export async function getTemuReturnPackagesAction(input: {
   store: string
+  asOfNow?: boolean
   status?: "1" | "2"
   /** 出库时间范围（两端含，北京日界 YYYY-MM-DD）；缺省近 7 天 */
   dateFrom?: string
@@ -206,7 +210,7 @@ export async function getTemuReturnPackagesAction(input: {
   purchaseSubOrderSn?: string
   returnSupplierPackageNo?: string
   pageNo?: number
-}): Promise<{ ok: true; rows: TemuReturnPackageRow[]; total: number } | { ok: false; error: string }> {
+}): Promise<ReturnPage<TemuReturnPackageRow>> {
   const parsed = temuReturnListQuerySchema.safeParse(input)
   if (!parsed.success) {
     return { ok: false, error: parsed.error.issues[0]?.message ?? "参数错误" }
@@ -216,12 +220,14 @@ export async function getTemuReturnPackagesAction(input: {
   const { store } = guard
   const d = parsed.data
   // 生效范围（含缺省补齐）进缓存键：同一页换日期不得命中旧范围缓存
-  const range = outboundRange(d.dateFrom, d.dateTo)
+  const asOf = d.asOfNow ? new Date() : undefined
+  const range = outboundRange(d.dateFrom, d.dateTo, asOf)
   const expressList = splitIds(d.expressDeliverySn)
   const subList = splitIds(d.purchaseSubOrderSn)
   const pkgList = splitIds(d.returnSupplierPackageNo)
+  const cacheFilters = [d.status, range.from, range.to, expressList, subList, pkgList, d.pageNo, range.end === asOf?.getTime()]
   return temuCached(
-    `${store.enterpriseId}:return-list:${store.id}:${d.status ?? "all"}:${range.from}:${range.to}:${d.expressDeliverySn ?? "-"}:${d.purchaseSubOrderSn ?? "-"}:${d.returnSupplierPackageNo ?? "-"}:${d.pageNo}`,
+    `${store.enterpriseId}:return-list:${store.id}:${JSON.stringify(cacheFilters)}`,
     async () => {
       const supplier = await getStoreSupplierId(store)
       if (!supplier.ok) return { ok: false as const, error: supplier.error }
@@ -259,7 +265,8 @@ export async function getTemuReturnPackagesAction(input: {
             reason: descText(it.reason, 300),
           }),
         )
-        return { ok: true as const, rows, total: num(envelope.result?.total) ?? rows.length }
+        const sourceTotal = num(envelope.result?.total)
+        return { ok: true as const, rows, total: sourceTotal ?? rows.length, sourceTotal, windowMs: { start, end } }
       } catch (err) {
         return { ok: false as const, error: await toWorkbenchError(store.id, err) }
       }
@@ -330,6 +337,7 @@ export async function getTemuReturnPackageDetailAction(input: {
 
 export interface TemuReturnSkuRow {
   productSkuId: string | null
+  productSkcId: string | null
   productSpuId: string | null
   packageSn: string | null
   quantity: number | null
@@ -343,13 +351,14 @@ export interface TemuReturnSkuRow {
 
 export async function getTemuReturnSkuDetailAction(input: {
   store: string
+  asOfNow?: boolean
   /** 出库时间范围（两端含，北京日界 YYYY-MM-DD）；必填且跨度 ≤31 天（官方 100000004） */
   dateFrom: string
   dateTo: string
   returnSupplierPackageNo?: string
   purchaseSubOrderSn?: string
   pageNo?: number
-}): Promise<{ ok: true; rows: TemuReturnSkuRow[]; total: number } | { ok: false; error: string }> {
+}): Promise<ReturnPage<TemuReturnSkuRow>> {
   const parsed = temuReturnSkuQuerySchema.safeParse(input)
   if (!parsed.success) {
     return { ok: false, error: parsed.error.issues[0]?.message ?? "参数错误" }
@@ -358,11 +367,13 @@ export async function getTemuReturnSkuDetailAction(input: {
   if (!guard.ok) return guard
   const { store } = guard
   const d = parsed.data
-  const range = outboundRange(d.dateFrom, d.dateTo)
+  const asOf = d.asOfNow ? new Date() : undefined
+  const range = outboundRange(d.dateFrom, d.dateTo, asOf)
   const pkgList = splitIds(d.returnSupplierPackageNo)
   const subList = splitIds(d.purchaseSubOrderSn)
+  const cacheFilters = [range.from, range.to, pkgList, subList, d.pageNo, range.end === asOf?.getTime()]
   return temuCached(
-    `${store.enterpriseId}:return-sku:${store.id}:${range.from}:${range.to}:${d.returnSupplierPackageNo ?? "-"}:${d.purchaseSubOrderSn ?? "-"}:${d.pageNo}`,
+    `${store.enterpriseId}:return-sku:${store.id}:${JSON.stringify(cacheFilters)}`,
     async () => {
       const supplier = await getStoreSupplierId(store)
       if (!supplier.ok) return { ok: false as const, error: supplier.error }
@@ -401,6 +412,7 @@ export async function getTemuReturnSkuDetailAction(input: {
           const m = skcId ? meta.get(skcId) : undefined
           return {
             productSkuId: skuId,
+            productSkcId: skcId ?? null,
             productSpuId: idStr(it.productSpuId, 32),
             packageSn: str(it.packageSn, 64),
             quantity: num(it.quantity),
@@ -410,7 +422,8 @@ export async function getTemuReturnSkuDetailAction(input: {
             productName: m?.productName ?? null,
           }
         })
-        return { ok: true as const, rows, total: num(envelope.result?.total) ?? rows.length }
+        const sourceTotal = num(envelope.result?.total)
+        return { ok: true as const, rows, total: sourceTotal ?? rows.length, sourceTotal, windowMs: { start, end } }
       } catch (err) {
         return { ok: false as const, error: await toWorkbenchError(store.id, err) }
       }

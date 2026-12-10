@@ -1,5 +1,7 @@
 import { z } from "zod"
 import { temuShipCreateOrderSchema, temuShipSendActionSchema } from "@/server/schemas/temu"
+import { openOperationResult } from "./operation-receipts"
+export { openOperationResult } from "./operation-receipts"
 
 const storeId = z.uuid().describe("该连接已获当前动作授权的 TEMU 店铺 ID")
 const operationId = z.uuid().describe("客户端为本笔业务生成的 UUID。回查或重试使用原编号和原入参")
@@ -34,15 +36,6 @@ const overrides = z.strictObject({
   declaredPriceFen: z.int().min(1).max(100_000_000).optional(),
   extCode: z.string().trim().max(64).optional(),
 }).optional()
-
-export const openOperationResult = z.object({
-  operationId,
-  action: z.string(),
-  storeId: z.uuid().optional(),
-  state: z.enum(["pending", "succeeded", "rejected", "uncertain"]),
-  receipt: z.record(z.string(), z.json()).nullable(),
-  error: z.object({ status: z.number().int(), code: z.string(), message: z.string() }).nullable(),
-})
 
 export const temuWriteActions = {
   temu_apply_stocking: {

@@ -327,6 +327,9 @@ describe("备货单全部店铺视图", () => {
         .map((c) => (c[1] && c[1]!.body ? JSON.parse(String(c[1]!.body)) : null))
         .filter((b) => b?.type === "bg.purchaseorderv2.get")
       expect(bodies).toHaveLength(2)
+      await getTemuPurchaseOrdersAction({ status: "todo", batchPage: 2 })
+      const secondBatch = fn.mock.calls.slice(2).map(c => JSON.parse(String(c[1]!.body)))
+      expect(secondBatch.map(body => body.pageNo)).toEqual([5, 5])
     },
   )
 })
@@ -591,10 +594,12 @@ describe("质检（bg.goods.qualityinspection.*，参数表 docs §8.17）", () 
     expect(body.purchaseNo).toEqual(["WB1", "WB2", "WB3"])
     expect(body.skuIdList).toEqual([111, 222])
     expect(body.skcIdList).toBeUndefined()
-    // 缓存键拼入拆分后的搜索串：不同搜索不同键（否则 30s 内共享缓存 → 串页）
-    expect(temuCacheKeys).toHaveLength(1)
-    expect(temuCacheKeys[0]).toContain("WB1,WB2,WB3")
-    expect(temuCacheKeys[0]).toContain("111,222")
+    // Changing either search field must fetch a separate result. Equivalent lists share the cache.
+    await getTemuQualityInspectionsAction({ store: storeId, purchaseNo: "WB1,WB2,WB3", skuId: "111,222" })
+    await getTemuQualityInspectionsAction({ store: storeId, purchaseNo: "WB1", skuId: "111,222" })
+    await getTemuQualityInspectionsAction({ store: storeId, purchaseNo: "WB1,WB2,WB3", skuId: "111" })
+    expect(temuCacheKeys[1]).toBe(temuCacheKeys[0])
+    expect(new Set(temuCacheKeys).size).toBe(3)
   })
 
   it("结果更新时间范围：北京日界两端含下发 qcResultUpdateTimeBegin/End（缓存键含日期）", async () => {
@@ -615,7 +620,9 @@ describe("质检（bg.goods.qualityinspection.*，参数表 docs §8.17）", () 
     expect(body.qcResultUpdateTimeBegin).toBe(Date.parse("2026-11-17T00:00:00+08:00"))
     expect(body.qcResultUpdateTimeEnd).toBe(Date.parse("2026-11-24T00:00:00+08:00") - 1)
     // 缓存键拼入日期：换日期不得命中旧范围缓存
-    expect(temuCacheKeys[0]).toContain("2026-11-17:2026-11-23")
+    await getTemuQualityInspectionsAction({ store: storeId, dateFrom: "2026-11-17", dateTo: "2026-11-24" })
+    await getTemuQualityInspectionsAction({ store: storeId, dateFrom: "2026-11-18", dateTo: "2026-11-23" })
+    expect(new Set(temuCacheKeys).size).toBe(3)
 
     // 不传日期=全部时间（不下发时间窗）
     fn.mockClear()

@@ -2,7 +2,7 @@ import { z } from "zod"
 import { actionNames, connectionLimit, openActions, outputSchema, platformPaths, stdioClientConfig, stockReadScope, type OpenAction } from "./catalog"
 import { isTemuWriteAction, type TemuWriteAction } from "./temu-write-catalog"
 
-export const openApiVersion = "1.3.0"
+export const openApiVersion = "1.4.0"
 
 export const errorDescriptions: Record<number, string> = {
   400: "参数不符合规范", 401: "密钥缺失、无效或已撤销", 403: "企业、模块或动作未获授权",
@@ -14,7 +14,7 @@ const errorSchema = z.object({ requestId: z.uuid(), error: z.object({ code: z.st
 const credential = "企业后台签发的 Bearer 密钥，通过 Authorization 请求头发送。"
 const exampleRequestId = "12345678-1234-4123-8123-000000000001"
 const exampleWarehouse = { id: "12345678-1234-4123-8123-000000000002", name: "示例主仓" }
-const exampleItem = { productCode: "DEMO-001", name: "示例商品", quantity: 12 }
+const exampleItem = { productCode: "DEMO-001", name: "示例商品", quantity: 12, imageUrl: "https://example.invalid/demo-bag.jpg" }
 const operationId = "12345678-1234-4123-8123-000000000003"
 const movementId = "12345678-1234-4123-8123-000000000004"
 const demoStore = { storeId: "12345678-1234-4123-8123-000000000009" }
@@ -33,13 +33,13 @@ export const exampleInputs = {
   inventory_stocktake: { operationId: "12345678-1234-4123-8123-000000000006", productCode: exampleItem.productCode, expectedQuantity: 12, countedQuantity: 11, reason: "月末盘点" },
   operations_get_receipt: { operationId },
   temu_get_overview: demoStore,
-  temu_list_products: { ...demoStore, page: 1 },
+  temu_list_products: { ...demoStore, page: 1, saleStatus: "on" },
   temu_get_ad_report: { ...demoStore, days: 7 },
   temu_list_price_reviews: { ...demoStore, status: "supplier" },
-  temu_list_purchase_orders: { ...demoStore, status: "todo" },
+  temu_list_purchase_orders: { ...demoStore, status: "todo", stockingType: 0, deliveryToday: "yes" },
   temu_list_shipments: { ...demoStore, page: 1 },
-  temu_list_inspections: { ...demoStore, page: 1 },
-  temu_list_returns: { ...demoStore, page: 1 },
+  temu_list_inspections: { ...demoStore, page: 1, days: 1 },
+  temu_list_returns: { ...demoStore, page: 1, days: 30, expressDeliverySn: "DEMO-EXPRESS-001" },
   temu_list_publish_templates: { ...demoStore, limit: 20 },
   temu_list_publish_records: { ...demoStore, limit: 20 },
   temu_get_shipping_addresses: demoStore,
@@ -71,15 +71,25 @@ const examples = {
   inventory_stocktake: { ...inbound, operationId: exampleInputs.inventory_stocktake.operationId, after: 11, change: -1, movementId: "12345678-1234-4123-8123-000000000008" },
   operations_get_receipt: { operationId, action: "inventory_inbound", state: "succeeded", receipt: inbound, error: null },
   temu_get_overview: { ...demoStore, storeIds: [demoStore.storeId], dataThrough: "2026-12-01", productCount: 1, cards: { todaySales: demoMetric, sevenDaySales: demoMetric, thirtyDaySales: demoMetric, estSalesAmount: demoMetric }, trend: [{ date: "2026-12-01", saleVolume: 3, sevenDays: 3 }] },
-  temu_list_products: { ...demoStore, page: 1, items: [{ skcId: "100100", productCode: "DEMO-001", name: "示例商品", productId: "1001", catalogSeenAt: "2026-12-01T01:00:00Z", salesThrough: "2026-12-01T01:15:00Z", todaySales: 3, temuAvailable: 6, shipped: 1, skus: [{ skuId: "100101", todaySales: 3, available: 6 }] }] },
+  temu_list_products: { ...demoStore, page: 1, total: 1, items: [{ skcId: "100100", productCode: "DEMO-001", name: "示例商品", productId: "1001",
+    goodsId: null, productUrl: null, imageUrl: exampleItem.imageUrl, saleStatus: "on", skcStatus: 1, removeStatus: 0, siteNames: null,
+    category: "收纳袋", lifecycleStatus: null, supplierPrice: 1200, catalogSeenAt: "2026-12-01T01:00:00Z", salesThrough: "2026-12-01T01:15:00Z",
+    todaySales: 3, sevenDaySales: 15, thirtyDaySales: 50, mappedSkuIds: ["100101"], temuAvailable: 6, shipped: 1,
+    skus: [{ skuId: "100101", skuCode: null, spec: "蓝色", supplierPrice: 1200, todaySales: 3, available: 6 }] }] },
   temu_get_ad_report: { ...demoStore, days: 7, dataThrough: null, cards: { totalSpend: null, salesAmount: null, roas: null, costPerOrder: null }, items: [] },
   temu_list_price_reviews: { ...demoStore, items: [{ orderId: 10001, status: 1, statusLabel: "待供应商确认", supplyPrice: 1200, priceCurrency: "CNY", suggestSupplyPrice: 1100, skuIds: ["100101"] }] },
-  temu_list_purchase_orders: { ...demoStore, total: 1, items: [{ subPurchaseOrderSn: demoPurchase, productSn: "DEMO-001", productName: "示例商品", status: 1,
-    statusLabel: "待发货", stockingType: 0, purchaseTotal: 6, deliverTotal: 0, skuRows: [{ productSkuId: "100101", purchaseQuantity: 6, deliverQuantity: 0 }] }] },
+  temu_list_purchase_orders: { ...demoStore, total: 2, sourceTotal: 2, page: 1, scannedCount: 2, nextPage: null, observedAt: "2026-12-01T01:15:00Z", businessDate: "2026-12-01",
+    items: [{ subPurchaseOrderSn: demoPurchase, originalPurchaseOrderSn: null, productSkcId: "100100", productSn: "DEMO-001", productName: "示例商品",
+      productPicture: exampleItem.imageUrl, receiveWarehouseName: null, purchaseTime: null, expectLatestDeliverTime: null, expectLatestArrivalTime: null,
+      status: 1, statusLabel: "已接单待发货", stockingType: 0, stockingTypeRaw: 0, stockingTypeLabel: "常规备货", todayCanDeliver: true,
+      purchaseTotal: 6, deliverTotal: 0, skuRows: [{ productSkuId: "100101", className: "蓝色", thumbUrl: null, adviceQuantity: null, purchaseQuantity: 6, deliverQuantity: 0 }] }] },
   temu_list_shipments: { ...demoStore, total: 1, items: [{ deliveryOrderSn: demoShipping, subPurchaseOrderSn: demoPurchase, status: 0, productName: "示例商品",
+    statusLabel: "待装箱发货", productSkcId: "100100", expressCompany: null, expressDeliverySn: null,
     deliveryAddressId: 101, packageCount: 1, capturedAt: "2026-12-01T01:15:00Z" }] },
-  temu_list_inspections: { ...demoStore, total: 0, items: [] },
-  temu_list_returns: { ...demoStore, total: 0, items: [] },
+  temu_list_inspections: { ...demoStore, total: 0, sourceTotal: 0, scannedCount: 0, nextPage: null, truncated: false, resultFilter: null, dateRange: { dateFrom: "2026-12-01", dateTo: "2026-12-01",
+    startAt: "2026-11-30T16:00:00Z", endAt: "2026-12-01T01:15:00Z" }, items: [] },
+  temu_list_returns: { ...demoStore, total: 0, sourceTotal: 0, scannedCount: 0, nextPage: null, truncated: false, view: "packages", statusFilter: null, dateRange: { dateFrom: "2026-11-02", dateTo: "2026-12-01",
+    startAt: "2026-11-01T16:00:00Z", endAt: "2026-12-01T01:15:00Z" }, items: [] },
   temu_list_publish_templates: { ...demoStore, items: [] },
   temu_list_publish_records: { ...demoStore, items: [] },
   temu_get_shipping_addresses: { ...demoStore, items: [{ id: 101, label: "示例发货仓", isDefault: true }] },
@@ -95,6 +105,25 @@ const examples = {
 
 export function exampleResponse(action: OpenAction) {
   return { requestId: exampleRequestId, data: examples[action] }
+}
+
+/** Traverse the same JSON Schema that the MCP client receives, including array rows and variant fields. */
+export function documentedFields(schema: z.core.JSONSchema.JSONSchema) {
+  const fields = new Map<string, z.core.JSONSchema.JSONSchema>()
+  function visit(node: z.core.JSONSchema.JSONSchema, prefix: string) {
+    for (const [key, field] of Object.entries(node.properties ?? {})) {
+      if (typeof field !== "object") continue
+      const path = prefix ? prefix + "." + key : key
+      if (!fields.has(path)) fields.set(path, field)
+      visit(field, path)
+    }
+    if (node.items && typeof node.items === "object" && !Array.isArray(node.items)) visit(node.items, prefix + "[]")
+    for (const variant of [...node.anyOf ?? [], ...node.oneOf ?? []]) {
+      if (typeof variant === "object") visit(variant, prefix)
+    }
+  }
+  visit(schema, "")
+  return [...fields.entries()]
 }
 
 export function makeOpenApi() {
@@ -134,6 +163,8 @@ export function agentGuide() {
     "5. 库存写入按入库、出库、盘点分别授权。提交前生成 UUID 作为 operationId。连接超时可用 operations_get_receipt 查询，重试原操作必须沿用相同编号、动作与参数。每次网络请求会返回独立的 requestId。",
     "6. 盘点须提供 expectedQuantity 和 countedQuantity。收到 balance_changed 后先重新核对库存，确认新的调整时生成新操作号。余额不足等已拒绝操作也保留原回执。", "",
     "7. TEMU 查询的 storeId 取自 access_get_scope 返回的 stores。每家店的 actions 列出允许的工具。需要分店对比时，只对获授权的店铺分别发起查询。店铺凭证由网站保管。", "",
+    "查询在售商品用 saleStatus=on；按精确 SKU 用 skuId。备货查今日可发用 deliveryToday=yes，并读取所有 nextPage。质检按结果更新时间，退供按出库时间，days 可传 1、7、30。消费者售后退货目前没有独立查询入口。", "",
+    "只有仓库实拍时，使用 inventory_list_stock 的 image=present，沿 nextCursor 枚举获授权的库存参考图。由支持看图的 Agent 比对并给出候选货号和依据。记录检查过的范围，图像不足时保留多个可能货号。", "",
     "8. TEMU 写入使用同样的店铺与动作授权。HTTP 202 或 MCP 的 state=pending 表示网站已登记。用原 operationId 调用 operations_get_receipt，查询 TEMU 请求编号、单据号或商品 ID。state=uncertain 时先回查，避免另开编号重复操作。",
     "9. 备货单加入发货台后创建发货单。分箱合计须等于发货数。先在站内打印箱唛，再通过 MCP 确认装箱发货。需要回查时，发货单查询支持用发货单号或来源备货单号筛选。模板发品按全托非服饰范围。轮播图使用 TEMU 图床地址。视频先在目标店铺上传，转码 ready 后用 vid 提交挂载。accepted 表示 TEMU 已受理，审核或素材生效仍以 TEMU 为准。", "",
     "## TEMU 写入回执", "",
@@ -146,7 +177,10 @@ export function agentGuide() {
       const a = openActions[name]
       return "- " + name + " · " + a.method + " " + platformPaths.rest + a.path + " · " + a.title + "。权限为" +
         (a.permission ?? "有效的连接密钥") + "。" + a.description +
-        "\n\n  示例回执\n\n  `" + JSON.stringify(exampleResponse(name)) + "`\n"
+        (a.method === "GET" ? "\n\n" + [
+          ...documentedFields(z.toJSONSchema(a.input)).map(([key, field]) => "- 入参 `" + key + "` " + field.description),
+          ...documentedFields(z.toJSONSchema(outputSchema(name))).map(([key, field]) => "- 返回 `" + key + "` " + field.description),
+        ].join("\n") : "") + "\n\n  示例回执\n\n  `" + JSON.stringify(exampleResponse(name)) + "`\n"
     }), "", "## HTTP 示例", "", "GET " + platformPaths.rest + "/inventory/stock?productCode=DEMO-001",
     "Authorization: Bearer <ENTERPRISE_KEY>", "",
     "完整参数、返回结构和错误码见 " + platformPaths.schema + "。库存表示业务库中的当前主仓余额，仅含本企业已建档货号。",
@@ -155,6 +189,6 @@ export function agentGuide() {
     "从 " + platformPaths.connector + " 下载连接器。用 Node.js 22.18 或以上运行保存的 .mts 文件，在客户端环境变量中设置 STARCHART_MCP_URL 和 STARCHART_API_KEY。MCP 地址需为 HTTPS，本机开发可用回环 HTTP。",
     "", "下例适用于使用 mcpServers 的客户端。替换站点、文件路径和密钥占位符。企业管理页可复制已填入本站地址的配置。", "",
     "```json", stdioClientConfig("https://example.com" + platformPaths.mcp), "```",
-    "", "## 版本", "", "v1.3 · TEMU 备货发货、模板发品、素材修改及写入回执。v1.2 · 店铺分动作授权与 TEMU 查询。v1.1 · 主仓变动与操作回执。v1.0 · 连接与主仓查询。", "",
+    "", "## 版本", "", "v1.4 · 查询工具字段说明、TEMU 履约筛选与库存参考图。v1.3 · TEMU 备货发货、模板发品、素材修改及写入回执。v1.2 · 店铺分动作授权与 TEMU 查询。v1.1 · 主仓变动与操作回执。v1.0 · 连接与主仓查询。", "",
   ].join("\n")
 }

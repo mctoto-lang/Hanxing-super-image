@@ -17,7 +17,6 @@ import { TEMU_TAB_MODULES } from "@/db/schema"
 import {
   getTemuOverviewAction,
   getTemuWorkspaceStoresAction,
-  getTemuProductsAction,
   getTemuProductsPageAction,
   getTemuAdsAction,
   getTemuCategoryShareAction,
@@ -434,8 +433,7 @@ async function ProductsTab({
   saleAll: boolean
 }) {
   // 首屏 20 条 + 对应销量/库存/趋势序列；后续页由 ProductsInfiniteTable 下滑自动加载
-  const { rows, salesInfo } = await getTemuProductsPageAction(query.store, query.q, query.sale, 1, query.sort, query.qf, query.app)
-  const total = await getTemuProductsAction(query.store, query.q, 1, query.sale, query.sort, query.qf, query.app).then((r) => r.total)
+  const { rows, salesInfo, total } = await getTemuProductsPageAction(query.store, query.q, query.sale, 1, query.sort, query.qf, query.app)
   return (
     // h-full 高度链（根容器固定高 → tab 包装层 flex-1）：CardContent 为内部滚动区
     // （商品信息页按用户要求恢复滚动条显示），表体滚动/表头吸顶，无限下滑加载

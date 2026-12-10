@@ -42,6 +42,7 @@ import {
   toggleTemuStoreSchema,
   toggleTemuStoreSyncSchema,
   deleteTemuStoreSchema,
+  temuProductFiltersSchema,
 } from "@/server/schemas/temu"
 import { temuCached, invalidateTemuCache } from "@/server/services/temu-cache"
 import { ensureDemoStores } from "@/server/services/temu-demo"
@@ -425,6 +426,8 @@ async function loadTemuOverview(
 export interface TemuProductRow {
   id: string
   productSkcId: string
+  goodsId: string | null
+  saleStatus: "on" | "off" | "unknown"
   /** 归属店铺 id（优先发货标记等链接级写操作的定位键） */
   storeId: string
   productId: string | null
@@ -443,6 +446,7 @@ export interface TemuProductRow {
   mainImageUrl: string | null
   /** 主图转存 URL（COS/本地，同步链路增量转存；展示优先于 kwcdn 外链） */
   mainImageCosUrl: string | null
+  mainImageMirrorMatchesSource: boolean
   buyerName: string | null
   /** 上新生命周期状态文案（价格申报中等） */
   lifecycleStatus: string | null
@@ -465,6 +469,8 @@ export interface TemuProductPageRow extends TemuProductRow {
 /** 商品状态筛选项：on/off 官方 skcStatus 口径；hot=热销（salesv2 hotTag）；
  *  stagnant=滞销（企业级阈值：窗口天数日销量合计 ≤ 阈值件数，temu_settings 可配） */
 export type TemuSaleFilter = "on" | "off" | "hot" | "stagnant"
+
+type ProductQueryFilters = z.infer<typeof temuProductFiltersSchema>
 
 /** 滞销筛选兜底配置（temu_settings 无行时；与迁移 0094 列默认一致）。
  *  "use server" 文件禁导出常量，默认值内联于此与 loadTemuProducts 分支注释处 */
@@ -500,6 +506,7 @@ export async function getTemuProductsAction(
   qf?: string,
   /** 应用（主体）过滤：与 storeId 取交集，全部店铺视图按应用切分 */
   appId?: string,
+  identifiers?: ProductQueryFilters,
 ): Promise<{ rows: TemuProductRow[]; total: number }> {
   const { enterpriseId } = await temuReportScope(storeId, "temu_products")
   // page/q 就地收口（对齐 temuListQuerySchema 口径 page 1~500、q≤100）：
@@ -507,9 +514,10 @@ export async function getTemuProductsAction(
   const safePage = Math.min(Math.max(1, Math.trunc(Number(page)) || 1), 500)
   const safeQ = q?.slice(0, 100)
   const safeQf = qf === "sn" || qf === "name" || qf === "skc" || qf === "style" ? qf : "all"
+  const filters = identifiers === undefined ? undefined : temuProductFiltersSchema.parse(identifiers)
   return temuCached(
-    `${enterpriseId}:products:${storeId ?? "all"}:${appId ?? "all"}:${safeQ ?? ""}:${safeQf}:${sale ?? ""}:${sort ?? "listed"}:${safePage}`,
-    () => loadTemuProducts(enterpriseId, storeId, safeQ, safePage, sale, sort, safeQf, appId),
+    `${enterpriseId}:products:${storeId ?? "all"}:${JSON.stringify([appId, safeQ, safeQf, sale, sort, safePage, filters])}`,
+    () => loadTemuProducts(enterpriseId, storeId, safeQ, safePage, sale, sort, safeQf, appId, filters),
   )
 }
 
@@ -522,12 +530,41 @@ async function loadTemuProducts(
   sort?: string,
   qf: string = "all",
   appId?: string,
+  identifiers?: ProductQueryFilters,
 ): Promise<{ rows: TemuProductRow[]; total: number }> {
   const storeIds = await resolveStoreIds(enterpriseId, storeId, appId)
   if (storeIds.length === 0) return { rows: [], total: 0 }
 
   const PAGE_SIZE = 20
   const conds = [inArray(temuProducts.storeId, storeIds)]
+  const saleStatus = sql<TemuProductRow["saleStatus"]>`case
+    when ${temuProducts.skcStatus} in (1, 11) then
+      case when ${temuProducts.removeStatus} = 1 then 'unknown' else 'on' end
+    when ${temuProducts.skcStatus} = 0 or ${temuProducts.removeStatus} = 1 then 'off'
+    else 'unknown' end`
+  if (identifiers?.saleStatus) conds.push(eq(saleStatus, identifiers.saleStatus))
+  if (identifiers?.skcId) conds.push(eq(temuProducts.productSkcId, identifiers.skcId))
+  if (identifiers?.spuId) conds.push(eq(temuProducts.productId, identifiers.spuId))
+  if (identifiers?.productCode) conds.push(eq(temuProducts.productSn, identifiers.productCode))
+  if (identifiers?.skuId) {
+    const skuId = identifiers.skuId
+    const mappings = await db.select({ storeId: temuSkuMaps.storeId, skcId: temuSkuMaps.skcId }).from(temuSkuMaps)
+      .where(and(inArray(temuSkuMaps.storeId, storeIds), eq(temuSkuMaps.skuId, skuId)))
+    const matches = mappings.map(m => and(eq(temuProducts.storeId, m.storeId), eq(temuProducts.productSkcId, m.skcId))!)
+    const unmappedStores = storeIds.filter(id => !mappings.some(m => m.storeId === id))
+    if (unmappedStores.length) {
+      // Older sales snapshots can contain the SKU before a SKU-to-SKC mapping was recorded.
+      matches.push(and(inArray(temuProducts.storeId, unmappedStores), sql`exists (
+        select 1 from (select s.price_detail from ${temuSalesOverviews} s
+          where s.store_id = ${temuProducts.storeId} and s.skc_id = ${temuProducts.productSkcId}
+          order by s.captured_at desc, s.id desc limit 1) snapshot
+        cross join lateral jsonb_array_elements(case when jsonb_typeof(snapshot.price_detail) = 'array'
+          then snapshot.price_detail else '[]'::jsonb end) sku
+        where sku ->> 'productSkuId' = ${skuId}
+      )`)!)
+    }
+    conds.push(or(...matches)!)
+  }
   // 跨店去重（同发货单列表口径）：同 skcId 双落（历史 token 错绑残留——本地唯一键
   // 是店+SKC，同一物理 SKC 在两店各一行）只保留 last_seen_at 最新行（同刻平手取
   // store_id 小）；单店唯一键天然无重复，不加
@@ -689,6 +726,8 @@ async function loadTemuProducts(
 
   const productCols = {
     id: temuProducts.id,
+    goodsId: temuProducts.goodsId,
+    saleStatus,
     productSkcId: temuProducts.productSkcId,
     storeId: temuProducts.storeId,
     productId: temuProducts.productId,
@@ -706,6 +745,7 @@ async function loadTemuProducts(
     last7DaysSalesVolume: temuProducts.last7DaysSalesVolume,
     mainImageUrl: temuProducts.mainImageUrl,
     mainImageCosUrl: temuProducts.mainImageCosUrl,
+    mainImageMirrorMatchesSource: sql<boolean>`${temuProducts.mainImageCosSource} is not distinct from ${temuProducts.mainImageUrl}`,
     buyerName: temuProducts.buyerName,
     lifecycleStatus: temuProducts.lifecycleStatus,
     siteName: temuProducts.siteName,
@@ -748,9 +788,10 @@ export async function getTemuProductsPageAction(
   sort?: string,
   qf?: string,
   appId?: string,
-): Promise<{ rows: TemuProductPageRow[]; salesInfo: TemuProductSalesInfo }> {
+  identifiers?: ProductQueryFilters,
+): Promise<{ rows: TemuProductPageRow[]; salesInfo: TemuProductSalesInfo; total: number }> {
   const { enterpriseId, warehouseRead } = await temuReportScope(storeId, "temu_products")
-  const { rows } = await getTemuProductsAction(storeId, q, page, sale, sort, qf, appId)
+  const { rows, total } = await getTemuProductsAction(storeId, q, page, sale, sort, qf, appId, identifiers)
   const canViewWarehouseStock = warehouseRead
   const storeSkcs = new Map<string, string[]>()
   for (const row of rows) {
@@ -777,6 +818,7 @@ export async function getTemuProductsPageAction(
     rows: rows.map(row => ({ ...row, syncIssues: issues.get(row.id) ?? [],
       ...(warehouseStock ? { warehouseStockQty: warehouseStock.get(row.id) ?? null } : {}) })),
     salesInfo,
+    total,
   }
 }
 
@@ -1156,6 +1198,8 @@ export interface TemuProductSalesInfo {
     {
       capturedAt?: string
       todaySalesVolume: number | null
+      last7DaysSalesVolume: number | null
+      last30DaysSalesVolume: number | null
       warehouseAvailableStock: number | null
       shippedStock: number | null
       availableSaleDays: number | null
@@ -1203,6 +1247,8 @@ async function loadTemuProductSalesInfo(
       skcId: temuSalesOverviews.skcId,
       capturedAt: temuSalesOverviews.capturedAt,
       todaySalesVolume: temuSalesOverviews.todaySalesVolume,
+      last7DaysSalesVolume: temuSalesOverviews.last7DaysSalesVolume,
+      last30DaysSalesVolume: temuSalesOverviews.last30DaysSalesVolume,
       warehouseAvailableStock: temuSalesOverviews.warehouseAvailableStock,
       shippedStock: temuSalesOverviews.shippedStock,
       availableSaleDays: temuSalesOverviews.availableSaleDays,
@@ -1227,6 +1273,8 @@ async function loadTemuProductSalesInfo(
       .select({
         skcId: latestSq.skcId,
         capturedAt: sql<string>`max(${latestSq.capturedAt})`,
+        last7DaysSalesVolume: sql<number | null>`max(${latestSq.last7DaysSalesVolume})`,
+        last30DaysSalesVolume: sql<number | null>`max(${latestSq.last30DaysSalesVolume})`,
         todaySalesVolume: sql<string>`coalesce(sum(case when ${gte(latestSq.capturedAt, todayStart)} then coalesce(${latestSq.todaySalesVolume}, 0) else 0 end), 0)`,
         warehouseAvailableStock: sql<string>`coalesce(sum(${latestSq.warehouseAvailableStock}), 0)`,
         shippedStock: sql<string>`coalesce(sum(${latestSq.shippedStock}), 0)`,
@@ -1320,6 +1368,8 @@ async function loadTemuProductSalesInfo(
     latest[r.skcId] = {
       capturedAt: new Date(r.capturedAt).toISOString(),
       todaySalesVolume: Number(r.todaySalesVolume),
+      last7DaysSalesVolume: r.last7DaysSalesVolume,
+      last30DaysSalesVolume: r.last30DaysSalesVolume,
       warehouseAvailableStock: Number(r.warehouseAvailableStock),
       shippedStock: Number(r.shippedStock),
       availableSaleDays: r.availableSaleDays != null ? Number(r.availableSaleDays) : null,

@@ -58,9 +58,11 @@ export function bjDaySpan(from: Date, to: Date): number {
 export function bjDayRangeToInclusiveMs(
   from: string,
   to: string,
+  asOf?: Date,
 ): { start: number; end: number } | null {
   const ms = bjDayRangeToMs(from, to)
-  return ms ? { start: ms.start, end: ms.end - 1 } : null
+  if (!ms) return null
+  return { start: ms.start, end: asOf && to === toBjDay(asOf) ? asOf.getTime() : ms.end - 1 }
 }
 
 /* ─── 浏览器端（筛选默认值 / 日历回传） ───

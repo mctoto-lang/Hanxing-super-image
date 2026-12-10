@@ -1,6 +1,9 @@
-import { describe, it, expect } from "vitest"
+import { describe, it, expect, vi } from "vitest"
 import { temuImageSrc } from "@/lib/temu/image"
 import { resolveCosTarget, DEFAULT_STORAGE, type StorageConfig } from "@/lib/storage/config"
+import * as storageConfig from "@/lib/storage/config"
+import { resetStorageAdapterCache } from "@/lib/storage"
+import { openImageUrls } from "@/server/services/open-platform/image-urls"
 
 /** 与集成测试夹具同款的假 COS 配置（本套测试从不发起 COS 请求） */
 const cfg: StorageConfig = {
@@ -56,5 +59,30 @@ describe("存储 temu 类别（主图转存前缀）", () => {
 
   it("存量配置缺 temuPrefix 时默认 temu/（loadStorageConfig 以 DEFAULT_STORAGE 合并）", () => {
     expect(DEFAULT_STORAGE.temuPrefix).toBe("temu/")
+  })
+})
+
+describe("开放查询的 COS 图片地址", () => {
+  it("按企业和分类签发临时链接，并把自定义域名转换为桶地址", async () => {
+    const alias = "https://assets.example.invalid"
+    const origin = `https://${cfg.cosBucket}.cos.${cfg.cosRegion}.myqcloud.com`
+    const settings = vi.spyOn(storageConfig, "loadStorageConfig").mockResolvedValue({ ...cfg, cosBaseUrl: alias })
+    resetStorageAdapterCache()
+    try {
+      for (const category of ["temu", "inventory"] as const) {
+        const resolve = openImageUrls("store-owner", category)
+        const path = `/${category}/store-owner/2026/12/sample.png`
+        for (const base of [origin, alias]) {
+          const signed = new URL((await resolve(base + path))!)
+          expect(signed.origin + signed.pathname).toBe(origin + path)
+          expect(signed.searchParams.get("q-signature")).toBeTruthy()
+        }
+        expect(await resolve(alias + path.replace("store-owner", "another-enterprise"))).toBeNull()
+        expect(await resolve(origin + path.replace(category, "config"))).toBeNull()
+      }
+    } finally {
+      settings.mockRestore()
+      resetStorageAdapterCache()
+    }
   })
 })

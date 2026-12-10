@@ -46,6 +46,15 @@ export const temuListQuerySchema = z.object({
 })
 export type TemuListQuery = z.infer<typeof temuListQuerySchema>
 
+const productQueryId = z.string().regex(/^\d{1,32}$/).optional()
+export const temuProductFiltersSchema = z.strictObject({
+  saleStatus: z.enum(["on", "off", "unknown"]).optional(),
+  skcId: productQueryId,
+  skuId: productQueryId,
+  spuId: productQueryId,
+  productCode: z.string().trim().min(1).max(64).optional(),
+})
+
 // ---------- 发货工作台（本地落库查询 + 官方写操作） ----------
 
 export const temuShipListQuerySchema = z.object({
@@ -842,10 +851,12 @@ export const temuDimensionCheckSchema = z.object({
 /** 备货单状态预设（statusList 组合；状态机 0-10 见 docs §8.13） */
 export const temuPurchaseStatusSchema = z.enum(["todo", "shipped", "closed", "all"])
 
+export const temuPurchaseBatchPage = z.number().int().min(1).max(Math.floor(Number.MAX_SAFE_INTEGER / 200))
 export const temuPurchaseQuerySchema = z.object({
   /** 缺省=全部店铺（逐店扇出查询合并，行级带 storeId/storeName） */
   store: z.string().uuid().optional(),
   status: temuPurchaseStatusSchema.default("todo"),
+  batchPage: temuPurchaseBatchPage.default(1),
   /** 应用（主体）过滤：全部店铺视图按应用切分 */
   app: z.string().uuid().optional(),
 })
@@ -947,6 +958,7 @@ export function checkTemuDayRange(
 export const temuReturnListQuerySchema = z
   .object({
     store: z.string().uuid(),
+    asOfNow: z.boolean().optional(),
     /** 1-待提货 2-已出库；缺省=全部 */
     status: z.enum(["1", "2"]).optional(),
     /** 出库时间范围（两端含，北京日界） */
@@ -973,6 +985,7 @@ export const temuReturnDetailQuerySchema = z.object({
 export const temuReturnSkuQuerySchema = z
   .object({
     store: z.string().uuid(),
+    asOfNow: z.boolean().optional(),
     dateFrom: temuBjDaySchema,
     dateTo: temuBjDaySchema,
     returnSupplierPackageNo: z.string().trim().max(256).optional(),

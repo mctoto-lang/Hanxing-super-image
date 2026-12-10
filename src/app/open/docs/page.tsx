@@ -7,7 +7,7 @@ import { CodeSamples, type CodeSample } from "@/components/open-platform/code-sa
 import { HttpMethodLabel, ToolDirectory } from "@/components/open-platform/tool-directory"
 import { actionNames, connectionLimit, isOpenAction, openActions, platformPaths, stdioClientConfig, type OpenAction } from "@/lib/open-platform/catalog"
 import { directoryHref, readDirectoryFilters, type DirectoryEntry } from "@/lib/open-platform/docs-directory"
-import { errorDescriptions, exampleInputs, exampleResponse, openApiVersion } from "@/lib/open-platform/documentation"
+import { documentedFields, errorDescriptions, exampleInputs, exampleResponse, openApiVersion } from "@/lib/open-platform/documentation"
 import { isTemuWriteAction } from "@/lib/open-platform/temu-write-catalog"
 
 export const metadata = { title: "开发文档 — StarChart 瀚星星图", description: "企业开放平台的 MCP 工具、HTTP 接口、权限与调用回执" }
@@ -55,7 +55,7 @@ function ActionArticle({ name, backHref }: { name: OpenAction; backHref: string 
   const action = openActions[name]
   const input = z.toJSONSchema(action.input)
   const fields = Object.entries(input.properties ?? {})
-  const resultFields = Object.entries(z.toJSONSchema(action.output).properties ?? {})
+  const resultFields = documentedFields(z.toJSONSchema(action.output))
 
   return <section className="space-y-4">
     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -101,9 +101,9 @@ function ActionArticle({ name, backHref }: { name: OpenAction; backHref: string 
           <DisclosureSummary className="font-semibold">返回字段</DisclosureSummary>
           <p className="my-3 leading-6 text-muted-foreground"><code>requestId</code> 用于核对调用记录。业务结果位于 <code>data</code>。</p>
           <dl className="divide-y">{resultFields.map(([key, field]) =>
-            <div key={key} className="flex flex-wrap items-baseline justify-between gap-2 py-1.5">
+            <div key={key} className="grid gap-1 py-2">
               <dt className="font-mono [overflow-wrap:anywhere]">{key}</dt>
-              <dd className="text-xs text-muted-foreground">{typeof field === "object" ? fieldType(field) : "见 OpenAPI"}</dd>
+              <dd className="text-xs leading-5 text-muted-foreground">{field.description ?? fieldType(field)}</dd>
             </div>)}</dl>
         </details>
       </article>

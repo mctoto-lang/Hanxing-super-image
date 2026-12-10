@@ -6,7 +6,7 @@ import { db } from "@/db/client"
 import { temuProducts, temuSalesOverviews, temuSkuMaps, temuStores } from "@/db/schema"
 import { getCurrentEnterpriseScope } from "@/lib/auth/session"
 import { requireTemuContext, requireTemuStore, requireTemuWriteStore } from "@/server/services/temu-access"
-import { bjDayRangeToInclusiveMs } from "@/lib/temu-bj-day"
+import { bjDayRangeToInclusiveMs, toBjDay } from "@/lib/temu-bj-day"
 import {
   callTemuApi,
   isTemuPermissionError,
@@ -128,11 +128,13 @@ export interface TemuPurchaseOrderRow {
   statusLabel: string
   /** 备货类型（2026-11-04 官方公告新增出参）：0=常规备货 1=海外备货；旧响应无此字段按常规 */
   stockingType: number
+  /** 原始值供开放查询使用。老数据缺值时保留未知，工作台仍使用兼容值。 */
+  stockingTypeRaw: number | null
   /** 定制品不可申报（官方 3002） */
   isCustomProduct: boolean
   /** 1=紧急单 */
   urgencyType: number | null
-  todayCanDeliver: boolean
+  todayCanDeliver: boolean | null
   /** 可加量（edit 的业务门槛） */
   supportIncreaseNum: boolean
   /** 官方标记：可加入发货台（发货链路入口门槛） */
@@ -153,6 +155,7 @@ export interface TemuPurchaseOrderRow {
 export async function getTemuPurchaseOrdersAction(input: {
   store?: string
   status?: string
+  batchPage?: number
   /** 应用（主体）过滤：全部店铺视图按应用切分（单店时 store 已收敛） */
   app?: string
 }): Promise<
@@ -160,18 +163,22 @@ export async function getTemuPurchaseOrdersAction(input: {
       ok: true
       rows: TemuPurchaseOrderRow[]
       total: number
+      sourceTotal?: number | null
+      hasMore?: boolean
+      observedAt?: string
       /** 全部店铺视图：个别店铺失败不阻断（未录 token/过期等），收集供 UI 提示 */
       errors?: Array<{ store: string; error: string }>
     }
   | { ok: false; error: string }
 > {
   const q = temuPurchaseQuerySchema.parse(input)
+  const businessDay = toBjDay(new Date())
   if (q.store) {
     const guard = await requireTemuStore(q.store, "temu_purchase")
     if (!guard.ok) return guard
     const { store } = guard
-    return temuCached(`${store.enterpriseId}:purchase:${store.id}:${q.status}`, () =>
-      loadPurchaseOrders(store, q.status),
+    return temuCached(`${store.enterpriseId}:purchase:${store.id}:${q.status}:${businessDay}:${q.batchPage}`, () =>
+      loadPurchaseOrders(store, q.status, q.batchPage),
     )
   }
   // 全部店铺：企业鉴权 → 启用店铺逐店串行扇出（共用 3qps 限速闸门），
@@ -186,7 +193,7 @@ export async function getTemuPurchaseOrdersAction(input: {
     }
   }
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
-  return temuCached(`${enterpriseId}:purchase:all:${q.app ?? "all"}:${q.status}`, async () => {
+  return temuCached(`${enterpriseId}:purchase:all:${q.app ?? "all"}:${q.status}:${businessDay}:${q.batchPage}`, async () => {
     const storeConds = [eq(temuStores.enterpriseId, enterpriseId), eq(temuStores.enabled, true)]
     if (q.app) storeConds.push(eq(temuStores.appId, q.app))
     const storeRows = await db
@@ -198,7 +205,7 @@ export async function getTemuPurchaseOrdersAction(input: {
     const errors: Array<{ store: string; error: string }> = []
     let total = 0
     for (const store of storeRows) {
-      const r = await loadPurchaseOrders(store, q.status)
+      const r = await loadPurchaseOrders(store, q.status, q.batchPage)
       if (r.ok) {
         rows.push(...r.rows)
         total += r.total
@@ -214,22 +221,27 @@ export async function getTemuPurchaseOrdersAction(input: {
 async function loadPurchaseOrders(
   store: StoreRow,
   status: string,
-): Promise<{ ok: true; rows: TemuPurchaseOrderRow[]; total: number } | { ok: false; error: string }> {
+  batchPage = 1,
+): Promise<{ ok: true; rows: TemuPurchaseOrderRow[]; total: number; sourceTotal: number | null; hasMore: boolean; observedAt: string } | { ok: false; error: string }> {
   const built = await getTemuCallContext(store)
   if ("error" in built) return { ok: false, error: built.error }
   const statusList = STATUS_PRESET[status]
   const params: Record<string, unknown> = { pageNo: 1, pageSize: 50 }
   if (statusList) params.statusList = statusList
   const rows: TemuPurchaseOrderRow[] = []
-  let total = 0
+  let sourceTotal: number | null = null
+  const firstPage = (batchPage - 1) * 4 + 1
+  let hasMore = false
+  const observedAt = new Date().toISOString()
   try {
-    for (let pageNo = 1; pageNo <= 4; pageNo += 1) {
+    for (let pageNo = firstPage; pageNo < firstPage + 4; pageNo += 1) {
       const envelope = await callTemuApi<{
         total?: number
         subOrderForSupplierList?: unknown
       }>("bg.purchaseorderv2.get", { ...params, pageNo }, built)
-      total = num(envelope.result?.total) ?? total
+      sourceTotal = num(envelope.result?.total) ?? sourceTotal
       const pageRows = asList(envelope.result?.subOrderForSupplierList)
+      hasMore = sourceTotal === null ? pageRows.length === 50 : pageNo * 50 < sourceTotal
       for (const it of pageRows) {
         const sn = str(it.subPurchaseOrderSn, 64)
         if (!sn) continue
@@ -260,9 +272,10 @@ async function loadPurchaseOrders(
           status: statusNum,
           statusLabel: PURCHASE_ORDER_STATUS[statusNum] ?? `未知(${it.status})`,
           stockingType: num(it.stockingType) === 1 ? 1 : 0,
+          stockingTypeRaw: num(it.stockingType),
           isCustomProduct: it.isCustomProduct === true,
           urgencyType: num(it.urgencyType),
-          todayCanDeliver: it.todayCanDeliver === true,
+          todayCanDeliver: typeof it.todayCanDeliver === "boolean" ? it.todayCanDeliver : null,
           supportIncreaseNum: it.supportIncreaseNum === true,
           isCanJoinDeliverPlatform: it.isCanJoinDeliverPlatform === true,
           lackTag: asList(it.lackOrSoldoutTagList).some((t) => t.isLack === true),
@@ -280,13 +293,13 @@ async function loadPurchaseOrders(
           deliverTotal: skuRows.reduce((s, r) => s + (r.deliverQuantity ?? 0), 0),
         })
       }
-      if (pageRows.length < 50) break
+      if (!hasMore) break
     }
   } catch (err) {
     return { ok: false, error: await toWorkbenchError(store.id, err) }
   }
   rows.sort((a, b) => (b.purchaseTime ?? 0) - (a.purchaseTime ?? 0))
-  return { ok: true, rows, total }
+  return { ok: true, rows, total: sourceTotal ?? 0, sourceTotal, hasMore, observedAt }
 }
 
 /* ─── 写操作（需备货页 tab 权限） ─── */
@@ -590,6 +603,7 @@ const splitSearchList = (v?: string): string[] =>
 /** 质检列表入参（skuQcResult/pageNo/搜索串畸形值在进官方接口前先收口为友好错误） */
 const temuQcListQuerySchema = z.object({
   store: z.string().uuid(),
+  asOfNow: z.boolean().optional(),
   /** 1-合格 2-不合格；缺省=全部 */
   skuQcResult: z.union([z.literal(1), z.literal(2)]).optional(),
   pageNo: z.coerce.number().int().min(1).max(500).default(1),
@@ -627,6 +641,7 @@ const temuQcListQuerySchema = z.object({
 /** 质检列表（30s 缓存；默认筛选不合格由 UI 传 skuQcResult=2） */
 export async function getTemuQualityInspectionsAction(input: {
   store: string
+  asOfNow?: boolean
   /** 1-合格 2-不合格；缺省=全部 */
   skuQcResult?: 1 | 2
   pageNo?: number
@@ -637,7 +652,7 @@ export async function getTemuQualityInspectionsAction(input: {
   /** 结果更新时间范围（两端含，北京日界 YYYY-MM-DD）；缺省=全部时间 */
   dateFrom?: string
   dateTo?: string
-}): Promise<{ ok: true; rows: TemuQcInspectionRow[]; total: number } | { ok: false; error: string }> {
+}): Promise<{ ok: true; rows: TemuQcInspectionRow[]; total: number; sourceTotal: number | null; windowMs: { start: number; end: number } | null } | { ok: false; error: string }> {
   const parsed = temuQcListQuerySchema.safeParse(input)
   if (!parsed.success) {
     return { ok: false, error: parsed.error.issues[0]?.message ?? "参数错误" }
@@ -646,18 +661,21 @@ export async function getTemuQualityInspectionsAction(input: {
   if (!guard.ok) return guard
   const { store } = guard
   const { skuQcResult, pageNo, purchaseNo, skuId, skcId } = parsed.data
+  const asOf = parsed.data.asOfNow ? new Date() : undefined
   // 生效时间范围进缓存键：同一页换日期不得命中旧范围缓存
   const dateRange =
     parsed.data.dateFrom && parsed.data.dateTo
-      ? bjDayRangeToInclusiveMs(parsed.data.dateFrom, parsed.data.dateTo)
+      ? bjDayRangeToInclusiveMs(parsed.data.dateFrom, parsed.data.dateTo, asOf)
       : null
   const purchaseNos = splitSearchList(purchaseNo)
   // schema 已保证 ID token 全为纯数字（安全整数），此处无需再过滤
   const skuIds = splitSearchList(skuId).map(Number)
   const skcIds = splitSearchList(skcId).map(Number)
   // 缓存键带 enterpriseId 前缀：写路径按企业前缀整体失效（同 stockable 键）
+  const cacheFilters = [skuQcResult, pageNo, parsed.data.dateFrom, parsed.data.dateTo, purchaseNos, skuIds, skcIds,
+    asOf !== undefined && dateRange?.end === asOf.getTime()]
   return temuCached(
-    `${store.enterpriseId}:qc-list:${store.id}:${skuQcResult ?? "all"}:${pageNo}:${parsed.data.dateFrom ?? "all"}:${parsed.data.dateTo ?? "-"}:${purchaseNos.join(",")}:${skuIds.join(",")}:${skcIds.join(",")}`,
+    `${store.enterpriseId}:qc-list:${store.id}:${JSON.stringify(cacheFilters)}`,
     async () => {
     const built = await getTemuCallContext(store)
     if ("error" in built) return { ok: false as const, error: built.error }
@@ -695,7 +713,8 @@ export async function getTemuQualityInspectionsAction(input: {
         ...r,
         productSn: snByRow.get(i) ?? null,
       }))
-      return { ok: true as const, rows: withSn, total: num(envelope.result?.total) ?? rows.length }
+      const sourceTotal = num(envelope.result?.total)
+      return { ok: true as const, rows: withSn, total: sourceTotal ?? rows.length, sourceTotal, windowMs: dateRange }
     } catch (err) {
       return { ok: false as const, error: await toWorkbenchError(store.id, err) }
     }

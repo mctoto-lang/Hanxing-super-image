@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { temuActions } from "./temu-catalog"
-import { openOperationResult } from "./temu-write-catalog"
+import { openOperationResult, stockReceiptSchema } from "./operation-receipts"
+export { stockReceiptSchema } from "./operation-receipts"
 
 export const platformPaths = {
   admin: "/open-platform/mcp",
@@ -35,25 +36,24 @@ export const receiptScope = "operations.read"
 export const connectionLimit = 120
 const productCode = z.string().trim().min(1).max(32).describe("本企业已建档的货号，按原值匹配")
 const stockRow = z.object({
-  productCode: z.string(),
-  name: z.string(),
+  productCode: z.string().describe("企业内唯一的库存货号，可用于 inventory_get_stock 精确查询"),
+  name: z.string().describe("库存商品款名"),
+  imageUrl: z.string().nullable().describe("该货号的库存参考图 URL。无可用图片时为 null，临时链接过期后可按货号重新取得"),
   quantity: z.number().int().describe("主仓当前件数，已建档且尚无库存流水时为 0"),
 })
-const warehouse = z.object({ id: z.uuid(), name: z.string() })
+const warehouse = z.object({ id: z.uuid().describe("本企业主仓 ID"), name: z.string().describe("主仓名称") }).describe("当前连接获准访问的主仓")
 const scope = z.object({
-  name: z.string(),
-  permissions: z.array(z.string()),
-  warehouse: warehouse.nullable(),
-  stores: z.array(z.object({ id: z.uuid(), name: z.string(), actions: z.array(z.string()) })),
+  name: z.string().describe("当前开放平台连接的名称"),
+  permissions: z.array(z.string()).describe("连接级有效权限代码，具体店铺还需核对 stores[].actions"),
+  warehouse: warehouse.nullable().describe("获准操作的主仓，无可用主仓时为 null"),
+  stores: z.array(z.object({ id: z.uuid().describe("查询时传入的 storeId"), name: z.string().describe("授权店铺显示名"),
+    actions: z.array(z.string()).describe("此连接在该店获准调用的工具名") })).describe("当前连接可访问的 TEMU 店铺"),
 })
-const stockPage = z.object({ warehouse, items: z.array(stockRow), nextCursor: z.string().nullable() })
+const stockPage = z.object({ warehouse, items: z.array(stockRow).describe("按货号升序排列的库存档案和参考图"),
+  nextCursor: z.string().nullable().describe("传给下次查询的 cursor，null 表示枚举完毕。翻页保持其余条件一致") })
 const quantity = z.number().int().min(1).max(2147483647).describe("变动件数，正整数")
 const operationId = z.uuid().describe("客户端生成的 UUID。同一笔操作的所有重试均使用原编号和原参数")
 const changeFields = { operationId, productCode, reason: z.string().trim().min(1).max(255).describe("本次库存变动的原因") }
-export const stockReceiptSchema = z.object({
-  operationId: z.uuid(), productCode: z.string(), warehouseId: z.uuid(), before: z.number().int(),
-  after: z.number().int(), change: z.number().int(), movementId: z.uuid().nullable(),
-})
 
 export const openActions = {
   access_get_scope: {
@@ -74,7 +74,7 @@ export const openActions = {
     path: "/inventory/stock",
     permission: stockReadScope,
     input: z.strictObject({ productCode }),
-    output: z.object({ warehouse, item: stockRow }),
+    output: z.object({ warehouse, item: stockRow.describe("当前货号的库存资料和参考图") }),
   },
   inventory_list_stock: {
     method: "GET",
@@ -86,6 +86,8 @@ export const openActions = {
     input: z.strictObject({
       cursor: productCode.optional().describe("上一页返回的 nextCursor"),
       limit: z.number().int().min(1).max(100).optional().describe("每页数量，默认 50，最多 100"),
+      search: z.string().trim().min(1).max(128).optional().describe("可选线索，按货号或款名包含的文本筛选"),
+      image: z.literal("present").optional().describe("只返回可生成参考图地址的货号。只给实拍时沿 nextCursor 取图比对，本页为空也应检查下一页"),
     }),
     output: stockPage,
   },
@@ -121,5 +123,6 @@ export function isOpenAction(name: string): name is OpenAction {
 }
 
 export function outputSchema(name: OpenAction) {
-  return z.object({ requestId: z.uuid(), data: openActions[name].output })
+  return z.object({ requestId: z.uuid().describe("本次请求的跟踪编号，可用于查询调用审计"),
+    data: openActions[name].output.describe(openActions[name].title + "的业务结果") })
 }
