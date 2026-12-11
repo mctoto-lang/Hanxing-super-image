@@ -5,16 +5,14 @@ import * as React from "react"
 import { Icon } from "@iconify/react"
 import amazonIcon from "@iconify-icons/selfhst/amazon"
 import temuIcon from "@iconify-icons/selfhst/temu"
-import {
-  SiEtsy,
-  SiFacebook,
-  SiInstagram,
-  SiPinterest,
-  SiReddit,
-  SiShopify,
-  SiTiktok,
-  SiX,
-} from "@icons-pack/react-simple-icons"
+import SiEtsy from "@icons-pack/react-simple-icons/icons/SiEtsy"
+import SiFacebook from "@icons-pack/react-simple-icons/icons/SiFacebook"
+import SiInstagram from "@icons-pack/react-simple-icons/icons/SiInstagram"
+import SiPinterest from "@icons-pack/react-simple-icons/icons/SiPinterest"
+import SiReddit from "@icons-pack/react-simple-icons/icons/SiReddit"
+import SiShopify from "@icons-pack/react-simple-icons/icons/SiShopify"
+import SiTiktok from "@icons-pack/react-simple-icons/icons/SiTiktok"
+import SiX from "@icons-pack/react-simple-icons/icons/SiX"
 import { countryLabel, type SelectionPlatform } from "@/lib/selection/platforms"
 import { platformLabel } from "./labels"
 

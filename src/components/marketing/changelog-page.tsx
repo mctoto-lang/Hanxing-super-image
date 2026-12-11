@@ -12,7 +12,9 @@
 
 import { Copy, ExternalLink, GitPullRequest, Maximize2 } from "lucide-react"
 import { MarketingPageLayout } from "./marketing-page-layout"
-import { Claude, OpenAI, Zhipu } from "@lobehub/icons"
+import Claude from "@lobehub/icons/es/Claude"
+import OpenAI from "@lobehub/icons/es/OpenAI"
+import Zhipu from "@lobehub/icons/es/Zhipu"
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"

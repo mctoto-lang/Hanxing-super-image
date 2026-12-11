@@ -8,6 +8,10 @@ docker-compose*.yml
 Dockerfile
 .dockerignore
 coverage
+# Vitest 用例和夹具由 CI 校验，生产构建使用镜像内的 TypeScript 缓存。
+src/__tests__
+vitest.config.ts
+*.tsbuildinfo
 uploads
 backups
 .tmp
