@@ -5,6 +5,9 @@ import { actionNames, isOpenAction, openActions, outputSchema } from "@/lib/open
 import { OpenApiError, publicError, withOpenRequest, type OpenRequest } from "@/server/services/open-platform/access"
 import { executeOpenAction } from "@/server/services/open-platform/actions"
 
+import { generationTools, generationToolNames, isGenerationTool, supportsGenerationTool } from "@/lib/open-platform/generation-catalog"
+import { discoverGenerationKinds, executeGenerationTool } from "@/server/services/open-platform/generation"
+
 const objectSchema = z.looseObject({
   type: z.literal("object"),
   properties: z.record(z.string(), z.json()),
@@ -16,21 +19,35 @@ const tools = actionNames.map(name => {
   return { name, title: action.title, description: action.description,
     inputSchema: objectSchema.parse(z.toJSONSchema(action.input)),
     outputSchema: objectSchema.parse(z.toJSONSchema(outputSchema(name))),
-    annotations: { readOnlyHint: action.method === "GET", destructiveHint: action.method === "POST", idempotentHint: true } }
+    annotations: { readOnlyHint: action.method === "GET", destructiveHint: action.method === "POST",
+      idempotentHint: name !== "inventory_refresh_production_logistics",
+      openWorldHint: name === "inventory_refresh_production_logistics" || name === "inventory_get_stock" ||
+        (name.startsWith("temu_") && name !== "temu_reconcile_shipment_inventory") } }
+})
+
+const mediaTools = generationToolNames.map(name => {
+  const tool = generationTools[name]
+  return { name, title: tool.title, description: tool.description, inputSchema: objectSchema.parse(z.toJSONSchema(tool.input, { io: "input" })),
+    outputSchema: objectSchema.parse(z.toJSONSchema(z.object({ requestId: z.uuid(), data: tool.output }))),
+    annotations: { readOnlyHint: tool.readOnly, destructiveHint: name.startsWith("generation_submit_"),
+      idempotentHint: tool.readOnly || name.startsWith("generation_submit_"), openWorldHint: !tool.readOnly } }
 })
 
 function createServer(context: OpenRequest) {
   const server = new Server({ name: "starchart-open-platform", version: "1.0.0" }, { capabilities: { tools: {} } })
-  server.setRequestHandler("tools/list", () => ({
-    tools: tools.filter(({ name }) => {
+  server.setRequestHandler("tools/list", async () => {
+    const kinds = await discoverGenerationKinds(context)
+    return { tools: [...tools.filter(({ name }) => {
       const permission = openActions[name].permission
       return !permission || context.actor.scopes.includes(permission)
-    }),
-  }))
+    }), ...mediaTools.filter(tool => supportsGenerationTool(tool.name, kinds))] }
+  })
   server.setRequestHandler("tools/call", async ({ params }) => {
     try {
-      if (!isOpenAction(params.name)) throw new OpenApiError(404, "unknown_action", "没有此工具")
-      const result = await executeOpenAction(context, params.name, params.arguments ?? {})
+      const name = params.name
+      if (!isOpenAction(name) && !isGenerationTool(name)) throw new OpenApiError(404, "unknown_action", "没有此工具")
+      const result = isGenerationTool(name) ? await executeGenerationTool(context, name, params.arguments ?? {})
+        : await executeOpenAction(context, name, params.arguments ?? {})
       return { structuredContent: result, content: [{ type: "text", text: JSON.stringify(result) }] }
     } catch (err) {
       context.error = publicError(err)

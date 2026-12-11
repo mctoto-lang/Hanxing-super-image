@@ -25,6 +25,8 @@ type MatrixAction = { id: string; label: string; canAdd: boolean; target: Matrix
 type MatrixGroup = { label: string; actions: MatrixAction[] }
 type MatrixScope = { id: string; label: string; description?: string; groups: MatrixGroup[] }
 
+import { generationKinds, generationLabels } from "@/lib/open-platform/generation-catalog"
+
 const comparisonSize = 3
 const temuGroups = [...new Set(temuActionNames.map(action => temuActions[action].group))]
 
@@ -40,6 +42,11 @@ function matrixScopes(connections: Connection[], options: AppOptions, canGrantSt
     })
   }
 
+  if (options.generation.length || connections.some(row => row.generationKinds.length)) {
+    scopes.push({ id: "generation", label: "成员生成权限", description: "任务、成品与积分归绑定成员。可在连接详情绑定成员。",
+      groups: [{ label: "", actions: generationKinds.map(media => ({ id: media, label: generationLabels[media],
+        canAdd: options.generation.includes(media), target: { kind: "generation", media } })) }] })
+  }
   const savedByApp = new Map<string | null, Set<TemuAction>>()
   for (const connection of connections) {
     for (const grant of [...connection.appGrants, ...connection.legacyAppGrants]) {
@@ -75,6 +82,7 @@ function matrixScopes(connections: Connection[], options: AppOptions, canGrantSt
 }
 
 function hasGrant(connection: Connection, target: MatrixTarget) {
+  if (target.kind === "generation") return connection.generationKinds.includes(target.media)
   if (target.kind === "stock") return connection.scopes.includes(target.scope)
   return connection.appGrants.some(grant => grant.appId === target.appId && grant.action === target.action)
 }
@@ -164,6 +172,7 @@ export function PermissionMatrix({ connections, options, canGrantStock, focusedI
           </SelectTrigger>
           <SelectContent>
             {scopes.some(option => option.id === "stock") && <SelectItem value="stock">主仓库存</SelectItem>}
+            {scopes.some(option => option.id === "generation") && <SelectItem value="generation">成员生成权限</SelectItem>}
             <SelectGroup>
               <SelectLabel>TEMU 自研应用</SelectLabel>
               {scopes.filter(option => option.id !== "stock" && option.id !== "legacy").map(option =>
@@ -210,7 +219,7 @@ export function PermissionMatrix({ connections, options, canGrantStock, focusedI
                   const legacy = target.kind === "temu-app" && !saved ? connection.legacyAppGrants.find(grant =>
                     grant.appId === target.appId && grant.action === target.action) : undefined
                   const edit = draft[key]?.change
-                  const disabled = pending || !!connection.revokedAt
+                  const disabled = pending || !!connection.revokedAt || (target.kind === "generation" && !connection.generationUserId)
                   const checked = edit?.granted ?? saved
                   const label = connection.name + " · " + action.label
                   return <td key={connection.id} className={cn("border-t p-0 text-center", edit && (edit.granted ? "bg-emerald-50 dark:bg-emerald-950/40" : "bg-amber-50 dark:bg-amber-950/35"))}>

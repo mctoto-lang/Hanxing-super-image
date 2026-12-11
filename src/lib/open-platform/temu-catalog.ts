@@ -3,6 +3,7 @@ import type { TemuTabModule } from "@/db/schema/_shared"
 import { temuProductFiltersSchema } from "@/server/schemas/temu"
 import { days, inspectionInput, inspectionOutput, numeric, page, purchaseInput, purchaseOutput, returnInput,
   returnOutput, serial, storeId, text, total } from "./fulfillment-schemas"
+import { reconcileShipmentAction } from "./shipment-reconciliation"
 import { temuVideoInput, temuWriteActions, type TemuWriteAction } from "./temu-write-catalog"
 
 const limit = z.number().int().min(1).max(100).optional().describe("返回条数，默认 20，最多 100")
@@ -79,21 +80,32 @@ export const temuActions = {
   },
   temu_list_shipments: {
     group: "TEMU 履约", method: "GET", tab: "temu_ship", permission: "temu.shipments.read", title: "查询发货单", path: "/temu/shipments",
-    description: "按店铺查询已同步发货单。发货单号、备货子单号和快递运单号可以组合精确查询，每页 20 条。",
-    input: z.strictObject({ storeId, page, deliveryOrderSn: serial("发货单号"), subPurchaseOrderSn: serial("备货子单号"), expressDeliverySn: serial("快递运单号") }),
-    output: z.object({ storeId, total, items: z.array(z.object({ deliveryOrderSn: z.string().describe("发货单号"), subPurchaseOrderSn: text("来源备货子单号"),
+    description: "返回预约取货、装箱发货和采集时间。pickup 按北京时间预约日，shipping 按预约日优先、无预约按装箱日统计。只查所选店铺，跨店同单去重后分页。",
+    input: z.strictObject({ storeId: storeId.optional().describe("单一授权店铺，与 storeIds 二选一"),
+      storeIds: z.array(storeId).min(1).max(100).optional().describe("所选授权店铺 ID，多店按发货单号去重"),
+      view: z.enum(["pickup","shipping"]).optional().describe("pickup 预约取货，shipping 发货统计，省略时保留普通列表"),
+      date: z.iso.date().optional().describe("业务日 YYYY-MM-DD，选视图后默认北京时间今天"), page, deliveryOrderSn: serial("发货单号"), subPurchaseOrderSn: serial("备货子单号"), expressDeliverySn: serial("快递运单号") }).superRefine((v, ctx) => {
+      if (Boolean(v.storeId) === Boolean(v.storeIds)) ctx.addIssue({code:"custom",message:"请选择一个店铺参数"})
+      if (v.date && !v.view) ctx.addIssue({code:"custom",message:"日期筛选需要指定查询视图"})
+    }),
+    output: z.object({ storeId: storeId.nullable().describe("单店 ID，多店时为空"), storeIds: z.array(storeId).describe("实际所选店铺"),
+      businessDate: text("本次筛选的北京时间业务日"), total, nextPage: numeric("下一页，末页为空"),
+      totalPackages: numeric("全部匹配单的已知箱数之和"), totalUnits: numeric("全部匹配单的已知商品件数之和"),
+      items: z.array(z.object({ storeId: storeId.describe("此发货单所选快照的操作店铺"), deliveryOrderSn: z.string().describe("发货单号"), subPurchaseOrderSn: text("来源备货子单号"),
       status: numeric("发货单进度码"), statusLabel: text("发货单状态中文名"), productName: text("商品名称"), productSkcId: text("SKC 编号"),
       expressCompany: text("快递公司"), expressDeliverySn: text("快递运单号"), deliveryAddressId: numeric("发货地址 ID"), packageCount: numeric("包裹数量，箱"),
+      expectPickUpGoodsTime: text("预约取货时间 ISO 8601 UTC"), deliverTime: text("装箱发货时间 ISO 8601 UTC"),
+      dateBasis: text("统计日期依据 pickup 预约取货，packing 装箱发货"), businessDate: text("按该单日期依据计算的北京时间日期"),
       capturedAt: z.iso.datetime().describe("星图采集该发货单的时间，UTC") })).describe("当前页的发货单记录") }),
   },
   temu_list_inspections: {
     group: "TEMU 履约", method: "GET", tab: "temu_qc", permission: "temu.inspections.read", title: "查询质检单", path: "/temu/inspections",
-    description: "按质检结果更新时间、采购单、SKU、SKC 和结果筛选。SPU 和货号按每页 20 条的来源记录筛选，需沿 nextPage 翻页。省略日期读全部时间。单独用 qcBillId 读取历史、规格、疵点与证据图。",
+    description: "按质检结果更新时间、采购单、SKU、SKC 和结果筛选。SPU 和货号按每页 20 条的来源记录筛选，需沿 nextPage 翻页。省略日期读全部时间。view=exceptions 会按同店子单核实缺少结论的行，返回依据及待核实原因。单独用 qcBillId 读取历史、规格、疵点与证据图。",
     input: inspectionInput, output: inspectionOutput,
   },
   temu_list_returns: {
     group: "TEMU 履约", method: "GET", tab: "temu_return", permission: "temu.returns.read", title: "查询退供包裹", path: "/temu/returns",
-    description: "平台仓退回商家的退供包裹与商品明细。默认按北京时间近 7 天出库时间查询。消费者售后退货目前没有独立的星图开放查询入口。",
+    description: "平台仓退回商家的退供包裹与商品明细。默认查北京时间近 7 天的出库记录。待提货且缺少出库时间的包裹可能不在窗口内。可按包裹号、运单号或备货子单号展开商品。",
     input: returnInput, output: returnOutput,
   },
   temu_list_publish_templates: {
@@ -121,11 +133,12 @@ export const temuActions = {
     input: temuVideoInput, output: z.object({ storeId, vid: z.string().describe("目标店铺的素材视频 ID"),
       status: z.enum(["processing","ready"]).describe("processing 等待转码，ready 可提交挂载"), width: numeric("已转码宽度，像素"), height: numeric("已转码高度，像素") }),
   },
+  temu_reconcile_shipment_inventory: reconcileShipmentAction,
   ...temuWriteActions,
 } as const
 
 export type TemuAction = keyof typeof temuActions
-export type TemuQueryAction = Exclude<TemuAction, TemuWriteAction>
+export type TemuQueryAction = Exclude<TemuAction, TemuWriteAction | "temu_reconcile_shipment_inventory">
 export const temuActionNames = Object.keys(temuActions) as TemuAction[]
 export type StoreGrant = { storeId: string; action: TemuAction }
 export type TemuAppGrant = { appId: string; action: TemuAction }

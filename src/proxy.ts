@@ -23,7 +23,7 @@ const PUBLIC_PATHS = [
 
 function isPublic(pathname: string): boolean {
   // 文档可匿名读取；机器入口在 Route Handler 内逐次校验企业密钥。
-  return pathname === "/api/open/mcp" ||
+  return pathname === "/api/open/mcp" || pathname.startsWith("/api/open/media/") ||
     pathname.startsWith("/api/open/v1/") ||
     pathname === "/open/docs" || pathname.startsWith("/open/docs/") ||
     PUBLIC_PATHS.some((p) => pathname === p || pathname.startsWith(p + "/"))
@@ -102,6 +102,6 @@ export const config = {
   // 大文件上传经 proxy 层会克隆缓冲请求体（默认上限 10MB，超出截断导致
   // "Unexpected end of form"），这些路由各自在内部鉴权，无需走 proxy 守卫。
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|api/mockup/psd-upload|api/mockup/font-upload|api/video/media(?:/|$)).*)",
+    "/((?!_next/static|_next/image|favicon.ico|api/mockup/psd-upload|api/mockup/font-upload|api/video/media(?:/|$)|api/open/media/upload(?:/|$)).*)",
   ],
 }

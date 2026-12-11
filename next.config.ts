@@ -2,6 +2,13 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   output: "standalone",
+  // The image optimizer keeps a disk cache. Signed reference and result routes must
+  // always reach their own expiry checks; optimize only the ordinary static image paths.
+  images: { localPatterns: [
+    { pathname: "/*", search: "" }, { pathname: "/_next/static/media/**" },
+    { pathname: "/couriers/**" }, { pathname: "/video-studio/**" }, { pathname: "/open/**" },
+    { pathname: "/uploads/**/!(mcp-*|*.private-ref).{png,jpg,jpeg,gif,webp}" },
+  ] },
   serverExternalPackages: ["mediainfo.js"],
   // dev 下放行 localhost / 127.0.0.1 两种访问方式，避免 HMR 与静态资源被跨域拦截
   allowedDevOrigins: ["localhost", "127.0.0.1"],

@@ -14,10 +14,11 @@ import { SELECTION_COVER_PREFIX } from "@/lib/selection/cover-key"
  * - gen/thumb/  缩略图（会过期）
  * - temu/       TEMU 商品主图转存（不过期）  店铺同步时从 kwcdn 外链增量转存
  *
- * 过期清理由腾讯云 COS 生命周期规则按前缀自动处理；应用侧仅清理 DB 死链接。
+ * 过期清理由腾讯云 COS 生命周期规则按前缀处理。任务、资产归属与积分流水保留。
  */
 
 export type StorageProvider = "local" | "cos"
+export type StorageConfigReader = Pick<typeof db, "select">
 
 /**
  * 图片分类：决定用什么前缀（文件夹）、是否过期。所有 category 落到同一个 COS 桶。
@@ -203,10 +204,10 @@ export function normalizeStorageSubmission(
  * 向后兼容：合并最初的单桶字段（cosBucket/cosBaseUrl）与曾用的双桶字段
  * （uploadBucket/generateBucket 等）到 cosBucket/cosBaseUrl，保证任意历史配置都能读出。
  */
-export async function loadStorageConfig(): Promise<StorageConfig> {
+export async function loadStorageConfig(reader: StorageConfigReader = db): Promise<StorageConfig> {
   // 取 updatedAt 最新一行：unique(key, enterpriseId) 对 NULL 不去重，历史上
   // 保存会累积重复的平台级行，按最新优先保证读取确定性
-  const [row] = await db
+  const [row] = await reader
     .select()
     .from(systemSettings)
     .where(
@@ -412,6 +413,8 @@ export function contentTypeFromExt(ext: string): string {
       return "image/webp"
     case "gif":
       return "image/gif"
+    case "bmp":
+      return "image/bmp"
     case "avif":
       return "image/avif"
     case "svg":

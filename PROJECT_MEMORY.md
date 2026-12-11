@@ -39,13 +39,19 @@
 - 本项目的 Select 基于 Base UI。选中值显示文案需向 Root 提供 `items` 映射，或显式给 `SelectValue` 文案；`value` 保持受控状态。窄栅格中的触发器通常需 `w-full min-w-0`，按钮等高需求还需注意基类的尺寸选择器。详见 `src/components/ui/select.tsx`。
 - 悬浮说明使用项目 Tooltip 组件。禁用按钮带 `pointer-events-none`，需由外层 `span` 承接 TooltipTrigger；Base UI 的 Button 用 `render={<Link ... />}` 时设置 `nativeButton={false}`。覆盖 DialogContent 的桌面宽度要使用 `sm:max-w-*`，否则基础 `sm:max-w-sm` 仍会生效。
 - 新表单沿用 `src/components/ui/form.tsx`、React Hook Form 和字段级错误。`border-beam@1.3.0` 有 [`pnpm patch`](patches/border-beam@1.3.0.patch)；新调用方优先使用 `src/components/create/beam-wrapper.tsx`，升级依赖时核对补丁及 Dockerfile 的 `COPY patches/`。
-- COS 生命周期的已定口径见 [存储文档](docs/storage-lifecycle.md)：`gen/`、`ref/` 可按 30 天清理，`config/`、`temu/`、`inventory/` 长期引用，不应配置删除；`image/` 是历史前缀。清理由 COS 控制台规则负责，仓库不能证明线上规则已配置。生成图过期后数据库 URL 仍可能存在，前端使用占位展示。
+- 网页与 MCP 共用 COS 存储规则。运维目标是 `ref/` 参考图 1 天、`gen/` 生成图 30 天，成片复用网页视频的 `video/<企业>/<成员>/output/`。保留期由各环境的 COS 生命周期决定，应用依据对象是否存在判断可用性，保留历史记录。配置、TEMU 和库存前缀为长期引用。[存储文档](docs/storage-lifecycle.md)
 - 外部图片回拉须沿用存储层可信域名校验：显式白名单或模型端点同站命中时可放行 HTTP，其他来源默认要求 HTTPS。不要为修复单个源站而整体放宽下载限制；本地存储、COS 与图片代理需保持一致。
 
 ## 本地运行与生产更新
 
 - 本地先确保开发 PostgreSQL、Redis 可用，再用 `pnpm dev:all` 启动 Web 和 worker；重启前确认旧进程已退出，避免重复消费者和 3000 端口冲突。用 `/api/health` 与实际进程检查结果，不把浏览器热更新或隐藏窗口导致的加载停滞直接归为服务故障。
-- 仓库的生产编排是 app、worker 与独立 `migrate` profile，PG/Redis 由外部实例提供。更新时先确认服务器当前版本和数据库状态，检查迁移类型并备份，再分别构建应用和 `migrate` 镜像、运行迁移、查库验收，最后更新服务并验证 `/api/health`；普通 `docker compose build` 不会自动构建 profile 中的 `migrate`。涉及公开地址或客户端环境变量变更时，在构建和启动前分别核对配置及生效方式。
+- 生产服务器每次只构建一个服务，部署指引必须把每条构建命令单独列出。构建期间保持旧服务运行。每条命令成功且服务器负载回落后才执行下一步，任一步失败就暂停更新。
+
+  1. `docker compose build app` 构建 Web 镜像。
+  2. `docker compose build worker` 构建后台任务镜像。
+  3. `docker compose --profile migrate build migrate` 只在首次部署、需要迁移数据库或导入视频素材时执行。
+
+- 生产编排使用外部 PostgreSQL 和 Redis。更新前确认服务器版本和数据库状态，检查迁移类型并备份。所有所需镜像构建成功且负载回落后，再按本次版本需要单独执行迁移。查库验收后用已构建的镜像启动服务，验证 `/api/health`。涉及公开地址或客户端环境变量变更时，在构建和启动前分别核对配置及生效方式。
 - `.env*` 被 Git 忽略；记忆和日志均不得记录真实凭证、店铺账号、密钥或私有连接串。存储使用本地模式时，worker 与 app 的上传目录是否共享必须一并核对。
 
 ## 待跟进与待核实

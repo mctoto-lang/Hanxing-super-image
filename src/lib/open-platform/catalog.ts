@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { barcodeResults, barcodeStores, inventoryActions, inventoryStockRow, movement, productionReadScope } from "./inventory-catalog"
 import { temuActions } from "./temu-catalog"
 import { openOperationResult, stockReceiptSchema } from "./operation-receipts"
 export { stockReceiptSchema } from "./operation-receipts"
@@ -28,6 +29,7 @@ export function stdioClientConfig(endpoint: string) {
 export const stockReadScope = "inventory.read"
 export const inventoryScopeOptions = [
   { value: stockReadScope, label: "查询库存" },
+  { value: productionReadScope, label: "查询生产单" },
   { value: "inventory.inbound", label: "登记入库" },
   { value: "inventory.outbound", label: "登记出库" },
   { value: "inventory.stocktake", label: "盘点过账" },
@@ -35,12 +37,6 @@ export const inventoryScopeOptions = [
 export const receiptScope = "operations.read"
 export const connectionLimit = 120
 const productCode = z.string().trim().min(1).max(32).describe("本企业已建档的货号，按原值匹配")
-const stockRow = z.object({
-  productCode: z.string().describe("企业内唯一的库存货号，可用于 inventory_get_stock 精确查询"),
-  name: z.string().describe("库存商品款名"),
-  imageUrl: z.string().nullable().describe("该货号的库存参考图 URL。无可用图片时为 null，临时链接过期后可按货号重新取得"),
-  quantity: z.number().int().describe("主仓当前件数，已建档且尚无库存流水时为 0"),
-})
 const warehouse = z.object({ id: z.uuid().describe("本企业主仓 ID"), name: z.string().describe("主仓名称") }).describe("当前连接获准访问的主仓")
 const scope = z.object({
   name: z.string().describe("当前开放平台连接的名称"),
@@ -49,7 +45,7 @@ const scope = z.object({
   stores: z.array(z.object({ id: z.uuid().describe("查询时传入的 storeId"), name: z.string().describe("授权店铺显示名"),
     actions: z.array(z.string()).describe("此连接在该店获准调用的工具名") })).describe("当前连接可访问的 TEMU 店铺"),
 })
-const stockPage = z.object({ warehouse, items: z.array(stockRow).describe("按货号升序排列的库存档案和参考图"),
+const stockPage = z.object({ warehouse, items: z.array(inventoryStockRow).describe("按货号升序排列的库存档案和参考图"),
   nextCursor: z.string().nullable().describe("传给下次查询的 cursor，null 表示枚举完毕。翻页保持其余条件一致") })
 const quantity = z.number().int().min(1).max(2147483647).describe("变动件数，正整数")
 const operationId = z.uuid().describe("客户端生成的 UUID。同一笔操作的所有重试均使用原编号和原参数")
@@ -60,7 +56,7 @@ export const openActions = {
     method: "GET",
     group: "连接授权",
     title: "查看连接授权",
-    description: "查看当前连接的有效权限。获授任一库存动作时返回本企业主仓。",
+    description: "查看当前连接的有效权限。获授主仓库存查询或出入库、盘点时返回本企业主仓。生产单权限独立。",
     path: "/access",
     permission: null,
     input: z.strictObject({}),
@@ -70,11 +66,11 @@ export const openActions = {
     method: "GET",
     group: "主仓库存",
     title: "查询货号库存",
-    description: "按货号读取本企业主仓当前余额。库存取自业务库，未知货号返回未找到。",
+    description: "按原货号读取完整企业库存、状态原因和最近 20 笔流水。传 storeIds 时查询所选授权店铺各 SKU 的 TEMU 商品码。",
     path: "/inventory/stock",
     permission: stockReadScope,
-    input: z.strictObject({ productCode }),
-    output: z.object({ warehouse, item: stockRow.describe("当前货号的库存资料和参考图") }),
+    input: z.strictObject({ productCode, storeIds: barcodeStores }),
+    output: z.object({ warehouse, item: inventoryStockRow.describe("当前企业货号库存、生产与条码资料"), recentMovements: z.array(movement).describe("最近 20 条库存数量流水"), temuBarcodes: barcodeResults }),
   },
   inventory_list_stock: {
     method: "GET",
@@ -112,6 +108,7 @@ export const openActions = {
     description: "回查本连接发起的库存或 TEMU 写入。TEMU 回执须保有原店铺和动作授权。结果未确认时先查回执。",
     input: z.strictObject({ operationId }), output: openOperationResult,
   },
+  ...inventoryActions,
   ...temuActions,
 } as const
 

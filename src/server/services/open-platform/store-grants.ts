@@ -10,14 +10,14 @@ type AppGrantChange = { connectionId: string; appId: string | null; action: Temu
 export const temuStoreAppJoin = and(eq(temuApps.id, temuStores.appId),
   eq(temuApps.enterpriseId, temuStores.enterpriseId), eq(temuStores.isDemo, false))
 
-export function temuStoreGrantRows(enterpriseId: string, connectionId: string, actions: TemuAction[], storeId?: string) {
+export function temuStoreGrantRows(enterpriseId: string, connectionId: string, actions: TemuAction[], storeId?: string, reader: Pick<Tx, "select"> = db) {
   const storeScope = and(eq(temuStores.enterpriseId, enterpriseId), eq(temuStores.enabled, true),
     storeId ? eq(temuStores.id, storeId) : undefined)
-  const legacy = db.select({ id: temuStores.id, name: temuStores.name, action: openStoreGrants.action }).from(openStoreGrants)
+  const legacy = reader.select({ id: temuStores.id, name: temuStores.name, action: openStoreGrants.action }).from(openStoreGrants)
     .innerJoin(temuStores, and(eq(temuStores.id, openStoreGrants.storeId), eq(temuStores.enterpriseId, openStoreGrants.enterpriseId)))
     .where(and(storeScope, eq(openStoreGrants.enterpriseId, enterpriseId), eq(openStoreGrants.connectionId, connectionId),
       inArray(openStoreGrants.action, actions)))
-  const inherited = db.select({ id: temuStores.id, name: temuStores.name, action: openTemuAppGrants.action }).from(openTemuAppGrants)
+  const inherited = reader.select({ id: temuStores.id, name: temuStores.name, action: openTemuAppGrants.action }).from(openTemuAppGrants)
     .innerJoin(temuApps, and(eq(temuApps.id, openTemuAppGrants.appId), eq(temuApps.enterpriseId, openTemuAppGrants.enterpriseId)))
     .innerJoin(temuStores, temuStoreAppJoin)
     .where(and(storeScope, eq(temuApps.enabled, true), eq(openTemuAppGrants.enterpriseId, enterpriseId),

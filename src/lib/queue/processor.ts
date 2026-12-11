@@ -24,6 +24,7 @@ import {
   getTaskStatus,
   type QueueTaskInput,
 } from "@/lib/queue/task-queue"
+import { drainOpenImageRecovery, processOpenImage, scheduleOpenImages } from "./open-image-worker"
 import { callImageApi } from "@/lib/ai"
 import { API_ERROR_BODY_MAX_LENGTH } from "@/lib/ai/error-limits"
 import { mergeImageResults } from "@/lib/ai/image-model-config"
@@ -280,6 +281,7 @@ async function runTaskSafely(
  * 兜底触发；常驻 worker 应使用 processQueueContinuous（完成即补位）。
  */
 export async function processQueueOnce(): Promise<ProcessResult[]> {
+  await scheduleOpenImages(true)
   const enterprisesWithTasks = await listEnterprisesWithPendingTasks()
   const results: ProcessResult[] = []
 
@@ -351,6 +353,7 @@ export async function recoverOrphanTasks(): Promise<number> {
         // 样机任务不走 Redis 队列（外部服务驱动，mockup-service 同步），
         // 不在回收范围内，否则会被误判孤儿并塞进图像队列
         ne(generationTasks.taskType, "mockup"),
+        isNull(generationTasks.openConnectionId),
         // 软删任务不回收（用户已删，不得重新入队生成）
         isNull(generationTasks.deletedAt),
       ),
@@ -467,10 +470,15 @@ export async function processQueueContinuous(opts: {
   let cachedEntIds: string[] = []
   let lastRefresh = 0
   let lastOrphanScan = 0
+  let lastOpenDispatch = 0
 
   while (opts.isRunning()) {
     try {
       const now = Date.now()
+      if (now - lastOpenDispatch >= 5000) {
+        lastOpenDispatch = now
+        await scheduleOpenImages()
+      }
       if (now - lastRefresh >= entRefreshMs) {
         cachedEntIds = await listEnterprisesWithPendingTasks()
         lastRefresh = now
@@ -560,6 +568,7 @@ export async function processQueueContinuous(opts: {
     console.log(`[queue] 等待 ${pending.length} 个在途任务完成后退出...`)
     await Promise.allSettled(pending)
   }
+  await drainOpenImageRecovery()
 }
 
 async function processOneTask(
@@ -589,6 +598,11 @@ async function processOneTask(
   }
   if (taskRow.status === "failed") {
     await failTask(task.enterpriseId, task.taskId, false)
+    return
+  }
+
+  if (taskRow.openConnectionId) {
+    await processOpenImage(taskRow.id, enterpriseMaxConcurrent)
     return
   }
 
@@ -871,6 +885,8 @@ async function handleTaskFailure(
     await failTask(task.enterpriseId, task.taskId, false)
     return
   }
+  // Open generation resumes its persisted provider or transfer phase under a database lease.
+  if (current.openConnectionId) return
   const retryCount = current.retryCount
   const shouldRetry = retryCount < task.maxRetries
 

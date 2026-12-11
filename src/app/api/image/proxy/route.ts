@@ -1,3 +1,4 @@
+import { isGenerationImagePath, isPrivateReferencePath } from "@/lib/storage/generation-image-path"
 import { NextResponse } from "next/server"
 import { env } from "@/lib/env"
 import { auth } from "@/lib/auth/config"
@@ -250,8 +251,8 @@ export async function GET(request: Request) {
   try { pathname = decodeURIComponent(targetUrl.pathname) }
   catch { return new NextResponse("invalid path", { status: 400 }) }
   if (isOwnStorageHost(targetUrl, cfg) &&
-      (pathname.startsWith("/api/video/") || isPrivateVideoKey(pathname.replace(/^\/+/, ""), cfg.configPrefix))) {
-    return new NextResponse("private video media", { status: 403 })
+      (isGenerationImagePath(pathname) || isPrivateReferencePath(pathname) || pathname.startsWith("/api/open/media/") || pathname.startsWith("/api/video/") || isPrivateVideoKey(pathname.replace(/^\/+/, ""), cfg.configPrefix))) {
+    return new NextResponse("private media", { status: 403 })
   }
   const tenantSeg = extractTenantSegment(pathname, cfg)
   if (

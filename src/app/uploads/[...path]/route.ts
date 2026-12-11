@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs"
 import { auth } from "@/lib/auth/config"
 import { env } from "@/lib/env"
 import { getLocalPath } from "@/lib/storage/local"
+import { isGenerationImagePath, isPrivateReferencePath } from "@/lib/storage/generation-image-path"
 import { verifyUploadToken } from "@/lib/storage/upload-token"
 
 /**
@@ -119,6 +120,9 @@ export async function GET(
 
   const pathname = `/uploads/${segments.join("/")}`
 
+  if (isGenerationImagePath(pathname) || isPrivateReferencePath(pathname)) {
+    return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } })
+  }
   const authz = await authorized(req, pathname, segments[0] ?? "")
   if (!authz.ok) {
     return new Response(authz.status === 403 ? "forbidden" : "unauthorized", {

@@ -19,6 +19,10 @@ const numericFields = new Map(actionNames.map(name => {
 function queryInput(action: OpenAction, params: URLSearchParams) {
   const input: Record<string, unknown> = Object.create(null)
   for (const [key, value] of params) {
+    if (key === "storeIds" && (action === "temu_list_shipments" || action === "inventory_get_stock")) {
+      input[key] = params.getAll(key).flatMap(value => value.split(","))
+      continue
+    }
     if (Object.hasOwn(input, key)) throw new OpenApiError(400, "invalid_parameters", "参数不能重复")
     input[key] = numericFields.get(action)?.has(key) && value.trim() ? Number(value) : value
   }

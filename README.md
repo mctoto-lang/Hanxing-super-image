@@ -73,16 +73,36 @@ cp .env.example .env
 | `POSTGRES_PASSWORD` | 数据库密码 |
 | `SUPERADMIN_PASSWORD` | 超管初始密码（留空则随机生成） |
 
-### 2. 构建并启动
+### 2. 逐个构建镜像
+
+在生产服务器的项目目录逐条执行。每次只构建一个服务，等当前命令成功、1Panel 显示服务器负载回落，再执行下一条。任一步失败就暂停更新。更新已有环境时，构建期间保持旧服务运行。
 
 ```bash
-docker compose up -d --build
+docker compose build app  # 构建 Web 镜像
 ```
 
-### 3. 执行数据库迁移
+```bash
+docker compose build worker  # 构建后台任务镜像
+```
+
+首次部署、迁移数据库或导入视频素材时，再单独构建迁移镜像。
 
 ```bash
-docker compose run --rm migrate
+docker compose --profile migrate build migrate  # 构建迁移工具镜像
+```
+
+### 3. 首次部署时迁移数据库并启动服务
+
+镜像构建成功且服务器负载回落后，单独执行数据库迁移。
+
+```bash
+docker compose --profile migrate run --rm --no-deps migrate
+```
+
+确认迁移成功后，使用已构建的镜像启动服务。
+
+```bash
+docker compose up -d --no-build app worker
 ```
 
 ### 4. 验证
@@ -95,10 +115,9 @@ curl http://localhost:3000/api/health
 
 ### 已有生产环境更新（含视频素材）
 
-先核对本次 SQL、备份业务库并确认备份可恢复。使用原来的 Compose 项目、生产环境文件和 worker 副本数。拉取目标提交后，先构建镜像，进入维护窗口、排空任务并停止旧 app 和 worker，再运行一次发布命令。
+先核对本次 SQL、备份业务库并确认备份可恢复。使用原来的 Compose 项目、生产环境文件和 worker 副本数。拉取目标提交后，按[第 2 步](#2-逐个构建镜像)逐个构建 app、worker 和 migrate。三个镜像均构建成功且服务器负载回落后，进入维护窗口、排空任务并停止旧 app 和 worker，再运行一次发布命令。
 
 ```bash
-docker compose --profile migrate build app worker migrate
 # 维护、排空、停写和最终备份完成后
 docker compose --profile migrate run --rm --no-deps migrate pnpm run release:update
 # 确认迁移账本、表结构和素材校验结果后

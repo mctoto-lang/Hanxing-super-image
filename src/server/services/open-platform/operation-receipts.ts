@@ -2,10 +2,11 @@ import { and, eq, inArray } from "drizzle-orm"
 import { db } from "@/db/client"
 import { openOperations } from "@/db/schema/open-platform"
 import { temuShipOrders } from "@/db/schema/temu"
+import { reconcileAction, reconcileShipmentAction } from "@/lib/open-platform/shipment-reconciliation"
 import { isOpenAction, openActions } from "@/lib/open-platform/catalog"
 import { isTemuWriteAction } from "@/lib/open-platform/temu-write-catalog"
 import { shipmentConfirmed } from "@/server/services/inventory-core"
-import { OpenApiError, type OpenActor, type OpenRequest } from "./access"
+import { assertReconcileStores, lockReconcileAuthorization, OpenApiError, type OpenActor, type OpenRequest } from "./access"
 
 export type OperationRow = typeof openOperations.$inferSelect
 
@@ -27,6 +28,13 @@ export async function getOperationReceipt(context: OpenRequest, raw: unknown) {
   const scope = openActions[row.action].permission
   if (scope && !context.actor.scopes.includes(scope)) throw new OpenApiError(403, "permission_denied", "当前连接无此业务的授权")
 
+  if (row.action === reconcileAction) {
+    const input = reconcileShipmentAction.input.safeParse({ ...row.payload, operationId })
+    if (!input.success) throw new OpenApiError(403, "store_permission_denied", "无法核实回执的操作店铺")
+    assertReconcileStores(context.actor, input.data.orders)
+    const ids = [...new Set(input.data.orders.map(order => order.storeId))]
+    await db.transaction(tx => lockReconcileAuthorization(tx, context.actor, ids))
+  }
   if (isTemuWriteAction(row.action)) {
     const { action, storeId } = row
     if (!storeId || !context.actor.stores.some(store => store.id === storeId && store.actions.includes(action))) {

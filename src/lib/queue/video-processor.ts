@@ -177,9 +177,9 @@ async function processClaim(c: Claim) {
   }, LEASE_MS / 3)
   try {
     await callProvider(c)
-  } catch {
+  } catch (e) {
     // Before any submission errors can only come from model credentials or the input files.
-    if (c.task.status === "queued") await closeClaim(c, undefined, "模型配置或参考素材不可用")
+    if (c.task.status === "queued") await closeClaim(c, undefined, e instanceof Error && e.message.includes("重新上传") ? "参考图已到期或不可用，请重新上传" : "模型配置或参考素材不可用")
     else await reschedule(c, {}, 20_000)
   } finally {
     clearInterval(heartbeat)

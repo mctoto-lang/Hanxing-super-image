@@ -12,12 +12,13 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { isEnterpriseAdmin } from "@/lib/auth/permissions"
 import { getCurrentUserContext } from "@/lib/auth/session"
 import { readCallFilters } from "@/lib/open-platform/call-filters"
+import { generationToolNames } from "@/lib/open-platform/generation-catalog"
 import { actionNames, platformPaths } from "@/lib/open-platform/catalog"
 import { listOpenCallConnections, listOpenCalls, listOpenConnections, listOpenStoreOptions, listOpenTemuAppOptions } from "@/server/actions/open-platform"
 
 export const dynamic = "force-dynamic"
 
-const actionOptions = [...actionNames, "tools/list", "initialize", "server/discover"]
+const actionOptions = [...actionNames, ...generationToolNames, "generation_upload_reference", "tools/list", "initialize", "server/discover"]
 
 function WorkspaceSkeleton({ tab }: { tab: PlatformTab }) {
   return <div role="status" aria-busy="true" className="min-w-0 space-y-4">

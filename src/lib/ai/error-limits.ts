@@ -6,3 +6,7 @@
  * 因此在适配器源头统一截到该上限。真实 API 错误 JSON 一般在几百字符内，远小于此值。
  */
 export const API_ERROR_BODY_MAX_LENGTH = 1500
+
+export class ImageProviderHttpError extends Error {
+  constructor(readonly status: number, message: string) { super(message) }
+}

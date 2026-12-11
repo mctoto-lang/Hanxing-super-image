@@ -14,7 +14,8 @@ import {
   sameSiteAsHost,
 } from "./config"
 import { parseDataImageUrl } from "./data-url"
-import { probeImageSize, type SavedImage } from "./image-dim"
+import { isGenerationImagePath, isPrivateReferencePath } from "./generation-image-path"
+import { storedImageMetadata, type SavedImage } from "./image-dim"
 
 /**
  * 本地文件存储（手册 §3、§10.5）
@@ -32,6 +33,10 @@ function datePath(): string {
   return `${yyyy}/${mm}`
 }
 
+export function localImageDirectory(enterpriseId: string, kind: "image" | "thumb") {
+  return `${enterpriseId}/${kind}/${datePath()}`
+}
+
 function extFromUrl(url: string): string {
   const m = url.match(/\.(jpe?g|png|webp|gif|bmp)(?:\?|#|$)/i)
   return m ? m[1]!.toLowerCase() : "png"
@@ -42,20 +47,21 @@ export async function saveFromBuffer(
   enterpriseId: string,
   ext: string,
   kind: "image" | "thumb" = "image",
+  outputId?: string,
 ): Promise<SavedImage> {
-  const relDir = `${enterpriseId}/${kind}/${datePath()}`
+  const metadata = storedImageMetadata(buffer, ext, Boolean(outputId))
+  const relDir = localImageDirectory(enterpriseId, kind)
   const absDir = path.join(UPLOAD_ROOT, relDir)
   await fs.mkdir(absDir, { recursive: true })
-  const filename = `${randomUUID()}.${ext}`
+  const filename = `${outputId ?? randomUUID()}.${metadata.ext}`
   const absPath = path.join(absDir, filename)
   await fs.writeFile(absPath, buffer)
   // 返回可访问的相对 URL（由 /uploads 静态托管或代理）+ 顺带探测尺寸
   const rel = `${relDir}/${filename}`
-  const dim = probeImageSize(buffer)
   return {
     url: `${env.NEXT_PUBLIC_APP_URL}/uploads/${rel}`,
-    width: dim?.width ?? null,
-    height: dim?.height ?? null,
+    width: metadata.width,
+    height: metadata.height,
   }
 }
 
@@ -185,6 +191,7 @@ export async function saveFromUrl(
   enterpriseId: string,
   kind: "image" | "thumb" = "image",
   trustedHostHints: string[] = [],
+  outputId?: string,
 ): Promise<SavedImage> {
   const ext = extFromUrl(sourceUrl)
   let targetUrl: URL
@@ -196,6 +203,14 @@ export async function saveFromUrl(
   // 已是本服务 /uploads 对象（key 含本企业段）：直接复用，不重复落盘。
   // buffer 不经过应用，无从探测尺寸（null；调用方回退兜底比例）
   if (isOwnLocalObjectUrl(targetUrl, enterpriseId)) {
+    if (isPrivateReferencePath(targetUrl.pathname) || isGenerationImagePath(targetUrl.pathname)) {
+      throw new Error("私有媒体不能作为中转站预存成品复用")
+    }
+    if (outputId) {
+      const file = getLocalPath(targetUrl.pathname)
+      if (!file || targetUrl.pathname.endsWith(".bin")) throw new Error("生成图源文件不可用")
+      return saveFromBuffer(await fs.readFile(file), enterpriseId, ext, kind, outputId)
+    }
     return { url: sourceUrl, width: null, height: null }
   }
   // data: URL（模型 b64_json 回传）：内容自包含，直接解码落盘，
@@ -206,7 +221,7 @@ export async function saveFromUrl(
       dataImage.buffer,
       enterpriseId,
       dataImage.ext,
-      kind,
+      kind, outputId,
     )
   }
   // 平台配置读取失败时回退为空（仅基础白名单生效），不阻断下载流程
@@ -224,15 +239,14 @@ export async function saveFromUrl(
     throw buildDownloadRefusalError(targetUrl, hostCheck.reason)
   }
   const buffer = await downloadBuffered(targetUrl)
-  return await saveFromBuffer(buffer, enterpriseId, ext, kind)
+  return await saveFromBuffer(buffer, enterpriseId, ext, kind, outputId)
 }
 
 /**
  * 把 /uploads/xxx 映射回绝对路径；解析后越出 UPLOAD_ROOT 返回 null。
  *
  * URL 的 query/fragment 不参与解析器的路径规范化，其中的 ".." 段会被
- * path.join 原样拼成穿越路径（DB 中 URL 来自用户可写的 referenceImages，
- * cleanup 按其删除文件），故删除前必须困在 uploads 根内。
+ * path.join 原样拼成越界路径。所有文件操作都必须限制在 uploads 根目录。
  */
 export function getLocalPath(relUrl: string): string | null {
   const rel = relUrl.replace(/^.*\/uploads\//, "")
@@ -249,7 +263,7 @@ export function getLocalPath(relUrl: string): string | null {
 
 /**
  * 批量删除本地对象（按可访问 URL）；文件不存在视为已删除。
- * 供 cleanup cron 按保留天数清理过期图（保留 DB 中的 URL，前端用占位提示）。
+ * 仅用于显式移除；媒体的云端保留期由桶的生命周期规则管理。
  */
 export async function deleteObjects(urls: string[]): Promise<number> {
   let n = 0

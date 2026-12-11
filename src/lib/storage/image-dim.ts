@@ -25,8 +25,7 @@ export interface SavedImage {
   height: number | null
 }
 
-/** 从图片 buffer 探测像素尺寸；无法识别时返回 null */
-export function probeImageSize(buffer: Uint8Array): ImageDim | null {
+function probeImageMetadata(buffer: Uint8Array) {
   try {
     const dim = imageSize(buffer)
     if (
@@ -39,8 +38,23 @@ export function probeImageSize(buffer: Uint8Array): ImageDim | null {
     ) {
       return null
     }
-    return { width: dim.width, height: dim.height }
+    return dim
   } catch {
     return null
   }
+}
+
+/** 从图片 buffer 探测像素尺寸；无法识别时返回 null */
+export function probeImageSize(buffer: Uint8Array): ImageDim | null {
+  const dim = probeImageMetadata(buffer)
+  return dim ? { width: dim.width, height: dim.height } : null
+}
+
+export function storedImageMetadata(buffer: Uint8Array, extension: string, generated: boolean) {
+  const dim = probeImageMetadata(buffer)
+  if (generated && !dim) throw new Error("成品图片无效")
+  // Relay URLs may have no extension or a different format from the actual raster.
+  const ext = generated && dim?.type && ["png", "jpg", "webp", "gif", "bmp"].includes(dim.type)
+    ? dim.type : extension
+  return { ext, width: dim?.width ?? null, height: dim?.height ?? null }
 }

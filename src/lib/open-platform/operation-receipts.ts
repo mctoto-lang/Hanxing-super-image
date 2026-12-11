@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { reconciliationEntry, reconciliationOutcome, reconciliationShortages } from "./shipment-reconciliation"
 
 export const stockReceiptSchema = z.object({
   operationId: z.uuid().describe("客户端生成的操作 UUID，用于回查同一笔库存操作"),
@@ -11,6 +12,8 @@ export const stockReceiptSchema = z.object({
 // Receipts vary by action and phase. Keep additional JSON fields from older records readable.
 const receipt = z.looseObject({
   ...stockReceiptSchema.shape,
+  outcome: reconciliationOutcome, shortages: reconciliationShortages,
+  items: z.array(z.union([stockReceiptSchema, reconciliationEntry])).describe("批量库存的逐行回执，或发货补扣的逐单结果与对应流水"),
   phase: z.string().describe("TEMU 处理阶段。queued 排队，submitting 提交中，accepted 已受理，rejected 拒绝，uncertain 或 awaiting_confirmation 待核实"),
   upstreamRequestId: z.string().nullable().describe("平台请求编号，可供核对。未返回为 null"),
   upstreamCode: z.number().nullable().describe("平台错误码，未取得时为 null"),

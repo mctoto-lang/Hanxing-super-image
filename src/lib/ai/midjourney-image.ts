@@ -14,7 +14,7 @@
  *   （本任务整体成败语义，不支持单张补试——重试会重新提交整个任务重新计费）
  * - 图片 URL 有时效（expires_at），完成即转存自有存储
  */
-import { API_ERROR_BODY_MAX_LENGTH } from "@/lib/ai/error-limits"
+import { API_ERROR_BODY_MAX_LENGTH, ImageProviderHttpError } from "@/lib/ai/error-limits"
 import { describeFetchError } from "@/lib/fetch-error"
 import {
   buildMidjourneyPrompt,
@@ -87,7 +87,7 @@ async function httpJson(
     }
     const text = await response.text().catch(() => "")
     if (!response.ok) {
-      throw new Error(
+      throw new ImageProviderHttpError(response.status,
         `MJ API 错误 ${response.status}: ${text.slice(0, API_ERROR_BODY_MAX_LENGTH)}`,
       )
     }
@@ -103,7 +103,7 @@ async function httpJson(
 }
 
 /** 提交一个 imagine 任务，返回任务 ID */
-async function submitTask(opts: {
+export async function submitMidjourneyTask(opts: {
   model: MidjourneyImageModel
   task: MidjourneyImageTask
   apiKey: string
@@ -133,6 +133,11 @@ async function submitTask(opts: {
   return parsed.taskId
 }
 
+export async function pollMidjourneyTask(model: MidjourneyImageModel, apiKey: string, taskId: string, signal?: AbortSignal) {
+  const url = resolveMidjourneyFetchEndpoint(model.apiEndpoint, taskId)
+  return extractMidjourneyTaskState(await httpJson(url, { method: "GET" }, model.apiTimeout || 120, apiKey, signal))
+}
+
 /** 轮询任务至四图就绪（splitStatus=succeeded）；FAILURE/拆分失败/超时抛错 */
 async function pollTaskUntilSplit(opts: {
   model: MidjourneyImageModel
@@ -142,14 +147,12 @@ async function pollTaskUntilSplit(opts: {
   signal?: AbortSignal
 }): Promise<MidjourneyTaskState["images"]> {
   const { model, apiKey, taskId, deadline, signal } = opts
-  const fetchUrl = resolveMidjourneyFetchEndpoint(model.apiEndpoint, taskId)
   for (;;) {
     if (signal?.aborted) throw new Error("任务被中止")
     if (Date.now() > deadline) {
       throw new Error(`Midjourney 任务超时（上限 ${model.taskTimeout || 300} 秒，任务 ${taskId}）`)
     }
-    const data = await httpJson(fetchUrl, { method: "GET" }, model.apiTimeout || 120, apiKey, signal)
-    const state = extractMidjourneyTaskState(data)
+    const state = await pollMidjourneyTask(model, apiKey, taskId, signal)
     if (state.status === "FAILURE") {
       throw new Error(`Midjourney 任务失败${state.failReason ? `：${state.failReason}` : `（任务 ${taskId}）`}`)
     }
@@ -188,7 +191,7 @@ export async function callMidjourneyImageApi(opts: {
   /** 跑完一个任务：提交 → 轮询 → 转存 4 图（只回填请求涉及的序号） */
   async function runTask(taskIdx: number): Promise<ImageGenResult[]> {
     try {
-      const taskId = await submitTask({
+      const taskId = await submitMidjourneyTask({
         model,
         task,
         apiKey,

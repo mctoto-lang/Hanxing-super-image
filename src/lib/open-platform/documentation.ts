@@ -2,7 +2,9 @@ import { z } from "zod"
 import { actionNames, connectionLimit, openActions, outputSchema, platformPaths, stdioClientConfig, stockReadScope, type OpenAction } from "./catalog"
 import { isTemuWriteAction, type TemuWriteAction } from "./temu-write-catalog"
 
-export const openApiVersion = "1.4.0"
+import { generationToolNames, generationTools } from "./generation-catalog"
+
+export const openApiVersion = "1.5.0"
 
 export const errorDescriptions: Record<number, string> = {
   400: "参数不符合规范", 401: "密钥缺失、无效或已撤销", 403: "企业、模块或动作未获授权",
@@ -14,7 +16,10 @@ const errorSchema = z.object({ requestId: z.uuid(), error: z.object({ code: z.st
 const credential = "企业后台签发的 Bearer 密钥，通过 Authorization 请求头发送。"
 const exampleRequestId = "12345678-1234-4123-8123-000000000001"
 const exampleWarehouse = { id: "12345678-1234-4123-8123-000000000002", name: "示例主仓" }
-const exampleItem = { productCode: "DEMO-001", name: "示例商品", quantity: 12, imageUrl: "https://example.invalid/demo-bag.jpg" }
+const exampleItem = { productCode: "DEMO-001", name: "示例商品", quantity: 12, imageUrl: "https://example.invalid/demo-bag.jpg",
+  cartonQty: 10, moq: 20, leadTimeDays: 7, stockUpper: null, note: null, barcodePrePasted: true, enterpriseBarcode: "DEMO-001",
+  productionState: "active", shipState: "auto", totalQty: 12, producingQty: 5, temuStock: 3, dailySales: 2,
+  availableDays: 10, availableDaysReason: null, status: "restock", statusLabel: "补货", statusReason: "可售 10 天，低于补货阈值 14 天" }
 const operationId = "12345678-1234-4123-8123-000000000003"
 const movementId = "12345678-1234-4123-8123-000000000004"
 const demoStore = { storeId: "12345678-1234-4123-8123-000000000009" }
@@ -24,7 +29,26 @@ const demoPurchase = "DEMO-PO-001"
 const demoShipping = "DEMO-SHIP-001"
 const demoMetric = { value: 3, delta: null }
 const inbound = { operationId, productCode: exampleItem.productCode, warehouseId: exampleWarehouse.id, before: 12, after: 15, change: 3, movementId }
+const sampleDate = "2026-12-01"
+const sampleTime = sampleDate + "T01:00:00Z"
+const sampleOrderId = "12345678-1234-4123-8123-000000000061"
+const sampleOrder = { orderId: sampleOrderId, productId: "12345678-1234-4123-8123-000000000062", factoryId: "12345678-1234-4123-8123-000000000063",
+  productCode: exampleItem.productCode, productName: exampleItem.name, imageUrl: exampleItem.imageUrl, factoryCode: "DEMO", factoryName: "示例工厂",
+  quantity: 100, shippedQty: 40, directQty: 50, remainQty: 10, status: "factory_shipped", statusLabel: "工厂已发", productionDate: sampleDate,
+  expectedDate: "2026-12-08", factoryBoxQty: 1, factoryShipDate: sampleDate, packaged: true, aux: { barcode: true, manual: false, bubble: false, warn: false },
+  note: null, createdAt: sampleTime, updatedAt: sampleTime }
+const sampleLogistics = { enabled: true, waybill: null }
+const sampleLine = { productCode: exampleItem.productCode, quantity: 3 }
 export const exampleInputs = {
+  inventory_list_production_orders: { group: "open", limit: 20 },
+  inventory_get_production_order: { orderId: sampleOrderId },
+  inventory_refresh_production_logistics: { orderId: sampleOrderId },
+  inventory_list_movements: { productCode: exampleItem.productCode, dateFrom: sampleDate, dateTo: sampleDate },
+  inventory_get_analysis: {},
+  inventory_batch_inbound: { operationId: demoWrite(71).operationId, reason: "到货验收", items: [sampleLine] },
+  inventory_batch_outbound: { operationId: demoWrite(72).operationId, reason: "发货出库", items: [sampleLine] },
+  inventory_return_inbound: { operationId: demoWrite(73).operationId, reason: "退货实收", ...sampleLine },
+  temu_reconcile_shipment_inventory: { operationId: demoWrite(74).operationId, orders: [{ ...demoStore, deliveryOrderSn: demoShipping }] },
   access_get_scope: {},
   inventory_get_stock: { productCode: exampleItem.productCode },
   inventory_list_stock: { limit: 20 },
@@ -62,9 +86,21 @@ function queued(action: TemuWriteAction) {
   return { ...demoStore, operationId: exampleInputs[action].operationId, action, state: "pending" as const, receipt: { phase: "queued" }, error: null }
 }
 const examples = {
+  inventory_list_production_orders: { total: 1, nextPage: null, items: [sampleOrder] },
+  inventory_get_production_order: { order: sampleOrder, product: { ...exampleItem, createdAt: sampleTime, updatedAt: sampleTime },
+    factory: { code: "DEMO", name: "示例工厂", enabled: true, note: null, createdAt: sampleTime, updatedAt: sampleTime },
+    directShips: [], movements: [], logistics: sampleLogistics },
+  inventory_refresh_production_logistics: { orderId: sampleOrderId, refreshed: false, reason: "生产单尚未登记成品运单", phoneRequired: false, logistics: sampleLogistics },
+  inventory_list_movements: { dateFrom: sampleDate, dateTo: sampleDate, asOf: sampleTime, total: 0, nextPage: null, inQty: 0, outQty: 0, netChange: 0, currentQuantity: 12, items: [] },
+  inventory_get_analysis: { scope: "enterprise", unit: "件", timeZone: "Asia/Shanghai", dateFrom: "2026-11-02", dateTo: sampleDate, missingSnapshotDates: [], trend: [], flowDaily: [], distribution: [], statusCounts: {} },
+  inventory_batch_inbound: { operationId: demoWrite(71).operationId, warehouseId: exampleWarehouse.id, items: [{ ...inbound, operationId: demoWrite(71).operationId }] },
+  inventory_batch_outbound: { operationId: demoWrite(72).operationId, warehouseId: exampleWarehouse.id, items: [{ ...inbound, operationId: demoWrite(72).operationId, after: 9, change: -3 }] },
+  inventory_return_inbound: { ...inbound, operationId: demoWrite(73).operationId },
+  temu_reconcile_shipment_inventory: { operationId: demoWrite(74).operationId, warehouseId: exampleWarehouse.id, outcome: "completed", shortages: [],
+    items: [{ ...demoStore, deliveryOrderSn: demoShipping, status: "deducted", reason: null, movements: [{ movementId, productCode: exampleItem.productCode, before: 12, change: -3, after: 9 }] }] },
   access_get_scope: { name: "示例助手", permissions: [stockReadScope, "temu.products.read"], warehouse: exampleWarehouse,
     stores: [{ id: demoStore.storeId, name: "示例店铺", actions: ["temu_list_products"] }] },
-  inventory_get_stock: { warehouse: exampleWarehouse, item: exampleItem },
+  inventory_get_stock: { warehouse: exampleWarehouse, item: exampleItem, recentMovements: [], temuBarcodes: [] },
   inventory_list_stock: { warehouse: exampleWarehouse, items: [exampleItem], nextCursor: null },
   inventory_inbound: inbound,
   inventory_outbound: { ...inbound, operationId: exampleInputs.inventory_outbound.operationId, after: 10, change: -2, movementId: "12345678-1234-4123-8123-000000000007" },
@@ -83,7 +119,8 @@ const examples = {
       productPicture: exampleItem.imageUrl, receiveWarehouseName: null, purchaseTime: null, expectLatestDeliverTime: null, expectLatestArrivalTime: null,
       status: 1, statusLabel: "已接单待发货", stockingType: 0, stockingTypeRaw: 0, stockingTypeLabel: "常规备货", todayCanDeliver: true,
       purchaseTotal: 6, deliverTotal: 0, skuRows: [{ productSkuId: "100101", className: "蓝色", thumbUrl: null, adviceQuantity: null, purchaseQuantity: 6, deliverQuantity: 0 }] }] },
-  temu_list_shipments: { ...demoStore, total: 1, items: [{ deliveryOrderSn: demoShipping, subPurchaseOrderSn: demoPurchase, status: 0, productName: "示例商品",
+  temu_list_shipments: { ...demoStore, storeIds: [demoStore.storeId], businessDate: null, totalPackages: 1, totalUnits: 6, nextPage: null, total: 1,
+    items: [{ ...demoStore, expectPickUpGoodsTime: null, deliverTime: null, businessDate: null, dateBasis: null, deliveryOrderSn: demoShipping, subPurchaseOrderSn: demoPurchase, status: 0, productName: "示例商品",
     statusLabel: "待装箱发货", productSkcId: "100100", expressCompany: null, expressDeliverySn: null,
     deliveryAddressId: 101, packageCount: 1, capturedAt: "2026-12-01T01:15:00Z" }] },
   temu_list_inspections: { ...demoStore, total: 0, sourceTotal: 0, scannedCount: 0, nextPage: null, truncated: false, resultFilter: null, dateRange: { dateFrom: "2026-12-01", dateTo: "2026-12-01",
@@ -144,7 +181,7 @@ export function makeOpenApi() {
       "200": { description: "返回已存在的最终业务回执", content: { "application/json": { schema } } },
     } : { "200": { description: "调用成功", content } }
     return [action.path, { [action.method.toLowerCase()]: { operationId: name, summary: action.title, description: action.description,
-      "x-required-permission": action.permission, ...request, responses: { ...responses, ...errors } } }]
+      "x-required-permission": action.permission, ...(name === "temu_reconcile_shipment_inventory" ? { "x-required-permissions": ["inventory.outbound", action.permission] } : {}), ...request, responses: { ...responses, ...errors } } }]
   }))
   return { openapi: "3.1.0", info: { title: "瀚星星图开放平台", version: openApiVersion },
     servers: [{ url: platformPaths.rest }], security: [{ enterpriseKey: [] }],
@@ -167,11 +204,24 @@ export function agentGuide() {
     "只有仓库实拍时，使用 inventory_list_stock 的 image=present，沿 nextCursor 枚举获授权的库存参考图。由支持看图的 Agent 比对并给出候选货号和依据。记录检查过的范围，图像不足时保留多个可能货号。", "",
     "8. TEMU 写入使用同样的店铺与动作授权。HTTP 202 或 MCP 的 state=pending 表示网站已登记。用原 operationId 调用 operations_get_receipt，查询 TEMU 请求编号、单据号或商品 ID。state=uncertain 时先回查，避免另开编号重复操作。",
     "9. 备货单加入发货台后创建发货单。分箱合计须等于发货数。先在站内打印箱唛，再通过 MCP 确认装箱发货。需要回查时，发货单查询支持用发货单号或来源备货单号筛选。模板发品按全托非服饰范围。轮播图使用 TEMU 图床地址。视频先在目标店铺上传，转码 ready 后用 vid 提交挂载。accepted 表示 TEMU 已受理，审核或素材生效仍以 TEMU 为准。", "",
+    "## TEMU 运营", "",
+    "今日发货先选授权店铺。temu_list_shipments 用 view=pickup 读取北京时间今日预约取货，用 view=shipping 统计发货，缺预约时按装箱日。多店传 storeIds，按 nextPage 读清单，汇总值覆盖全部匹配单。备货用 deliveryToday=yes，按货号核对主仓现货、在产批次及预计交期。", "",
+    "质检异常用 temu_list_inspections 的 view=exceptions，自动逐单核实缺少结论的记录，区分整单与规格证据，保留待核实项。平台仓退供用 temu_list_returns，按包裹号或运单号传 expand=products，注明实际出库时间窗口，尚无出库时间的待提货包裹可能查不全。", "",
+    "## 仓库管理员", "",
+    "查询生产单需要单独授权。先查 inventory_list_production_orders，再按 orderId 查完整明细。普通详情读取已保存物流。用户明确查最新时调用 inventory_refresh_production_logistics，查询可能消耗企业额度。", "",
+    "已有查询库存权限可读企业全部库存字段、近 20 笔变动和库存分析。quantity 为可操作主仓余额，totalQty 为企业自有仓合计。企业条码与货号原文相同。查 TEMU 实码时向 inventory_get_stock 传所选且可查商品的 storeIds。查更早的记录用 inventory_list_movements。核对一张发货单是否已扣时，用 type=ship_deduct、refType=ship_order 和 refId=发货单号查流水，并选择覆盖发货日期的区间。", "",
+    "库存写入前逐行列出仓库、货号、原因、变动前余额、有符号增减及预计余额，只提交当前用户确认的行。批量出入库整批提交。退货入库按实收。已确认发货单的补扣需同一连接同时具备 inventory.outbound 与该操作店铺的发货库存补扣授权，按原 operationId 回查逐单结果及流水。outcome=blocked 时整批未扣，shortages 列出所需及可用件数。partial 或 needs_review 时核对每张单的状态和流水后再处理。", "",
     "## TEMU 写入回执", "",
     "- `pending` 表示已登记或正在提交。用原操作号回查。",
     "- `succeeded` 表示已受理。按动作读取 `receipt.purchaseOrderSn`、`receipt.deliveryOrderSns`、`receipt.expressBatchSn` 或 `receipt.productId`。加入发货台的回执会列出 `joined` 和 `rejectedSns`。素材回执的 `mediaStatus=submitted` 表示已提交。",
     "- `rejected` 表示校验或官方拒绝。查看 `error.code` 和可用的 `receipt.upstreamCode`。",
     "- `uncertain` 表示结果待核实。使用 `receipt.upstreamRequestId`、来源备货单号、发货单号或商品标识核对。发货回执能提供已同步单据的 `shipmentSnapshots`。收到 `followUpRequired` 时需在工作台核对本地库存或单据状态。", "",
+    "## 成员图片与视频生成（MCP）", "",
+    "管理员固定绑定企业成员，并在授权管理中勾选图片或视频。按成员的模型权限和个人额度执行。先查模型、尺寸及单价，再获取报价并提交。图片进入资产管理，成片进入我的作品。",
+    "本地图片用 prepare_upload 取得 uploadUrl，向该地址 PUT 原始文件，并携带同一 Bearer 密钥、Content-Type 和文件字节长度。外部公开 HTTPS 图片用 import_reference 转存。仅将返回的 referenceId 用于生成。网页和 MCP 使用同一参考图目录，视频任务直接读取原对象。COS 生命周期清理对象后，旧链接也无法读取，须重新上传。",
+    "先调用 generation_quote，参数为 { request: { kind, modelId, prompt, ... } }。提交时传顶层参数、唯一 operationId 和 expectedCredits。提交视频还需传报价 revision，支持模型允许的普通参考图或首尾帧。",
+    "按 pollAfterSeconds 传 kind 和 taskId 查询，使用 results 中的新链接取件。断线重复提交时沿用原操作号和原参数。待核实表示中转受理状态不明，请继续查原任务。", "",
+    ...generationToolNames.map(name => "- " + name + " · " + generationTools[name].description), "",
     "## 调用目录", "",
     ...actionNames.map(name => {
       const a = openActions[name]

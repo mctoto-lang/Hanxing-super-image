@@ -139,13 +139,17 @@ function parseGrs(payload: Payload): Poll {
 }
 
 export async function submitVideo(model: VideoProviderModel, input: VideoProviderInput): Promise<Submission> {
-  const payload = await request(model, endpoint(model, "submit"), buildVideoRequest(model, input))
-  if (model.protocol === "jimeng") {
-    if (payload.code && payload.code < 0) throw new VideoProviderError("即梦未能完成生成")
-    const url = payload.data?.[0]?.url
-    if (typeof url !== "string" || !url) throw new VideoProviderError("即梦响应缺少成片地址", true)
-    return { kind: "ready", url }
-  }
+  const body = buildVideoRequest(model, input)
+  if (model.protocol === "grsai") return submitGrsaiGeneration(model, body)
+  const payload = await request(model, endpoint(model, "submit"), body)
+  if (payload.code && payload.code < 0) throw new VideoProviderError("即梦未能完成生成")
+  const url = payload.data?.[0]?.url
+  if (typeof url !== "string" || !url) throw new VideoProviderError("即梦响应缺少成片地址", true)
+  return { kind: "ready", url }
+}
+
+export async function submitGrsaiGeneration(model: VideoProviderModel, body: object): Promise<Submission> {
+  const payload = await request(model, endpoint(model, "submit"), body)
   // A returned task id is recoverable even when a relay omits its running status.
   if (typeof payload.id === "string" && payload.id.trim()
       && !["failed", "violation", "succeeded"].includes(payload.status || "")) {

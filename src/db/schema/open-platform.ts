@@ -1,5 +1,7 @@
 import { sql } from "drizzle-orm"
 import { foreignKey, index, integer, jsonb, pgTable, primaryKey, text, timestamp, unique, uniqueIndex, uuid, varchar } from "drizzle-orm/pg-core"
+import { generationTasks } from "./tasks"
+import { users } from "./auth"
 import { enterprises } from "./enterprise"
 import { temuApps, temuStores } from "./temu"
 
@@ -10,6 +12,8 @@ export const openConnections = pgTable("open_platform_connection", {
   keyHash: varchar("key_hash", { length: 64 }).notNull().unique(),
   encryptedKey: text("encrypted_key"),
   scopes: text("scopes").array().notNull(),
+  generationUserId: uuid("generation_user_id"),
+  generationKinds: text("generation_kinds").array().notNull().default(sql`'{}'::text[]`),
   createdBy: uuid("created_by").notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   disabledAt: timestamp("disabled_at", { withTimezone: true }),
@@ -83,4 +87,35 @@ export const openOperations = pgTable("open_platform_operation", {
   unique("open_operation_identity").on(t.enterpriseId, t.connectionId, t.operationId),
   index("open_op_temu_queue").on(t.createdAt, t.id).where(sql`${t.storeId} is not null and ${t.state} = 'pending' and ${t.startedAt} is null`),
   uniqueIndex("open_op_temu_running_store").on(t.storeId).where(sql`${t.storeId} is not null and ${t.state} = 'pending' and ${t.startedAt} is not null`),
+])
+
+export const generationReferences = pgTable("open_generation_reference", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  enterpriseId: uuid("enterprise_id").notNull().references(() => enterprises.id, { onDelete: "cascade" }),
+  connectionId: uuid("connection_id"),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  contentType: text("content_type").notNull(),
+  byteSize: integer("byte_size").notNull(),
+  objectUrl: text("object_url").notNull(),
+  readyAt: timestamp("ready_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, t => [
+  foreignKey({ columns: [t.connectionId, t.enterpriseId], foreignColumns: [openConnections.id, openConnections.enterpriseId] }).onDelete("cascade"),
+])
+
+export type ImageDeliveryState = "waiting" | "submitting" | "polling" | "transferring" | "uncertain" | "completed" | "failed"
+
+export const imageDeliveries = pgTable("open_image_delivery", {
+  taskId: uuid("task_id").notNull().references(() => generationTasks.id, { onDelete: "cascade" }),
+  index: integer("image_index").notNull(),
+  state: text("state").$type<ImageDeliveryState>().notNull().default("waiting"),
+  upstreamId: text("upstream_id"),
+  sourceUrl: text("source_url"),
+  resultUrl: text("result_url"),
+  width: integer("width"),
+  height: integer("height"),
+  error: text("error"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, t => [
+  primaryKey({ columns: [t.taskId, t.index] }),
 ])

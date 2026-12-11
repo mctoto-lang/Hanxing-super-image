@@ -1,6 +1,6 @@
-import { and, asc, count, desc, eq, inArray, sql } from "drizzle-orm"
+import { and, asc, desc, eq, inArray } from "drizzle-orm"
 import { db } from "@/db/client"
-import { temuProducts, temuPublishRecords, temuPublishTemplates, temuShipOrders, temuSkuMaps, temuStores } from "@/db/schema/temu"
+import { temuPublishRecords, temuPublishTemplates, temuSkuMaps, temuStores } from "@/db/schema/temu"
 import { stockReadScope } from "@/lib/open-platform/catalog"
 import { temuActions, type TemuQueryAction } from "@/lib/open-platform/temu-catalog"
 import { getTemuAdsAction, getTemuOverviewAction, getTemuProductsPageAction } from "@/server/actions/temu"
@@ -8,7 +8,8 @@ import { getTemuPurchaseOrdersAction, getTemuQualityInspectionsAction, getTemuQu
 import { getTemuReturnPackagesAction, getTemuReturnPackageDetailAction, getTemuReturnSkuDetailAction } from "@/server/actions/temu-return"
 import { lastDaysRange, toBjDay } from "@/lib/temu-bj-day"
 import { canonicalTemuUrl } from "@/lib/selection/monitor-target"
-import { SHIP_ORDER_STATUS } from "@/lib/temu-api/workbench-labels"
+import { verifyInspection } from "./inspection-verification"
+import { readShipments } from "./shipment-queries"
 import { openImageUrls } from "./image-urls"
 import { getTemuPriceReviewsAction } from "@/server/actions/temu-workbench"
 import { getMallAddressesAction } from "@/server/actions/temu-ship"
@@ -122,18 +123,35 @@ async function readSource(action: TemuQueryAction, store: Store, raw: unknown) {
     }
     case "temu_list_inspections": {
       const q = temuActions[action].input.parse(raw)
-      if (q.qcBillId) {
-        const { detail } = readWorkbench(await getTemuQualityInspectionDetailAction({ store: storeId, qcBillId: q.qcBillId }))
+      async function verifiedDetail(qcBillId: number) {
+        const { detail } = readWorkbench(await getTemuQualityInspectionDetailAction({ store: storeId, qcBillId }))
         const histories = await Promise.all(detail.histories.map(async history => ({ ...history,
           flaws: await Promise.all(history.flaws.map(async flaw => ({ ...flaw,
             images: (await Promise.all(flaw.images.map(imageUrl))).filter((url): url is string => url !== null) }))) })))
+        return { ...detail, histories }
+      }
+      if (q.qcBillId) {
+        const { histories } = await verifiedDetail(q.qcBillId)
         return { storeId, total: 0, sourceTotal: null, scannedCount: 0, nextPage: null, truncated: false, resultFilter: null, items: [], dateRange: null, detail: { qcBillId: q.qcBillId, histories } }
       }
       const dateRange = queryDates(q)
-      const result = readWorkbench(await getTemuQualityInspectionsAction({ store: storeId, asOfNow: true, pageNo: q.page, skuQcResult: q.result,
+      const result = readWorkbench(await getTemuQualityInspectionsAction({ store: storeId, asOfNow: true, pageNo: q.page, skuQcResult: q.view === "exceptions" ? undefined : q.result,
         ...dateRange, skuId: q.skuId, skcId: q.skcId, purchaseNo: q.purchaseNo }))
       const matches = result.rows.filter(row => (!q.spuId || row.spuId === q.spuId) && (!q.productCode || row.productSn === q.productCode))
-      const items = await Promise.all(matches.map(async row => ({ ...row, thumbUrl: await imageUrl(row.thumbUrl) })))
+      const anomalies = q.view === "exceptions" || q.result === 2
+      const details = new Map<number, Awaited<ReturnType<typeof verifiedDetail>> | null>()
+      const items = []
+      for (const row of matches) {
+        if (q.view === "exceptions" && row.skuQcResult === 1) continue
+        const item = { ...row, thumbUrl: await imageUrl(row.thumbUrl) }
+        if (!anomalies) { items.push(item); continue }
+        if (row.skuQcResult !== 1 && row.skuQcResult !== 2 && row.qcBillId && !details.has(row.qcBillId)) {
+          try { details.set(row.qcBillId, await verifiedDetail(row.qcBillId)) }
+          catch { details.set(row.qcBillId, null) }
+        }
+        const detail = row.qcBillId ? details.get(row.qcBillId) ?? null : null
+        items.push({ ...item, verification: verifyInspection(row, detail), histories: detail?.histories })
+      }
       return { storeId, ...fulfillmentPage(result, q.page), resultFilter: q.result ?? null, items, dateRange: publicWindow(result.windowMs) }
     }
     case "temu_list_returns": {
@@ -149,33 +167,23 @@ async function readSource(action: TemuQueryAction, store: Store, raw: unknown) {
       }
       const result = readWorkbench(await getTemuReturnPackagesAction({ ...args, status: q.status, expressDeliverySn: q.expressDeliverySn }))
       const page = { storeId, ...fulfillmentPage(result, q.page), dateRange: publicWindow(result.windowMs), view, statusFilter: q.status ?? null }
-      const packageNo = q.returnSupplierPackageNo
-      if (q.expand && packageNo && result.rows.some(row => row.returnSupplierPackageNo === packageNo)) {
-        const detail = readWorkbench(await getTemuReturnPackageDetailAction({ store: storeId, returnSupplierPackageNo: packageNo }))
-        const products = await Promise.all(detail.rows.map(async row => ({ ...row, thumbUrl: await imageUrl(row.thumbUrl) })))
-        const items = result.rows.map(row => row.returnSupplierPackageNo === packageNo ? { ...row, products } : row)
+      const matches = result.rows.filter(row =>
+        (!q.returnSupplierPackageNo || row.returnSupplierPackageNo === q.returnSupplierPackageNo) &&
+        (!q.purchaseSubOrderSn || row.purchaseSubOrderSn === q.purchaseSubOrderSn) &&
+        (!q.expressDeliverySn || row.expressDeliverySn === q.expressDeliverySn))
+      if (q.expand) {
+        const items = []
+        for (const row of matches) {
+          if (!row.returnSupplierPackageNo) { items.push({ ...row, detailError: "缺少退供包裹号" }); continue }
+          try {
+            const detail = readWorkbench(await getTemuReturnPackageDetailAction({ store: storeId, returnSupplierPackageNo: row.returnSupplierPackageNo }))
+            const products = await Promise.all(detail.rows.map(async product => ({ ...product, thumbUrl: await imageUrl(product.thumbUrl) })))
+            items.push({ ...row, products })
+          } catch { items.push({ ...row, detailError: "该包裹商品明细暂未取得" }) }
+        }
         return { ...page, items }
       }
-      return { ...page, items: result.rows }
-    }
-    case "temu_list_shipments": {
-      const { page = 1, deliveryOrderSn, subPurchaseOrderSn, expressDeliverySn } = temuActions[action].input.parse(raw)
-      const where = and(eq(temuShipOrders.storeId, storeId),
-        deliveryOrderSn ? eq(temuShipOrders.deliveryOrderSn, deliveryOrderSn) : undefined,
-        subPurchaseOrderSn ? eq(temuShipOrders.subPurchaseOrderSn, subPurchaseOrderSn) : undefined,
-        expressDeliverySn ? eq(temuShipOrders.expressDeliverySn, expressDeliverySn) : undefined)
-      const [items, [total]] = await Promise.all([
-        db.select({ deliveryOrderSn: temuShipOrders.deliveryOrderSn, subPurchaseOrderSn: temuShipOrders.subPurchaseOrderSn,
-          expressDeliverySn: temuShipOrders.expressDeliverySn, expressCompany: temuShipOrders.expressCompany, productSkcId: temuShipOrders.productSkcId,
-          status: temuShipOrders.status, productName: temuProducts.productName, deliveryAddressId: temuShipOrders.deliveryAddressId,
-          packageCount: temuShipOrders.deliverPackageNum, capturedAt: temuShipOrders.capturedAt }).from(temuShipOrders)
-          .leftJoin(temuProducts, and(eq(temuProducts.storeId, storeId), sql`${temuProducts.productSkcId} = ${temuShipOrders.productSkcId}::text`))
-          .where(where).orderBy(sql`coalesce(${temuShipOrders.deliverTime}, ${temuShipOrders.deliveryOrderCreateTime}) desc nulls last`, desc(temuShipOrders.deliveryOrderSn))
-          .limit(20).offset((page - 1) * 20),
-        db.select({ count: count() }).from(temuShipOrders).where(where),
-      ])
-      return { storeId, total: total?.count ?? 0, items: items.map(row => ({ ...row, productSkcId: row.productSkcId == null ? null : String(row.productSkcId),
-        statusLabel: row.status == null ? null : SHIP_ORDER_STATUS[row.status] ?? null, capturedAt: row.capturedAt.toISOString() })) }
+      return { ...page, items: matches }
     }
     case "temu_list_publish_templates": {
       const { limit = 20 } = temuActions[action].input.parse(raw)
@@ -207,6 +215,7 @@ async function readSource(action: TemuQueryAction, store: Store, raw: unknown) {
 }
 
 export async function executeTemuQuery(context: OpenRequest, action: TemuQueryAction, raw: unknown) {
+  if (action === "temu_list_shipments") return readShipments(context, raw)
   const definition = temuActions[action]
   const input = definition.input.parse(raw)
   if (!input.storeId && action === "temu_get_overview") {

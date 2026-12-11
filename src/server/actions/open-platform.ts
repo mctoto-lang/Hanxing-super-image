@@ -12,6 +12,11 @@ import { keyDigest, newConnectionKey } from "@/server/services/open-platform/acc
 import { enabledTemuActions, isTemuAction, temuActionNames, type StoreGrant, type TemuAppGrant } from "@/lib/open-platform/temu-catalog"
 import { applyTemuAppGrantChanges, assertStoreGrantChanges, replaceStoreGrants, StoreGrantError, temuStoreAppJoin } from "@/server/services/open-platform/store-grants"
 
+import { users } from "@/db/schema/auth"
+import { permissionGroups } from "@/db/schema/enterprise"
+import { computeAccessibleModules } from "@/lib/auth/user-context"
+import { generationKinds, generationModule } from "@/lib/open-platform/generation-catalog"
+
 const nameSchema = z.string().trim().min(1).max(80)
 const grantId = z.uuid().transform(id => id.toLowerCase())
 const stockScopeSchema = z.enum(inventoryScopeOptions.map(option => option.value))
@@ -21,9 +26,11 @@ const storesSchema = z.array(z.strictObject({ storeId: grantId, action: z.enum(t
   .refine(rows => new Set(rows.map(r => r.storeId + "/" + r.action)).size === rows.length)
 const appsSchema = z.array(z.strictObject({ appId: grantId, action: z.enum(temuActionNames) }))
   .refine(rows => new Set(rows.map(row => row.appId + "/" + row.action)).size === rows.length)
-const grantSchema = z.strictObject({ name: nameSchema, scopes: scopesSchema, storeGrants: storesSchema.optional(), appGrants: appsSchema.optional() })
+const grantSchema = z.strictObject({ name: nameSchema, scopes: scopesSchema, storeGrants: storesSchema.optional(), appGrants: appsSchema.optional(),
+  generationUserId: grantId.optional(), generationKinds: z.array(z.enum(generationKinds)).max(2).optional() })
 const grantCell = { connectionId: grantId, granted: z.boolean() }
 const grantChangeSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ ...grantCell, kind: z.literal("generation"), media: z.enum(generationKinds) }),
   z.strictObject({ ...grantCell, kind: z.literal("stock"), scope: stockScopeSchema }),
   z.strictObject({ ...grantCell, kind: z.literal("temu"), storeId: grantId, action: z.enum(temuActionNames) }),
   z.strictObject({ ...grantCell, kind: z.literal("temu-app"), appId: grantId.nullable(), action: z.enum(temuActionNames) }),
@@ -32,6 +39,7 @@ export type OpenGrantChange = z.infer<typeof grantChangeSchema>
 
 const grantChangesSchema = z.array(grantChangeSchema).min(1).refine(changes => {
   const cells = changes.map(change => {
+    if (change.kind === "generation") return [change.connectionId, change.kind, change.media].join("/")
     if (change.kind === "stock") return [change.connectionId, change.kind, change.scope].join("/")
     const target = change.kind === "temu" ? change.storeId : change.appId
     return [change.connectionId, change.kind, target, change.action].join("/")
@@ -48,7 +56,7 @@ const logFiltersSchema = z.object({
 async function adminContext() {
   const ctx = await requireEnterpriseAdmin()
   if (!ctx.canAccess("open_platform")) throw new Error("需要已开通的开放平台管理权限")
-  return { enterpriseId: ctx.user.enterpriseId!, userId: ctx.user.id, canGrantStock: ctx.canAccess("inventory"), temuActions: enabledTemuActions(ctx.canAccess) }
+  return { enterpriseId: ctx.user.enterpriseId!, enterpriseModules: ctx.enterprise!.enabledModules, userId: ctx.user.id, generation: generationKinds.filter(kind => ctx.canAccess(generationModule[kind])), canGrantStock: ctx.canAccess("inventory"), temuActions: enabledTemuActions(ctx.canAccess) }
 }
 
 function manageableConnection(id: string, enterpriseId: string) {
@@ -70,6 +78,7 @@ function coversKeyGrants(ctx: AdminContext) {
   }
   return sql<boolean>`${and(
     ctx.canGrantStock ? undefined : sql`cardinality(${openConnections.scopes}) = 0`,
+    ...generationKinds.filter(kind => !ctx.generation.includes(kind)).map(kind => sql`not (${kind} = any(${openConnections.generationKinds}))`),
     notExists(outsidePermissions(openStoreGrants)), notExists(outsidePermissions(openTemuAppGrants)),
   )}`
 }
@@ -90,6 +99,29 @@ async function withKeyPermission<T>(ctx: AdminContext, id: string,
   })
 }
 
+async function assertGenerationMember(tx: Transaction, ctx: AdminContext, userId: string) {
+  const [member] = await tx.select({ id: users.id }).from(users).where(and(eq(users.id, userId),
+    eq(users.enterpriseId, ctx.enterpriseId), eq(users.status, "active"), eq(users.isSuperAdmin, false))).for("share")
+  if (!member || !ctx.generation.length) throw new StoreGrantError("请选择本企业有效成员并确认生成模块权限")
+}
+
+export async function bindOpenGenerationMember(id: string, userId: string) {
+  const ctx = await adminContext()
+  if (![id, userId].every(v => grantId.safeParse(v).success)) return { ok: false as const, error: "连接或成员无效" }
+  try {
+    return await db.transaction(async tx => {
+      await assertGenerationMember(tx, ctx, userId)
+      const [row] = await tx.update(openConnections).set({ generationUserId: userId }).where(and(
+        manageableConnection(id, ctx.enterpriseId), isNull(openConnections.generationUserId))).returning({ id: openConnections.id })
+      if (!row) throw new StoreGrantError("已有绑定或连接不可用，交接请新建连接")
+      return { ok: true as const }
+    })
+  } catch (e) {
+    if (e instanceof StoreGrantError) return { ok: false as const, error: e.message }
+    throw e
+  }
+}
+
 export async function createOpenConnection(input: unknown) {
   const ctx = await adminContext()
   const parsed = grantSchema.safeParse(input)
@@ -99,6 +131,11 @@ export async function createOpenConnection(input: unknown) {
   try {
     const id = await db.transaction(async tx => {
       const { storeGrants, appGrants, ...connection } = parsed.data
+      const kinds = connection.generationKinds ?? []
+      if (kinds.some(kind => !ctx.generation.includes(kind)) || (kinds.length && !connection.generationUserId)) {
+        throw new StoreGrantError("生成授权需要绑定本企业成员及相应模块权限")
+      }
+      if (connection.generationUserId) await assertGenerationMember(tx, ctx, connection.generationUserId)
       const [row] = await tx.insert(openConnections).values({
         ...connection, keyHash: keyDigest(key), encryptedKey: encrypt(key),
         enterpriseId: ctx.enterpriseId, createdBy: ctx.userId,
@@ -193,6 +230,7 @@ export async function updateOpenGrantMatrix(input: unknown) {
   const ctx = await adminContext()
   const parsed = grantChangesSchema.safeParse(input)
   if (!parsed.success) return { ok: false as const, error: "授权项无效或重复" }
+  const media = parsed.data.filter(change => change.kind === "generation")
   const inventory = parsed.data.filter(change => change.kind === "stock")
   const temu = parsed.data.filter(change => change.kind === "temu")
   const apps = parsed.data.filter(change => change.kind === "temu-app")
@@ -204,11 +242,25 @@ export async function updateOpenGrantMatrix(input: unknown) {
   try {
     await db.transaction(async tx => {
       const ids = [...new Set(parsed.data.map(change => change.connectionId))]
-      const connections = await tx.select({ id: openConnections.id, scopes: openConnections.scopes }).from(openConnections)
+      const connections = await tx.select({ id: openConnections.id, scopes: openConnections.scopes, member: openConnections.generationUserId,
+        kinds: openConnections.generationKinds }).from(openConnections)
         .where(and(eq(openConnections.enterpriseId, enterpriseId), inArray(openConnections.id, ids),
           isNull(openConnections.revokedAt), isNull(openConnections.deletedAt)))
         .orderBy(asc(openConnections.id)).for("update")
       if (connections.length !== ids.length) throw new StoreGrantError("有连接已撤销或不可用，请刷新后重试")
+      for (const row of connections) {
+        const edits = media.filter(change => change.connectionId === row.id)
+        if (!edits.length) continue
+        const kinds = new Set(row.kinds)
+        for (const change of edits) {
+          if (change.granted) {
+            if (!row.member || !ctx.generation.includes(change.media)) throw new StoreGrantError("请先绑定成员并确认授权权限")
+            await assertGenerationMember(tx, ctx, row.member)
+            kinds.add(change.media)
+          } else kinds.delete(change.media)
+        }
+        await tx.update(openConnections).set({ generationKinds: [...kinds] }).where(manageableConnection(row.id, enterpriseId))
+      }
       await assertStoreGrantChanges(tx, enterpriseId, temu, ctx.temuActions)
 
       // Apply cell changes to the locked current values so concurrent edits to other cells survive.
@@ -248,6 +300,8 @@ export async function listOpenConnections() {
   const ctx = await adminContext()
   const { enterpriseId } = ctx
   const connections = db.select({ id: openConnections.id, name: openConnections.name, scopes: openConnections.scopes,
+    generationUserId: openConnections.generationUserId, generationKinds: openConnections.generationKinds,
+    generationMemberName: sql<string | null>`(select coalesce(u.name,u.username) from "user" u where u.id = ${openConnections.generationUserId} and u.enterprise_id = ${openConnections.enterpriseId})`,
     createdAt: openConnections.createdAt, disabledAt: openConnections.disabledAt, revokedAt: openConnections.revokedAt,
     canRevealKey: sql<boolean>`${openConnections.encryptedKey} is not null`, canManageKey: coversKeyGrants(ctx) })
     .from(openConnections).where(and(eq(openConnections.enterpriseId, enterpriseId), isNull(openConnections.deletedAt)))
@@ -305,7 +359,16 @@ export async function listOpenTemuAppOptions() {
     .where(and(eq(temuApps.enterpriseId, ctx.enterpriseId), ctx.temuActions.length ? undefined
       : or(inArray(temuApps.id, grantedApps), inArray(temuApps.id, legacyApps))))
     .groupBy(temuApps.id).orderBy(asc(temuApps.sortOrder), asc(temuApps.createdAt), asc(temuApps.id))
-  return { apps, actions: ctx.temuActions }
+  const rows = ctx.generation.length ? await db.select({
+    id: users.id, name: users.name, username: users.username, pages: permissionGroups.allowedPages,
+  }).from(users).leftJoin(permissionGroups, and(eq(permissionGroups.id, users.groupId), eq(permissionGroups.enterpriseId, ctx.enterpriseId)))
+    .where(and(eq(users.enterpriseId, ctx.enterpriseId), eq(users.status, "active"), eq(users.isSuperAdmin, false)))
+    .orderBy(asc(users.username)) : []
+  const members = rows.map(({ pages, ...member }) => {
+    const access = computeAccessibleModules(false, ctx.enterpriseModules, pages ?? [])
+    return { ...member, assets: access.includes("assets"), video: access.includes("video") }
+  })
+  return { apps, actions: ctx.temuActions, generation: ctx.generation, members }
 }
 
 export async function listOpenStoreOptions() {

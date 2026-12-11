@@ -1,4 +1,5 @@
-import { and, asc, desc, eq, gte, inArray, sql, type SQLWrapper } from "drizzle-orm"
+import { and, asc, desc, eq, gte, inArray, notExists, or, sql, type SQLWrapper } from "drizzle-orm"
+import { alias } from "drizzle-orm/pg-core"
 import { createHash } from "node:crypto"
 import { db } from "@/db/client"
 import {
@@ -7,6 +8,8 @@ import {
   inventorySettings,
   inventoryStocks,
   temuSalesOverviews,
+  temuSkuMaps,
+  temuProducts,
   temuStores,
 } from "@/db/schema"
 import { requireEnterpriseContext, type UserContext } from "@/lib/auth/session"
@@ -359,7 +362,8 @@ export async function lockStockBalance(tx: InventoryTx, scope: Pick<MovementInpu
  * 统一变动入口。items 内多条变动同事务原子提交（调拨=两条、批量=多条）。
  * 任一条不足整批回滚（InsufficientStockError）。
  */
-export async function applyMovements(tx: InventoryTx, items: MovementInput[]): Promise<void> {
+export async function applyMovements(tx: InventoryTx, items: MovementInput[]): Promise<string[]> {
+  const movementIds: string[] = []
   for (const m of items) {
     if (!Number.isInteger(m.qtyChange) || m.qtyChange === 0) {
       throw new Error(`变动数量必须为非零整数：${m.productId}`)
@@ -379,7 +383,7 @@ export async function applyMovements(tx: InventoryTx, items: MovementInput[]): P
     await tx.update(inventoryStocks).set({ qty: after, updatedAt: new Date() })
       .where(and(eq(inventoryStocks.id, row.id), eq(inventoryStocks.enterpriseId, m.enterpriseId)))
 
-    await tx.insert(inventoryMovements).values({
+    const [movement] = await tx.insert(inventoryMovements).values({
       enterpriseId: m.enterpriseId,
       productId: m.productId,
       warehouseId: m.warehouseId,
@@ -392,8 +396,10 @@ export async function applyMovements(tx: InventoryTx, items: MovementInput[]): P
       refId: m.refId ?? null,
       reason: m.reason ?? null,
       createdBy: m.createdBy ?? null,
-    })
+    }).returning({ id: inventoryMovements.id })
+    movementIds.push(movement!.id)
   }
+  return movementIds
 }
 
 /** 汇总单仓当前量（只读，无锁；阻断预检/展示用，权威校验仍在事务内 applyMovements） */
@@ -474,40 +480,61 @@ export function shipmentConfirmed(order: {
 
 /** 工厂直发适用于整张物理单。其他真实店铺更新的终态快照也能否决旧记录。 */
 export function shipmentAllowsStockDeduction(enterpriseId: string) {
-  return sql`not exists (
-    select 1 from temu_store s join temu_ship_order mirror on mirror.store_id = s.id
-    where s.enterprise_id = ${enterpriseId} and s.is_demo = false
-      and mirror.delivery_order_sn = ${temuShipOrders.deliveryOrderSn}
-      and (mirror.factory_direct is true or
-        (mirror.status in (4, 5) and mirror.captured_at >= ${temuShipOrders.capturedAt}))
-  )`
+  const mirror = alias(temuShipOrders, "deduction_mirror")
+  // A nested select keeps the outer order columns qualified in projections as well as WHERE.
+  return notExists(db.select({ id: mirror.id }).from(mirror)
+    .innerJoin(temuStores, eq(temuStores.id, mirror.storeId))
+    .where(and(eq(temuStores.enterpriseId, enterpriseId), eq(temuStores.isDemo, false),
+      eq(mirror.deliveryOrderSn, temuShipOrders.deliveryOrderSn),
+      or(eq(mirror.factoryDirect, true), and(inArray(mirror.status, [4, 5]), gte(mirror.capturedAt, temuShipOrders.capturedAt))))))
 }
 
 /** 读发货单行并按归一化货号聚合数量（skcExtCode × deliverSkcNum；未建档/无货号行跳过） */
-async function loadShipmentItems(
+export async function loadShipmentItems(
   storeId: string,
   deliveryOrderSns: string[],
   reader: Pick<InventoryTx, "select"> = db,
+  resolveSkus = false,
 ): Promise<ShipmentStockItem[]> {
   const rows = await reader
     .select({
       sn: temuShipOrders.deliveryOrderSn,
       extCode: temuShipOrders.skcExtCode,
       qty: temuShipOrders.deliverSkcNum,
+      ...(resolveSkus ? { raw: temuShipOrders.raw } : {}),
     })
     .from(temuShipOrders)
     .where(
       and(eq(temuShipOrders.storeId, storeId), inArray(temuShipOrders.deliveryOrderSn, deliveryOrderSns)),
     )
-  // 同单内 B049/B49 等同归一码归并到一条（qty 累加），展示串取首见原串
+  // Repairing a known shipment can use its SKU lines. Only resolve them through this store's catalog.
+  const details = new Map<string, Array<{ skuId: string; qty: number }>>()
+  if (resolveSkus) {
+    for (const row of rows) {
+      const lines = row.raw?.packageDetailList
+      if (Array.isArray(lines) && lines.length) {
+        details.set(row.sn, lines.map(line => ({ skuId: String(line?.productSkuId ?? ""), qty: Number(line?.skuNum) })))
+      }
+    }
+  }
+  const skuIds = [...new Set([...details.values()].flat().map(line => line.skuId))]
+  const mapped = skuIds.length ? await reader.select({ id: temuSkuMaps.skuId, code: temuProducts.productSn })
+    .from(temuSkuMaps).innerJoin(temuProducts, and(eq(temuProducts.storeId, storeId), eq(temuProducts.productSkcId, temuSkuMaps.skcId)))
+    .where(and(eq(temuSkuMaps.storeId, storeId), inArray(temuSkuMaps.skuId, skuIds))) : []
+  const codes = new Map(mapped.map(r => [r.id, r.code]))
   const merged = new Map<string, ShipmentStockItem>()
-  for (const r of rows) {
-    if (!r.extCode || (r.qty ?? 0) <= 0) continue
-    const snKey = normalizeSn(r.extCode)
-    const mk = `${r.sn}|${snKey}`
-    const cur = merged.get(mk)
-    if (cur) cur.qty += r.qty!
-    else merged.set(mk, { snKey, productCode: r.extCode, deliveryOrderSn: r.sn, qty: r.qty! })
+  for (const row of rows) {
+    const detail = details.get(row.sn)
+    const lines = detail ? detail.map(line => ({ code: codes.get(line.skuId), qty: line.qty })) : [{ code: row.extCode, qty: row.qty }]
+    if (!lines.every(line => line.code && Number.isSafeInteger(line.qty) && line.qty! > 0)) continue
+    if (detail && row.qty != null && detail.reduce((sum, line) => sum + line.qty, 0) !== row.qty) continue
+    for (const { code, qty } of lines) {
+      const snKey = normalizeSn(code!)
+      const key = row.sn + "|" + snKey
+      const item = merged.get(key)
+      if (item) item.qty += qty!
+      else merged.set(key, { snKey, productCode: code!, deliveryOrderSn: row.sn, qty: qty! })
+    }
   }
   return [...merged.values()]
 }
@@ -580,6 +607,7 @@ export async function assertShipmentStockAggregated(
   enterpriseId: string,
   orders: Array<{ storeId: string; sns: string[] }>,
   warehouseId: string,
+  resolveSkus = false,
 ): Promise<
   { ok: true } | { ok: false; shortages: Array<{ productCode: string; needed: number; available: number }> }
 > {
@@ -588,7 +616,7 @@ export async function assertShipmentStockAggregated(
   const settled = await lockShipmentDeductions(tx, enterpriseId, orders.flatMap((o) => o.sns))
   const needByCode = new Map<string, number>()
   for (const { storeId, sns } of orders) {
-    const items = await loadShipmentItems(storeId, sns, tx)
+    const items = await loadShipmentItems(storeId, sns, tx, resolveSkus)
     for (const item of items) {
       if (settled.has(item.deliveryOrderSn)) continue
       if (!productMap.has(item.snKey)) continue // 未建档货号跳过
@@ -596,8 +624,9 @@ export async function assertShipmentStockAggregated(
     }
   }
   const shortages: Array<{ productCode: string; needed: number; available: number }> = []
-  for (const [snKey, needed] of needByCode) {
-    const product = productMap.get(snKey)!
+  const requirements = [...needByCode].map(([key, needed]) => ({ product: productMap.get(key)!, needed }))
+  // Bulk warehouse adjustments also acquire balance locks in product ID order.
+  for (const { product, needed } of requirements.sort((a, b) => a.product.id.localeCompare(b.product.id))) {
     const available = await getStockQtyForUpdate(tx, product.id, warehouseId)
     if (available < needed) shortages.push({ productCode: product.code, needed, available })
   }
@@ -629,7 +658,7 @@ export async function getDeductedShipmentSns(
 }
 
 /** 预检和扣减按同一顺序锁定物理单号，在锁内取得已扣流水。 */
-async function lockShipmentDeductions(tx: InventoryTx, enterpriseId: string, sns: string[]) {
+export async function lockShipmentDeductions(tx: InventoryTx, enterpriseId: string, sns: string[]) {
   const sorted = [...new Set(sns)].sort()
   for (const sn of sorted) {
     await tx.execute(sql`select pg_advisory_xact_lock(${shipDeductLockKey(enterpriseId, sn)}::bigint)`)
@@ -665,9 +694,11 @@ export async function deductShipmentInventory(
   /** 流水备注（默认「TEMU 装箱发货扣减」；后台发货人工核对同步用不同文案） */
   reason = "TEMU 装箱发货扣减",
   trackedSns: string[] = [],
+  database: Pick<InventoryTx, "transaction"> = db,
+  resolveSkus = false,
 ): Promise<{ deducted: number; error?: string }> {
   try {
-    return await db.transaction(async (tx) => {
+    return await database.transaction(async (tx) => {
       // 单号级事务咨询锁（按单号排序取，防并发多单交叉死锁）：并发重复提交同单
       // 在此串行化，后到者等先到方提交后在下方查重看到其流水，整单跳过
       const sns = [...new Set([...deliveryOrderSns, ...trackedSns])]
@@ -687,9 +718,10 @@ export async function deductShipmentInventory(
           return { deducted: 0, error: "发货状态已变化，请刷新核对。退货、取消或工厂直发单无法扣减" }
         }
       }
-      const items = await loadShipmentItems(storeId, deliveryOrderSns, tx)
+      const items = await loadShipmentItems(storeId, deliveryOrderSns, tx, resolveSkus)
       const productMap = await loadProductMapBySnKey(enterpriseId, tx)
-      const todo = items.filter((i) => !deductedSns.has(i.deliveryOrderSn) && productMap.has(i.snKey))
+      const unmapped = new Set(resolveSkus ? items.filter(item => !productMap.has(item.snKey)).map(item => item.deliveryOrderSn) : [])
+      const todo = items.filter((i) => !deductedSns.has(i.deliveryOrderSn) && !unmapped.has(i.deliveryOrderSn) && productMap.has(i.snKey))
 
       // 需求量按 (货号×单号) 逐单扣：每单调用一次（流水 refId=单号）；
       // 同货号多单顺序扣减，第二单不足时 InsufficientStockError 上抛

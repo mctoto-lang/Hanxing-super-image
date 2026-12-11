@@ -6,6 +6,7 @@ import { MarketingPageLayout } from "@/components/marketing/marketing-page-layou
 import { CodeSamples, type CodeSample } from "@/components/open-platform/code-samples"
 import { HttpMethodLabel, ToolDirectory } from "@/components/open-platform/tool-directory"
 import { actionNames, connectionLimit, isOpenAction, openActions, platformPaths, stdioClientConfig, type OpenAction } from "@/lib/open-platform/catalog"
+import { generationTools, generationToolNames, isGenerationTool, type GenerationTool } from "@/lib/open-platform/generation-catalog"
 import { directoryHref, readDirectoryFilters, type DirectoryEntry } from "@/lib/open-platform/docs-directory"
 import { documentedFields, errorDescriptions, exampleInputs, exampleResponse, openApiVersion } from "@/lib/open-platform/documentation"
 import { isTemuWriteAction } from "@/lib/open-platform/temu-write-catalog"
@@ -20,6 +21,10 @@ const entries: DirectoryEntry[] = [...featured, ...actionNames.filter(name => !f
   const { title, group, method, path, description } = openActions[name]
   return { name, title, group, method, path: platformPaths.rest + path, description }
 })
+for (const name of generationToolNames) {
+  const { title, description } = generationTools[name]
+  entries.push({ name, title, description, group: "成员生成", method: "MCP", path: platformPaths.mcp })
+}
 const resourceLinks = [
   { href: platformPaths.agent, label: "Agent 指南", description: "为 Agent 配置 MCP 连接和企业授权。", Icon: FileText },
   { href: platformPaths.schema, label: "OpenAPI JSON", description: "查看 HTTP 接口的参数和回执结构。", Icon: Braces },
@@ -51,8 +56,10 @@ function fieldType(schema: z.core.JSONSchema.JSONSchema) {
   return "见 OpenAPI"
 }
 
-function ActionArticle({ name, backHref }: { name: OpenAction; backHref: string }) {
-  const action = openActions[name]
+function ActionArticle({ name, backHref }: { name: OpenAction | GenerationTool; backHref: string }) {
+  const media = isGenerationTool(name)
+  const action = media ? { ...generationTools[name], group: "成员生成", method: "MCP" as const, path: platformPaths.mcp,
+    permission: name === "generation_submit_image" ? "generation.image" : name === "generation_submit_video" ? "generation.video" : "图片或视频生成权限" } : openActions[name]
   const input = z.toJSONSchema(action.input)
   const fields = Object.entries(input.properties ?? {})
   const resultFields = documentedFields(z.toJSONSchema(action.output))
@@ -73,12 +80,12 @@ function ActionArticle({ name, backHref }: { name: OpenAction; backHref: string 
     </div>
     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg bg-muted/50 px-3 py-2.5">
       <HttpMethodLabel method={action.method} />
-      <code className="text-sm [overflow-wrap:anywhere]">{platformPaths.rest}{action.path}</code>
+      <code className="text-sm [overflow-wrap:anywhere]">{media ? "" : platformPaths.rest}{action.path}</code>
     </div>
     <div className="grid min-w-0 gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(18rem,1fr)] lg:gap-9">
       <article className="min-w-0 space-y-4">
         <dl className="divide-y border-y text-sm">
-          {[["MCP 工具", name], ["所需权限", action.permission ?? "有效企业密钥"]].map(([label, value]) =>
+          {[["MCP 工具", name], ["所需权限", name === "temu_reconcile_shipment_inventory" ? "inventory.outbound + " + action.permission : action.permission ?? "有效企业密钥"]].map(([label, value]) =>
             <div key={label} className="grid grid-cols-[5rem_minmax(0,1fr)] gap-2 py-3">
               <dt className="text-muted-foreground">{label}</dt>
               <dd className="font-mono text-xs leading-5 [overflow-wrap:anywhere]">{value}</dd>
@@ -107,7 +114,7 @@ function ActionArticle({ name, backHref }: { name: OpenAction; backHref: string 
             </div>)}</dl>
         </details>
       </article>
-      <CodeSamples key={name} samples={actionSamples(name)} />
+      <CodeSamples key={name} samples={media ? [{ label: "参数", filename: name, code: JSON.stringify(z.toJSONSchema(action.input, { io: "input" }), null, 2) }] : actionSamples(name)} />
     </div>
   </section>
 }
@@ -120,7 +127,7 @@ export default async function OpenDocs({ searchParams }: { searchParams: Promise
   }
   const filters = readDirectoryFilters(params)
   const tool = params.get("tool")
-  const selected = tool && isOpenAction(tool) ? tool : null
+  const selected = tool && (isOpenAction(tool) || isGenerationTool(tool)) ? tool : null
   const showGuide = tool === "start"
   const showErrors = tool === "errors"
   const directory = directoryHref(platformPaths.docs, filters)
@@ -172,9 +179,12 @@ export default async function OpenDocs({ searchParams }: { searchParams: Promise
               <ol className="list-decimal space-y-3 pl-5 text-sm leading-7">
                 <li>请企业管理员在「开放平台 → MCP 工具」创建连接，选择主仓或 TEMU 自研应用的动作权限。具备该连接全部业务权限的管理员可在「连接与密钥」查看、更新和重新启用密钥。</li>
                 <li>支持远程 MCP 的客户端配置本站的 <code>{platformPaths.mcp}</code> 地址和 Bearer 密钥。使用 stdio 时，下载连接器，交给 Node.js 22.18 或更高版本运行。</li>
+                <li>生成连接固定绑定企业成员。按「发现模型 → 上传或导入参考图 → 报价 → 提交 → 查任务」调用，图片进入该成员的资产管理，成片进入我的作品。</li>
                 <li>用 <code>tools/list</code> 发现可用工具，再用 <code>access_get_scope</code> 核对授权。管理员可凭 <code>requestId</code> 查到调用记录。</li>
                 <li>写入前生成唯一的 <code>operationId</code>。同一笔操作重试时沿用原编号和原参数，也可用该编号查询回执。</li>
-                <li>TEMU 写入登记后返回待处理。回执提供业务状态和官方编号。备货单加入发货台并创建发货单后，先在站内打印箱唛，再确认装箱发货。</li>
+                <li>运营可分别查「今日预约取货」和「今日发货统计」。仓管可凭「查询库存」查看企业库存、历史流水和分析，凭「查询生产单」查看批次明细并按单刷新物流。</li>
+                <li>发货库存补扣在主仓本地记账。连接须同时获授主仓「登记出库」及目标店铺「发货库存补扣」。回执列出各单的库存流水或跳过原因。</li>
+                <li>提交到 TEMU 的写入登记后返回待处理。回执提供业务状态和官方编号。备货单加入发货台并创建发货单后，先在站内打印箱唛，再确认装箱发货。</li>
               </ol>
               <Link className="inline-flex text-sm font-medium text-foreground underline-offset-4 hover:underline"
                 href={directoryHref(platformPaths.docs, filters, "access_get_scope")}>查看连接授权接口 <ArrowRight className="ml-1 size-4" aria-hidden="true" /></Link>

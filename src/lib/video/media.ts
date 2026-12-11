@@ -1,3 +1,5 @@
+import { getReference, referenceIdFromPath, saveWebsiteVideoReference, signedReference } from "@/server/services/open-platform/generation-references"
+import type { DbTx } from "@/server/services/credits-service"
 import { randomUUID } from "node:crypto"
 import { createReadStream, createWriteStream } from "node:fs"
 import { copyFile, mkdir, mkdtemp, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
@@ -13,6 +15,8 @@ import { env } from "@/lib/env"
 import { loadStorageConfig, type StorageConfig } from "@/lib/storage/config"
 import { checkAllowedDownloadHost } from "@/lib/storage/cos"
 import { getStorage } from "@/lib/storage"
+import { readImageResult } from "@/lib/storage/generation-result"
+import { generationResultPath } from "@/lib/storage/generation-image-path"
 import { signUploadToken, signVideoInputToken, VIDEO_INPUT_TOKEN_TTL_SEC } from "@/lib/storage/upload-token"
 import { parseMediaPath, VIDEO_COS_PREFIX, VIDEO_MEDIA_ROUTE, videoByteRange } from "./media-key"
 
@@ -93,14 +97,6 @@ async function probePortable(file: string, contentType: string, size: number): P
 
 async function probe(file: string, contentType: string): Promise<MediaMetadata> {
   const { size } = await stat(file)
-  if (contentType.startsWith("image/")) {
-    let image
-    try { image = imageSize(await readFile(file)) } catch { /* invalid image */ }
-    if (!image?.width || !image.height || image.type !== mimeExt[contentType]) {
-      throw new VideoMediaError("图片内容与声明的格式不匹配", 415)
-    }
-    return { contentType, size, width: image.width, height: image.height }
-  }
   const video = contentType === "video/mp4"
   if (video) {
     const f = await open(file, "r")
@@ -142,9 +138,6 @@ async function writeMedia(
 ) {
   const ext = mimeExt[contentType]
   if (!ext) throw new VideoMediaError("支持 JPG、PNG、WebP、MP4 和 MP3 文件", 415)
-  const cfg = await loadStorageConfig()
-  const url = `${VIDEO_MEDIA_ROUTE}${cfg.provider}/${enterpriseId}/${userId}/${kind}/${id}.${ext}`
-  const media = mediaOfOwner(url, enterpriseId, userId)
   const limit = contentType.startsWith("image/") ? VIDEO_MEDIA_LIMITS.image
     : contentType.startsWith("audio/") ? VIDEO_MEDIA_LIMITS.audio : VIDEO_MEDIA_LIMITS.video
   const temp = await mkdtemp(path.join(tmpdir(), "hanxing-video-"))
@@ -158,7 +151,18 @@ async function writeMedia(
         else callback(null, chunk)
       },
     }), createWriteStream(file))
+    if (kind === "input" && contentType.startsWith("image/")) {
+      const buffer = await readFile(file)
+      let image
+      try { image = imageSize(buffer) } catch { /* report the same format error */ }
+      if (!image?.width || !image.height || image.type !== ext) throw new VideoMediaError("图片内容与声明的格式不匹配", 415)
+      const url = await saveWebsiteVideoReference(enterpriseId, userId, buffer, contentType)
+      return { url, contentType, size: buffer.length, width: image.width, height: image.height }
+    }
     const meta = await probe(file, contentType)
+    const cfg = await loadStorageConfig()
+    const url = `${VIDEO_MEDIA_ROUTE}${cfg.provider}/${enterpriseId}/${userId}/${kind}/${id}.${ext}`
+    const media = mediaOfOwner(url, enterpriseId, userId)
     if (cfg.provider === "cos") {
       const { client, serverParams } = cosObject(cfg, media)
       await client.putObject({
@@ -190,7 +194,11 @@ export function uploadVideoInput(body: ReadableStream<Uint8Array>, contentType: 
 async function metadata(media: MediaPath): Promise<MediaMetadata> {
   try {
     if (media.backend === "local") {
-      return JSON.parse(await readFile(localFile(media) + ".json", "utf8"))
+      const file = localFile(media)
+      const [sidecar, stored] = await Promise.all([readFile(file + ".json", "utf8"), stat(file)])
+      const info: MediaMetadata = JSON.parse(sidecar)
+      if (!stored.isFile() || stored.size !== info.size) throw new VideoMediaError("素材已不存在", 404)
+      return info
     }
     const { client, serverParams } = cosObject(await loadStorageConfig(), media)
     const head = await client.headObject(serverParams)
@@ -205,11 +213,35 @@ async function metadata(media: MediaPath): Promise<MediaMetadata> {
   }
 }
 
-export function getVideoInputMetadata(raw: string, enterpriseId: string, userId: string) {
+export function getVideoInputMetadata(raw: string, enterpriseId: string, userId: string, tx?: DbTx) {
+  if (raw.startsWith("/api/open/media/reference/")) {
+    const id = referenceIdFromPath(raw)
+    if (!id) throw new VideoMediaError("参考图编号无效")
+    return getReference(id, enterpriseId, userId, undefined, tx).then(ref => ({
+      contentType: ref.contentType!, size: ref.byteSize!,
+    }) as MediaMetadata)
+  }
   return metadata(mediaOfOwner(raw, enterpriseId, userId))
 }
 
+export async function hasStoredVideoOutput(raw: string, enterpriseId: string, userId: string) {
+  const media = mediaOfOwner(raw, enterpriseId, userId)
+  if (media.kind !== "output") return false
+  try {
+    await metadata(media)
+    return true
+  } catch (e) {
+    if ((e instanceof VideoMediaError && e.status === 404) || (e as NodeJS.ErrnoException).code === "ENOENT") return false
+    throw e
+  }
+}
+
 export async function getVideoInputUrl(raw: string, enterpriseId: string, userId: string) {
+  if (raw.startsWith("/api/open/media/reference/")) {
+    const id = referenceIdFromPath(raw)
+    if (!id) throw new VideoMediaError("参考图编号无效")
+    return signedReference(await getReference(id, enterpriseId, userId))
+  }
   const media = mediaOfOwner(raw, enterpriseId, userId)
   if (media.backend === "cos") {
     const { client, params } = cosObject(await loadStorageConfig(), media)
@@ -253,8 +285,7 @@ export async function storeGeneratedVideo(
   try {
     // A worker may finish copying a video just before losing its database lease.
     const meta = await metadata(existing)
-    const intact = existing.backend !== "local" || (await stat(localFile(existing))).size === meta.size
-    if (intact && meta.durationSeconds && meta.width && meta.height) {
+    if (meta.durationSeconds && meta.width && meta.height) {
       return { mediaUrl: existingUrl, durationSeconds: meta.durationSeconds, width: meta.width, height: meta.height }
     }
   } catch (e) {
@@ -266,11 +297,16 @@ export async function storeGeneratedVideo(
   return { mediaUrl: saved.url, durationSeconds: saved.durationSeconds!, width: saved.width!, height: saved.height! }
 }
 
-/** Caller has verified this URL against the chosen enterprise asset/inventory/TEMU row. */
-export async function importVideoImage(sourceUrl: string, enterpriseId: string, userId: string) {
-  const cfg = await loadStorageConfig()
+async function videoSourceImage(sourceUrl: string, enterpriseId: string, userId: string, assetTaskId?: string) {
   const app = new URL(env.NEXT_PUBLIC_APP_URL)
   let target = new URL(sourceUrl, app)
+  if (assetTaskId && target.origin === app.origin) {
+    const index = Number(target.pathname.split("/").at(-1))
+    if (Number.isInteger(index) && target.pathname === generationResultPath(assetTaskId, index)) {
+      return readImageResult(assetTaskId, index, false, { enterpriseId, userId })
+    }
+  }
+  const cfg = await loadStorageConfig()
   if (target.origin === app.origin && target.pathname === "/api/image/proxy") {
     target = new URL(target.searchParams.get("url") || "", app)
   }
@@ -286,7 +322,17 @@ export async function importVideoImage(sourceUrl: string, enterpriseId: string, 
     const storage = await getStorage()
     link = await storage.presignGet?.(link, 600) || link
   }
-  const { response, body } = await fetchTrusted(link, cfg, hints, ["kwcdn.com", "img.cdnfe.com"])
+  return (await fetchTrusted(link, cfg, hints, ["kwcdn.com", "img.cdnfe.com"])).response
+}
+
+/** Asset selections also carry the verified task ID so a private result can be read as its owner. */
+export async function importVideoImage(sourceUrl: string, enterpriseId: string, userId: string, assetTaskId?: string) {
+  const response = await videoSourceImage(sourceUrl, enterpriseId, userId, assetTaskId)
+  const body = response.body
+  if (!response.ok || !body) {
+    await body?.cancel()
+    throw new VideoMediaError("暂时无法读取所选图片", response.ok ? 502 : response.status)
+  }
   const type = response.headers.get("content-type")?.split(";")[0]?.toLowerCase() || ""
   if (!["image/png", "image/webp", "image/jpeg"].includes(type)) {
     await body.cancel()

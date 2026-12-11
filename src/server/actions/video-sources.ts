@@ -109,6 +109,6 @@ export async function selectVideoSourceAction(source: Source, id: string, index:
   const item = rows.find((r) => r.index === index && r.id === id)
   if (!item) throw new Error("找不到可用素材")
   if (!item.image) return { name: item.name, url: null }
-  const media = await importVideoImage(item.image, enterpriseId, ctx.user.id)
+  const media = await importVideoImage(item.image, enterpriseId, ctx.user.id, source === "asset" ? id : undefined)
   return { name: item.name, url: media.url }
 }

@@ -449,7 +449,7 @@ describe("企业开放平台", () => {
       expect((await receiptOf(inbound.operationId)).status).toBe(403)
       expect((await (await receiptOf(tooMany.operationId)).json()).data.state).toBe("rejected")
       expect((await mcp(writer.key, "tools/list")).payload.result.tools.map((x: {name: string}) => x.name).sort())
-        .toEqual(["access_get_scope", "inventory_outbound", "operations_get_receipt"])
+        .toEqual(["access_get_scope", "inventory_batch_outbound", "inventory_outbound", "operations_get_receipt"])
     } finally {
       session.id = owner
       await redis.del("hanxing:open:" + writer.id + ":rate")
@@ -619,14 +619,29 @@ describe("企业开放平台", () => {
       if (body.access_token !== token) throw Error("测试仅接受本例虚构凭证")
       requests.push(body)
       const page = Number(body.pageNo ?? 1)
+      const exceptionList = Array.isArray(body.purchaseNo) && body.purchaseNo.includes("EXCEPTIONS")
+      const qcDetail = (result: number, time?: number, qcType = 1) => ({ qcType, qcDetail: { qcResult: result, qcEndTime: time } })
+      if (body.type === "bg.goods.qualityinspectiondetail.get" && body.qcBillId === 84) {
+        return Response.json({ success: false, errorCode: 4000000, errorMsg: "fixture unavailable" })
+      }
+      const expandedReturn = body.returnSupplierPackageNo === "PKG-TEST" ||
+        [body.expressDeLiverySns, body.returnSupplierPackageNos].some(v => Array.isArray(v) && (v.includes("TRACK-TEST") || v.includes("PKG-TEST")))
       const replies: Record<string, unknown> = {
         "bg.purchaseorderv2.get": Array.isArray(body.statusList) && body.statusList.includes(2) ? { subOrderForSupplierList: [purchaseRows[0]] }
           : Array.isArray(body.statusList) && body.statusList.includes(4) ? { total: 51, subOrderForSupplierList: page === 1 ? [] : [purchaseRows[200]] }
           : { total: 201, subOrderForSupplierList: purchaseRows.slice((page - 1) * 50, page * 50) },
-        "bg.goods.qualityinspection.get": { total: 1, skuList: [{ qcBillId: 8, productSkcId: "111", productSkuId: "222", spuId: "333", spec: "蓝色" }] },
-        "bg.goods.qualityinspectiondetail.get": { historyVOS: [{ qcBillNo: "QC-1", qcDetail: { flawDTOList: [{ flawDesc: "色差", attachments: ["https://example.invalid/qc.jpg"] }] } }] },
-        "bg.refund.returnpackage.get": { total: 1, openReturnPackageDTOS: [{ returnSupplierPackageNo: "PKG-1", expressDeLiverySn: "TRACK-1", returnSupplierReasonDesc: "质量问题" }] },
-        "bg.refund.returnpackagedetail.get": { returnPackageInfos: [{ productSkcId: "111", mainSaleSpec: "蓝色" }] },
+        "bg.goods.qualityinspection.get": exceptionList ? { total: 21, skuList: [81,81,82,83,84,null].map((qcBillId, i) =>
+          ({ qcBillId, productSkuId: String(801 + i), productSkcId: "111", purchaseNo: "EXCEPTIONS" })) } : { total: 1, skuList: [{ qcBillId: 8, productSkcId: "111", productSkuId: "222", spuId: "333", spec: "蓝色" }] },
+        "bg.goods.qualityinspectiondetail.get": body.qcBillId === 81 ? { historyVOS: [qcDetail(2, 1000)] } :
+          body.qcBillId === 82 ? { historyVOS: [qcDetail(1,2000,3),qcDetail(2,1000)] } :
+          body.qcBillId === 83 ? { historyVOS: [qcDetail(1,1000),qcDetail(2,1000)] } : { historyVOS: [{ qcBillNo: "QC-1", qcDetail: { flawDTOList: [{ flawDesc: "色差", attachments: ["https://example.invalid/qc.jpg"] }] } }] },
+        "bg.refund.returnpackage.get": expandedReturn ? { total: 2, openReturnPackageDTOS: [
+          { returnSupplierPackageNo: "PKG-TEST", expressDeLiverySn: "TRACK-TEST", purchaseSubOrderSn: "PURCHASE-TEST", returnSupplierQuantity: 5 },
+          { returnSupplierPackageNo: "PKG-OTHER", expressDeLiverySn: "TRACK-OTHER" },
+        ] } : { total: 1, openReturnPackageDTOS: [{ returnSupplierPackageNo: "PKG-1", expressDeLiverySn: "TRACK-1", returnSupplierReasonDesc: "质量问题" }] },
+        "bg.refund.returnpackagedetail.get": expandedReturn ? { returnPackageInfos: [
+          { productSkcId: "111", mainSaleSpec: "S", returnSupplierQuantity: 3 }, { productSkcId: "111", mainSaleSpec: "M", returnSupplierQuantity: 2 },
+        ] } : { returnPackageInfos: [{ productSkcId: "111", mainSaleSpec: "蓝色" }] },
         "bg.refund.returnpackagelist.get": Array.isArray(body.returnSupplierPackageNos) && body.returnSupplierPackageNos.includes("MULTI")
           ? { total: 21, packageDetailDTOList: page === 1 ? Array.from({ length: 20 }, () => ({ productSkuId: "444" })) : [{ productSkuId: "222", productSpuId: "333" }] }
           : { total: 1, packageDetailDTOList: [{ productSkuId: "222", productSpuId: "333", packageSn: "PKG-1" }] },
@@ -672,6 +687,18 @@ describe("企业开放平台", () => {
         expect(requests.findLast(x => x.type === "bg.refund.returnpackage.get")).toMatchObject({ outboundTimeStart: start,
           outboundTimeEnd: Date.parse(ret.dateRange.endAt), expressDeLiverySns: ["TRACK-1"] })
       }
+      const beforeDetails = requests.length
+      const anomalies = await query("inspections", "view=exceptions&purchaseNo=EXCEPTIONS")
+      expect(anomalies.nextPage).toBe(2)
+      expect(anomalies.items.map((row: { verification: { status: string } }) => row.verification.status))
+        .toEqual(["failed","failed","passed","pending_verification","pending_verification","pending_verification"])
+      expect(anomalies.items[0]).toMatchObject({ skuQcResult: null, verification: { level: "bill", evidenceAt: 1000 } })
+      expect(requests.slice(beforeDetails).filter(call => call.type === "bg.goods.qualityinspectiondetail.get" && call.qcBillId === 81)).toHaveLength(1)
+      for (const search of ["expressDeliverySn=TRACK-TEST","returnSupplierPackageNo=PKG-TEST"]) {
+        expect(await query("returns", "expand=products&" + search)).toMatchObject({ items: [{ returnSupplierPackageNo: "PKG-TEST", purchaseSubOrderSn: "PURCHASE-TEST",
+          products: [{ mainSaleSpec: "S", returnSupplierQuantity: 3 },{ mainSaleSpec: "M", returnSupplierQuantity: 2 }] }] })
+      }
+      expect(requests.some(call => call.type === "bg.refund.returnpackagedetail.get" && call.returnSupplierPackageNo === "PKG-OTHER")).toBe(false)
       expect(await query("inspections", "qcBillId=8")).toMatchObject({ detail: { qcBillId: 8,
         histories: [{ flaws: [{ desc: "色差", images: ["https://example.invalid/qc.jpg"] }] }] } })
       expect(await query("returns", "view=skus&days=30&returnSupplierPackageNo=PKG-1")).toMatchObject({ view: "skus", items: [{ productSkuId: "222", productSpuId: "333" }] })

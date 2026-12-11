@@ -1,13 +1,18 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto"
-import { and, eq, isNull } from "drizzle-orm"
+import { and, asc, eq, inArray, isNull } from "drizzle-orm"
 import { ZodError } from "zod"
 import { db } from "@/db/client"
-import { enterprises, openCalls, openConnections, type ModuleName } from "@/db/schema"
+import { enterprises, openCalls, openConnections, temuApps, temuStores, type ModuleName } from "@/db/schema"
 import { redis } from "@/lib/redis"
-import { connectionLimit, inventoryScopeOptions, receiptScope, stockReadScope } from "@/lib/open-platform/catalog"
+import { connectionLimit, inventoryScopeOptions, receiptScope } from "@/lib/open-platform/catalog"
 import { enabledTemuActions, temuActions, type StoreAccess } from "@/lib/open-platform/temu-catalog"
+import { reconcileAction } from "@/lib/open-platform/shipment-reconciliation"
 import { isTemuWriteAction } from "@/lib/open-platform/temu-write-catalog"
-import { authorizedStores } from "./store-grants"
+import type { DbTx } from "../credits-service"
+import { authorizedStores, temuStoreGrantRows } from "./store-grants"
+
+import { loadUserContext, type UserContext } from "@/lib/auth/user-context"
+import { generationKinds, generationModule, type GenerationKind } from "@/lib/open-platform/generation-catalog"
 
 export class OpenApiError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
@@ -20,7 +25,37 @@ export type OpenActor = {
   enterpriseId: string
   name: string
   scopes: string[]
+  generation?: { member: UserContext; kinds: GenerationKind[] }
   stores: StoreAccess[]
+}
+
+export function assertReconcileStores(actor: OpenActor, orders: { storeId: string }[]) {
+  if (!actor.scopes.includes("inventory.outbound")) throw new OpenApiError(403, "permission_denied", "主仓未授权登记出库")
+  const permitted = new Set(actor.stores.filter(store => store.actions.includes(reconcileAction)).map(store => store.id))
+  if (!orders.length || orders.some(o => !permitted.has(o.storeId))) throw new OpenApiError(403, "store_permission_denied", "目标店铺未授权发货库存补扣")
+}
+
+export async function lockReconcileAuthorization(tx: DbTx, actor: OpenActor, ids: string[]) {
+  // Grant edits serialize on the connection. Recheck before posting stock or returning a receipt.
+  const [connection] = await tx.select({ scopes: openConnections.scopes, modules: enterprises.enabledModules }).from(openConnections)
+    .innerJoin(enterprises, eq(enterprises.id, openConnections.enterpriseId))
+    .where(and(eq(openConnections.id, actor.connectionId), eq(openConnections.enterpriseId, actor.enterpriseId),
+      eq(enterprises.status, "active"), isNull(openConnections.revokedAt), isNull(openConnections.disabledAt), isNull(openConnections.deletedAt)))
+    .for("share")
+  if (!connection?.scopes.includes("inventory.outbound") || !(["open_platform","inventory","temu","temu_ship"] as const).every(m => connection.modules.includes(m))) {
+    throw new OpenApiError(403, "permission_denied", "连接或补扣所需的模块及主仓授权已失效")
+  }
+  const stores = await tx.select({ id: temuStores.id, appId: temuStores.appId }).from(temuStores)
+    .where(and(eq(temuStores.enterpriseId, actor.enterpriseId), eq(temuStores.enabled, true), eq(temuStores.isDemo, false),
+      inArray(temuStores.id, ids))).orderBy(asc(temuStores.id)).for("share")
+  if (stores.length !== ids.length) throw new OpenApiError(403, "store_permission_denied", "所选补扣店铺不可用")
+  // Application enablement and store reassignment affect inherited grants independently of connection edits.
+  const appIds = [...new Set(stores.flatMap(s => s.appId ? [s.appId] : []))]
+  if (appIds.length) await tx.select({ id: temuApps.id }).from(temuApps).where(and(eq(temuApps.enterpriseId, actor.enterpriseId),
+    inArray(temuApps.id, appIds))).orderBy(asc(temuApps.id)).for("share")
+  const grants = temuStoreGrantRows(actor.enterpriseId, actor.connectionId, [reconcileAction], undefined, tx).as("allowed_stores")
+  const granted = await tx.selectDistinct({ id: grants.id }).from(grants).where(inArray(grants.id, ids))
+  if (granted.length !== ids.length) throw new OpenApiError(403, "store_permission_denied", "目标店铺的补扣授权已失效")
 }
 
 export type OpenRequest = {
@@ -45,7 +80,7 @@ export function keyDigest(key: string) {
 export function effectiveScopes(modules: ModuleName[], scopes: string[]) {
   const effective: string[] = modules.includes("inventory")
     ? inventoryScopeOptions.filter(option => scopes.includes(option.value)).map(option => option.value) : []
-  if (effective.some(scope => scope !== stockReadScope)) effective.push(receiptScope)
+  if (effective.some(scope => ["inventory.inbound", "inventory.outbound", "inventory.stocktake"].includes(scope))) effective.push(receiptScope)
   return effective
 }
 
@@ -99,12 +134,13 @@ export async function withOpenRequest(
     const [record] = await db.select({
       connectionId: openConnections.id, enterpriseId: openConnections.enterpriseId,
       name: openConnections.name, scopes: openConnections.scopes, revokedAt: openConnections.revokedAt,
-      disabledAt: openConnections.disabledAt,
+      disabledAt: openConnections.disabledAt, generationUserId: openConnections.generationUserId,
+      generationKinds: openConnections.generationKinds,
       modules: enterprises.enabledModules, status: enterprises.status,
     }).from(openConnections).innerJoin(enterprises, eq(enterprises.id, openConnections.enterpriseId))
       .where(and(eq(openConnections.keyHash, keyDigest(token)), isNull(openConnections.deletedAt))).limit(1)
     if (!record) throw unauthorized()
-    const actor = { connectionId: record.connectionId, enterpriseId: record.enterpriseId, name: record.name,
+    const actor: OpenActor = { connectionId: record.connectionId, enterpriseId: record.enterpriseId, name: record.name,
       scopes: effectiveScopes(record.modules, record.scopes), stores: [] as StoreAccess[] }
     context = { actor, requestId, action, target: null }
     if (record.revokedAt || record.disabledAt) throw unauthorized()
@@ -113,7 +149,21 @@ export async function withOpenRequest(
     }
     const counter = await redis.eval(consumeRate, 1, `hanxing:open:${record.connectionId}:rate`)
     if (Number(counter) > connectionLimit) throw new OpenApiError(429, "rate_limited", "已达到该连接每分钟的调用额度")
+    if (transport === "mcp" && record.generationUserId && record.generationKinds.length) {
+      const member = await loadUserContext(record.generationUserId)
+      if (member?.enterprise?.id === actor.enterpriseId && !member.user.isSuperAdmin) {
+        const kinds = generationKinds.filter(kind => record.generationKinds.includes(kind) && member.canAccess(generationModule[kind]))
+        if (kinds.length) {
+          actor.generation = { member, kinds }
+          actor.scopes.push(...kinds.map(kind => "generation." + kind))
+        }
+      }
+    }
     actor.stores = await authorizedStores(actor.enterpriseId, actor.connectionId, enabledTemuActions(tab => record.modules.includes(tab)))
+    if (!actor.scopes.includes("inventory.outbound")) {
+      actor.stores = actor.stores.map(store => ({ ...store, actions: store.actions.filter(a => a !== "temu_reconcile_shipment_inventory") }))
+        .filter(store => store.actions.length > 0)
+    }
     actor.scopes.push(...new Set(actor.stores.flatMap(store => store.actions.map(name => temuActions[name].permission))))
     if (!actor.scopes.includes(receiptScope) && actor.stores.some(store => store.actions.some(isTemuWriteAction))) {
       actor.scopes.push(receiptScope)

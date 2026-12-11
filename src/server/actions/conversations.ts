@@ -1,6 +1,6 @@
 "use server"
 
-import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm"
+import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm"
 import { db } from "@/db/client"
 import {
   conversations,
@@ -299,6 +299,8 @@ export async function deleteTaskAction(taskId: string) {
         and(
           eq(generationTasks.id, taskId),
           eq(generationTasks.source, "create"),
+          // Keep paid MCP work reachable by its worker until its ledger is settled.
+          or(isNull(generationTasks.openConnectionId), inArray(generationTasks.status, ["completed", "failed"])),
           eq(generationTasks.enterpriseId, scope.enterpriseId),
           eq(generationTasks.userId, ctx.user.id),
           isNull(generationTasks.deletedAt),

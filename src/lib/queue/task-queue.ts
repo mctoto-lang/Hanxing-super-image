@@ -43,6 +43,7 @@ local function overLimit(i, maxArg)
   local max = tonumber(maxArg)
   if max == nil or max <= 0 then return false end
   local cur = tonumber(redis.call('GET', KEYS[i]) or '0')
+  if ARGV[5] then cur = cur + redis.call('ZCOUNT', KEYS[i] .. ':open', '(' .. ARGV[5], '+inf') end
   return cur >= max
 end
 if overLimit(1, ARGV[1]) then return 0 end
@@ -118,8 +119,45 @@ export async function acquireImageSlot(opts: {
     modelMaxConcurrent,
     groupMaxConcurrent ?? 0,
     ttlSec,
+    Date.now(),
   )
   return Number(res) === 1
+}
+
+// Async relay jobs keep a separately identifiable slot between polls. The ordinary
+// website slot check above includes these occupants, and a worker restart preserves them.
+export async function reserveOpenImageSlot(unit: string, opts: Parameters<typeof acquireImageSlot>[0], until: number) {
+  const keys = [entConcurrentKey(opts.enterpriseId), modelConcurrentKey(opts.modelId),
+    opts.groupId ? groupConcurrentKey(opts.groupId) : ""]
+  const result = await redis.eval(`
+    local owned = KEYS[4]
+    if redis.call('EXISTS', owned) == 1 then return 1 end
+    for i=1,3 do
+      if tonumber(ARGV[i]) > 0 then
+        local slots = KEYS[i] .. ':open'
+        redis.call('ZREMRANGEBYSCORE', slots, '-inf', ARGV[4])
+        local count = tonumber(redis.call('GET', KEYS[i]) or '0') + redis.call('ZCARD', slots)
+        if count >= tonumber(ARGV[i]) then return 0 end
+      end
+    end
+    for i=1,3 do
+      if tonumber(ARGV[i]) > 0 then
+        local slots = KEYS[i] .. ':open'
+        redis.call('ZADD', slots, ARGV[5], ARGV[6])
+        redis.call('EXPIRE', slots, 7500)
+        redis.call('SADD', owned, slots)
+      end
+    end
+    redis.call('PEXPIREAT', owned, ARGV[5])
+    return 1`, 4, ...keys, "hanxing:open-image-slot:" + unit,
+    opts.enterpriseMaxConcurrent, opts.modelMaxConcurrent, opts.groupId ? opts.groupMaxConcurrent ?? 0 : 0, Date.now(), until, unit)
+  return Number(result) === 1
+}
+
+export async function releaseOpenImageSlot(unit: string) {
+  await redis.eval(`
+    for _,slots in ipairs(redis.call('SMEMBERS', KEYS[1])) do redis.call('ZREM', slots, ARGV[1]) end
+    return redis.call('DEL', KEYS[1])`, 1, "hanxing:open-image-slot:" + unit, unit)
 }
 
 /** 释放图片槽位（受限维度的计数器各 -1，幂等防负） */

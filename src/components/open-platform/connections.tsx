@@ -12,9 +12,10 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { cn } from "@/lib/utils"
+import { generationLabels, type GenerationKind } from "@/lib/open-platform/generation-catalog"
 import { inventoryScopeOptions, platformPaths, stdioClientConfig } from "@/lib/open-platform/catalog"
 import {
-  createOpenConnection, deleteOpenConnection, revealOpenConnectionKey, rotateOpenConnectionKey,
+  bindOpenGenerationMember, createOpenConnection, deleteOpenConnection, revealOpenConnectionKey, rotateOpenConnectionKey,
   setOpenConnectionEnabled, type listOpenConnections, type listOpenTemuAppOptions,
 } from "@/server/actions/open-platform"
 import { temuActions, type TemuAppGrant } from "@/lib/open-platform/temu-catalog"
@@ -43,10 +44,41 @@ function ConnectionConfig({ endpoint }: { endpoint: string }) {
   </div>
 }
 
+function MemberWorksAccess({ member }: { member?: AppOptions["members"][number] }) {
+  if (!member) return null
+  return <p className="text-xs text-muted-foreground">
+    {member.assets ? "可查看资产管理" : "无资产管理权限"} · {member.video ? "可查看我的作品" : "无视频作品权限"}
+  </p>
+}
+
+function MemberSelect({ options, value, onChange }: { options: AppOptions; value: string; onChange: (id: string) => void }) {
+  const members = options.members.map(m => ({ value: m.id, label: m.name ? m.name + "（" + m.username + "）" : m.username }))
+  return <div className="space-y-1"><Select items={members} value={value || null} onValueChange={id => onChange(id ?? "")}>
+    <SelectTrigger aria-label="生成归属成员" className="w-full"><SelectValue placeholder="选择归属成员" /></SelectTrigger>
+    <SelectContent>{members.map(m => <SelectItem key={m.value} value={m.value}>{m.label}</SelectItem>)}</SelectContent>
+  </Select><MemberWorksAccess member={options.members.find(m => m.id === value)} /></div>
+}
+
+function BindMember({ id, options }: { id: string; options: AppOptions }) {
+  const [member, setMember] = useState("")
+  const [pending, start] = useTransition()
+  const router = useRouter()
+  return <div className="grid gap-2"><MemberSelect options={options} value={member} onChange={setMember} />
+    <Button size="sm" variant="outline" disabled={!member || pending} onClick={() => start(async () => {
+      try {
+        const result = await bindOpenGenerationMember(id, member)
+        if (result.ok) { toast.success("成员已固定绑定，请在授权管理中选择生成权限"); router.refresh() }
+        else toast.error(result.error)
+      } catch { toast.error("绑定失败，请刷新后核对") }
+    })}>固定绑定成员</Button></div>
+}
+
 export function CreateOpenConnection({ canGrantStock, options, empty }: { canGrantStock: boolean; options: AppOptions; empty: boolean }) {
   const router = useRouter()
   const [open, setOpen] = useState(false)
   const [name, setName] = useState("")
+  const [memberId, setMemberId] = useState("")
+  const [kinds, setKinds] = useState<GenerationKind[]>([])
   const [scopes, setScopes] = useState<string[]>([])
   const [grants, setGrants] = useState<TemuAppGrant[]>([])
   const [selectedApp, setSelectedApp] = useState("")
@@ -59,6 +91,8 @@ export function CreateOpenConnection({ canGrantStock, options, empty }: { canGra
 
   function show() {
     setName("")
+    setMemberId("")
+    setKinds([])
     setScopes([])
     setGrants([])
     setSelectedApp("")
@@ -79,7 +113,7 @@ export function CreateOpenConnection({ canGrantStock, options, empty }: { canGra
     setIssue("")
     start(async () => {
       try {
-        const result = await createOpenConnection({ name, scopes, appGrants: grants })
+        const result = await createOpenConnection({ name, scopes, appGrants: grants, generationKinds: kinds, generationUserId: memberId || undefined })
         if (!result.ok) { setIssue(result.error); return }
         setSecret(result.key)
       } catch {
@@ -92,7 +126,7 @@ export function CreateOpenConnection({ canGrantStock, options, empty }: { canGra
     {empty ? <div className="col-span-full flex flex-col items-center gap-3 rounded-xl border border-dashed bg-muted/20 px-5 py-10 text-center">
       <KeyRound className="size-6 text-muted-foreground" aria-hidden="true" />
       <h3 className="font-medium">尚未签发企业密钥</h3>
-      <p className="text-sm text-muted-foreground">签发密钥时可选择主仓或 TEMU 自研应用的权限。</p>
+      <p className="text-sm text-muted-foreground">签发密钥时可配置成员生成、主仓或 TEMU 自研应用权限。</p>
       <Button onClick={show}><Plus />创建首个连接</Button>
     </div> : <Button type="button" variant="outline" size="sm" onClick={show} className="min-h-10 sm:min-h-8"><Plus />创建连接</Button>}
     <Dialog open={open} onOpenChange={next => { if (!next && !pending) close() }}>
@@ -112,6 +146,13 @@ export function CreateOpenConnection({ canGrantStock, options, empty }: { canGra
           <label className="grid gap-1.5 text-sm font-medium">连接名称
             <Input value={name} onChange={event => setName(event.target.value)} maxLength={80} required placeholder="例如，仓储助手" />
           </label>
+          {options.generation.length > 0 && <fieldset className="space-y-2 rounded-lg border p-3">
+            <legend className="px-1 text-sm font-medium">成员生成权限</legend>
+            <MemberSelect options={options} value={memberId} onChange={setMemberId} />
+            <p className="text-xs text-muted-foreground">成品和扣退积分归该成员。人员交接时请新建连接。</p>
+            {options.generation.map(kind => <label key={kind} className="flex min-h-8 items-center gap-2 text-sm">
+              <Checkbox disabled={!memberId} checked={kinds.includes(kind)} onCheckedChange={checked => setKinds(prev => checked ? [...prev, kind] : prev.filter(k => k !== kind))} />{generationLabels[kind]}</label>)}
+          </fieldset>}
           {canGrantStock && <fieldset className="space-y-2 rounded-lg border p-3">
             <legend className="px-1 text-sm font-medium">企业主仓 · 整仓授权</legend>
             {inventoryScopeOptions.map(option => <label key={option.value} className="flex min-h-8 items-center gap-2 text-sm">
@@ -157,7 +198,7 @@ export function CreateOpenConnection({ canGrantStock, options, empty }: { canGra
 function permissionLabel(row: Connection) {
   const names = inventoryScopeOptions.filter(option => row.scopes.includes(option.value)).map(option => option.label)
   const apps = new Set(row.appGrants.map(grant => grant.appId)).size
-  return [names.length ? "主仓 · " + names.join("、") : "", apps ? `TEMU · ${apps} 个应用` : "", row.legacyAppGrants.length ? "含旧店铺授权" : ""]
+  return [...row.generationKinds.map(k => generationLabels[k as GenerationKind]), names.length ? "主仓 · " + names.join("、") : "", apps ? `TEMU · ${apps} 个应用` : "", row.legacyAppGrants.length ? "含旧店铺授权" : ""]
     .filter(Boolean).join(" · ") || "仅查看连接授权"
 }
 
@@ -330,6 +371,9 @@ export function Connections({ rows, options, canGrantStock, focusedId }: { rows:
           <dt className="text-muted-foreground">签发日期</dt><dd>{new Date(selected.createdAt).toLocaleDateString("zh-CN", { timeZone: "Asia/Shanghai" })}</dd>
           {selected.revokedAt && <><dt className="text-muted-foreground">撤销日期</dt><dd>{new Date(selected.revokedAt).toLocaleDateString("zh-CN", { timeZone: "Asia/Shanghai" })}</dd></>}
         </dl>
+        {selected.generationUserId ? <div><p className="text-sm">生成归属成员 · {selected.generationMemberName ?? "已停用或移除的成员"}</p>
+          <MemberWorksAccess member={options.members.find(m => m.id === selected.generationUserId)} /></div>
+          : !selected.revokedAt && options.generation.length > 0 && <BindMember key={selected.id} id={selected.id} options={options} />}
         {temuPermissions.length > 0 && <details className="text-sm">
           <DisclosureSummary className="font-medium">TEMU 应用授权</DisclosureSummary>
           <dl className="mt-2 space-y-2">{temuPermissions.map(app => <div key={app.id ?? "legacy"}>

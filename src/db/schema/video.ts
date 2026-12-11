@@ -54,11 +54,13 @@ export const videoBatches = pgTable("video_batch", {
   enterpriseId: uuid("enterprise_id").notNull().references(() => enterprises.id, { onDelete: "cascade" }),
   userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   conversationId: uuid("conversation_id").references(() => videoConversations.id, { onDelete: "set null" }),
+  openConnectionId: uuid("open_connection_id"),
   clientRequestId: uuid("client_request_id").notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 }, (t) => [
   index("video_batch_conversation").on(t.conversationId),
-  uniqueIndex("video_batch_client_request").on(t.enterpriseId, t.userId, t.clientRequestId),
+  uniqueIndex("video_batch_client_request").on(t.enterpriseId, t.userId, t.clientRequestId).where(sql`${t.openConnectionId} is null`),
+  uniqueIndex("video_batch_open_request").on(t.enterpriseId, t.openConnectionId, t.clientRequestId).where(sql`${t.openConnectionId} is not null`),
 ])
 
 export const videoTasks = pgTable("video_task", {

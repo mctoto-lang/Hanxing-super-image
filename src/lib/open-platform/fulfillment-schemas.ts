@@ -72,12 +72,14 @@ export const purchaseOutput = z.object({
 const qcId = z.string().regex(/^\d{1,16}$/).refine(v => Number.isSafeInteger(Number(v))).optional()
 export const inspectionInput = z.strictObject({
   storeId, page, ...dayInputs,
+  view: z.literal("exceptions").optional().describe("异常清单，自动核实缺少结论的质检子单，保留待核实与核实结果"),
   result: z.union([z.literal(1),z.literal(2)]).optional().describe("1 合格，2 不合格，省略时查询全部质检结果"),
   purchaseNo: singleOrder("采购单号"), skuId: qcId.describe("质检 SKU 编号，精确匹配"), skcId: qcId.describe("质检 SKC 编号，精确匹配"),
   spuId: id("质检记录中的 SPU，逐页匹配"), productCode: serial("质检记录关联的商家货号，逐页匹配"),
   qcBillId: z.number().int().positive().optional().describe("从列表取得的质检子单 ID。单独与 storeId 使用，读取该单历史、疵点和证据图"),
 }).superRefine((v, ctx) => {
   checkDates(v, ctx)
+  if (v.view && v.result === 1) ctx.addIssue({code:"custom",message:"异常视图不接受合格筛选"})
   if (v.qcBillId && Object.keys(v).some(k => k !== "storeId" && k !== "qcBillId")) ctx.addIssue({code:"custom",message:"按质检子单查详情时只传 storeId 和 qcBillId"})
 })
 const qcHistory = z.object({
@@ -101,7 +103,11 @@ export const inspectionOutput = z.object({
   items: z.array(z.object({ qcBillId: numeric("质检子单 ID，可用同工具读取详情"), productSkuId: text("SKU 编号"),
     productSkcId: text("SKC 编号"), spuId: text("SPU 编号"), productSn: text("商家货号"),
     purchaseNo: text("关联采购单号"), skuName: text("商品名称"), spec: text("规格"), catName: text("品类"), thumbUrl: text("商品缩略图 URL"),
-    qcResultUpdateTime: text("质检结果更新时间原文，日期筛选以该事件为准"), skuQcResult: numeric("1 合格，2 不合格；单行未返回时为 null")
+    qcResultUpdateTime: text("质检结果更新时间原文，日期筛选以该事件为准"), skuQcResult: numeric("1 合格，2 不合格；单行未返回时为 null"),
+    verification: z.object({ status: z.string().describe("failed 不合格，passed 合格，pending_verification 待核实"), label: z.string().describe("中文结论"),
+      source: z.string().describe("list 列表，detail 详情，none 无法取得"), level: text("sku 为规格结论，bill 为整单结论"),
+      reason: z.string().describe("依据或待核实原因"), evidenceAt: numeric("核实记录时间，Unix 毫秒") }).optional().describe("异常查询的核实结果"),
+    histories: z.array(qcHistory).optional().describe("自动核实时取得的质检、稽查和更正记录，含疵点及证据图")
   })).describe("质检列表，每页 20 条；按 qcBillId 查询时读取 detail"),
   detail: z.object({ qcBillId: z.number().describe("本次查询的质检子单 ID"), histories: z.array(qcHistory).describe("该子单的质检、稽查与更正历史") })
     .optional().describe("仅按 qcBillId 查详情时返回，此时 items 为空且列表计数为 0"),
@@ -113,10 +119,10 @@ export const returnInput = z.strictObject({
   expressDeliverySn: singleOrder("包裹快递运单号"), purchaseSubOrderSn: singleOrder("备货子单号"), returnSupplierPackageNo: singleOrder("退供包裹号"),
   skuId: id("SKU 明细视图中的 SKU，逐页匹配"), spuId: id("SKU 明细视图中的 SPU，逐页匹配"),
   skcId: id("SKU 明细视图按本店映射取得的 SKC，逐页匹配"), productCode: serial("SKU 明细视图关联的商家货号，逐页匹配"),
-  expand: z.literal("products").optional().describe("传 products 并指定一个退供包裹号，随匹配的包裹返回 SKC 明细和图片"),
+  expand: z.literal("products").optional().describe("传 products 并指定包裹号、运单号或备货子单号，逐包裹展开商品"),
 }).superRefine((v, ctx) => {
   checkDates(v, ctx)
-  if (v.expand && !v.returnSupplierPackageNo) ctx.addIssue({code:"custom",message:"展开商品明细须指定退供包裹号"})
+  if (v.expand && !v.returnSupplierPackageNo && !v.expressDeliverySn && !v.purchaseSubOrderSn) ctx.addIssue({code:"custom",message:"展开商品明细须指定包裹号、运单号或备货子单号"})
   if (v.view === "skus") {
     checkTemuDayRange(v, ctx, 31)
     if (v.status || v.expressDeliverySn || v.expand) ctx.addIssue({code:"custom",message:"运单号、包裹状态及展开商品只适用于 packages 视图"})
@@ -132,6 +138,7 @@ export const returnOutput = z.object({
     expressDeliverySn: text("退供快递运单号"), returnSupplierQuantity: numeric("退供件数"), outboundTime: numeric("包裹出库时间，Unix 毫秒，筛选所用业务时间"),
     packageStatusDesc: text("包裹状态名称"), returnSupplierReasonDesc: text("退供原因分类"), reason: text("具体原因说明"),
     logisticsTypeDesc: text("物流方式"), payMethodDesc: text("运费支付方式"), returnHandOverTypeDesc: text("退供交接方式"),
+    detailError: text("展开商品未完成的原因").optional(),
     products: z.array(z.object({ productSkcId: text("SKC 编号"), thumbUrl: text("退供商品图片 URL"), mainSaleSpec: text("主要销售规格"),
       secondarySaleSpec: text("次要销售规格"), returnSupplierQuantity: numeric("该款退回件数"), productSn: text("商家货号"),
       productName: text("商品名称") })).optional().describe("传 expand=products 时返回的包裹商品明细"),

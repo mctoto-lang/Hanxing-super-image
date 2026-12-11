@@ -72,7 +72,7 @@ function modelRevision(model: Model) {
     .digest("hex")
 }
 
-async function prepareDraft(ctx: UserContext, draft: VideoDraft, model: Model) {
+async function prepareDraft(ctx: UserContext, draft: VideoDraft, model: Model, tx?: DbTx) {
   const enterprise = requireVideoAccess(ctx)
   const denied = checkVideoModelAccess(ctx, model)
   if (denied) throw new Error(denied)
@@ -110,7 +110,7 @@ async function prepareDraft(ctx: UserContext, draft: VideoDraft, model: Model) {
   if (draft.scenario === "commerce" && !input.firstFrame && !input.images?.length)
     throw new Error("请为营销视频选择商品图")
   async function verify(url: string, kind: string) {
-    const meta = await getVideoInputMetadata(url, enterprise, ctx.user.id)
+    const meta = await getVideoInputMetadata(url, enterprise, ctx.user.id, tx)
     if (!meta.contentType.startsWith(kind + "/")) throw new Error("素材类型不符")
     return meta
   }
@@ -141,20 +141,21 @@ async function prepareDraft(ctx: UserContext, draft: VideoDraft, model: Model) {
   }
 }
 
-export async function prepareVideoRows(ctx: UserContext, raw: unknown) {
+export async function prepareVideoRows(ctx: UserContext, raw: unknown, tx?: DbTx) {
   requireVideoAccess(ctx)
   const rows = draftsSchema.parse(raw)
-  const models = await db
+  const query = (tx ?? db)
     .select()
     .from(videoModels)
     .where(inArray(videoModels.id, [...new Set(rows.map((x) => x.modelId))]))
-  const byId = new Map(models.map((x) => [x.id, x]))
+  const rowsByModel = await (tx ? query.for("share") : query)
+  const byId = new Map(rowsByModel.map((x) => [x.id, x]))
   const prepared = []
   for (const [index, row] of rows.entries()) {
     try {
       const model = byId.get(row.modelId)
       if (!model) throw new Error("模型已移除")
-      prepared.push(await prepareDraft(ctx, row, model))
+      prepared.push(await prepareDraft(ctx, row, model, tx))
     } catch (e) {
       if (rows.length === 1 || !(e instanceof Error)) throw e
       throw new Error("第 " + (index + 1) + " 行：" + e.message)
@@ -176,19 +177,22 @@ export async function createVideoSubmission(
   revisions?: string[],
   conversation?: string | null,
   copies = 1,
+  open?: { tx: DbTx; connectionId: string },
 ) {
   const enterpriseId = requireVideoAccess(ctx)
   const userId = ctx.user.id
   const clientRequestId = z.uuid().parse(requestId)
+  const executor = open?.tx ?? db
   const duplicate = and(
+    open ? eq(videoBatches.openConnectionId, open.connectionId) : isNull(videoBatches.openConnectionId),
     eq(videoBatches.enterpriseId, enterpriseId),
     eq(videoBatches.userId, userId),
     eq(videoBatches.clientRequestId, clientRequestId),
   )
   const receipt = { batchId: videoBatches.id, conversationId: videoBatches.conversationId }
-  const [existing] = await db.select(receipt).from(videoBatches).where(duplicate)
+  const [existing] = await executor.select(receipt).from(videoBatches).where(duplicate)
   if (existing) return existing
-  const prepared = await prepareVideoRows(ctx, raw)
+  const prepared = await prepareVideoRows(ctx, raw, open?.tx)
   if (
     expected.length !== prepared.length ||
     (revisions && revisions.length !== prepared.length) ||
@@ -202,10 +206,10 @@ export async function createVideoSubmission(
   if (conversation !== undefined && (rows.length > MAX_VIDEO_CREATION_COUNT ||
     rows.some((row) => row.scenario === "batch" || (rows.length > 1 && row.scenario !== "create"))))
     throw new Error("视频创作会话每次可提交 1–4 个视频")
-  return db.transaction(async (tx) => {
+  async function submit(tx: DbTx) {
     const [batch] = await tx
       .insert(videoBatches)
-      .values({ enterpriseId, userId, clientRequestId })
+      .values({ enterpriseId, userId, clientRequestId, openConnectionId: open?.connectionId })
       .onConflictDoNothing()
       .returning()
     if (!batch) {
@@ -255,7 +259,8 @@ export async function createVideoSubmission(
         })
     }
     return { batchId: batch.id, conversationId }
-  })
+  }
+  return open ? submit(open.tx) : db.transaction(submit)
 }
 
 export async function createVideoBatch(

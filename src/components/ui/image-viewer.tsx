@@ -78,20 +78,20 @@ export async function downloadImageFile(
   name: string,
   opts?: { silent?: boolean },
 ): Promise<void> {
-  const ext =
-    /\.(png|jpe?g|webp|gif|psd)(?:$|[?#])/i.exec(url)?.[1]?.toLowerCase() ??
-    "png"
-  const fileName = `${name}.${ext === "jpeg" ? "jpg" : ext}`
+  const ext = /\.(png|jpe?g|webp|gif|bmp|avif|psd)(?:$|[?#])/i.exec(url)?.[1]?.toLowerCase()
+  const displayName = ext ? `${name}.${ext === "jpeg" ? "jpg" : ext}` : name
   const proxyUrl = getStorageProxyUrl(url)
-  const toastId = opts?.silent ? undefined : toast.loading(`正在下载 ${fileName}…`)
+  const toastId = opts?.silent ? undefined : toast.loading(`正在下载 ${displayName}…`)
 
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
       const blob = await fetchBlobWithProgress(proxyUrl, (pct) => {
         if (toastId != null) {
-          toast.loading(`正在下载 ${fileName}… ${pct}%`, { id: toastId })
+          toast.loading(`正在下载 ${displayName}… ${pct}%`, { id: toastId })
         }
       })
+      const format = ext ?? /^image\/(png|jpe?g|webp|gif|bmp|avif)(?:;|$)/i.exec(blob.type)?.[1]?.toLowerCase() ?? "png"
+      const fileName = `${name}.${format === "jpeg" ? "jpg" : format}`
       const objUrl = URL.createObjectURL(blob)
       const a = document.createElement("a")
       a.href = objUrl

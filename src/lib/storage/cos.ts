@@ -1,3 +1,4 @@
+import { isGenerationImagePath, isPrivateReferencePath } from "./generation-image-path"
 import COS from "cos-nodejs-sdk-v5"
 import { createHash, randomUUID } from "node:crypto"
 import type { StorageAdapter } from "./index"
@@ -20,7 +21,7 @@ import {
   DEFAULT_DOWNLOAD_HOST_SUFFIXES,
 } from "./config"
 import { parseDataImageUrl } from "./data-url"
-import { probeImageSize, type SavedImage } from "./image-dim"
+import { storedImageMetadata, type SavedImage } from "./image-dim"
 import { isPrivateVideoKey } from "@/lib/video/media-key"
 
 /**
@@ -58,7 +59,7 @@ export interface CosAdapter extends StorageAdapter {
 }
 
 /** 拼接对象 key：${前缀}${enterpriseId}/${yyyy}/${mm}/${uuid}.${ext} */
-function buildKey(prefix: string, enterpriseId: string, filename: string): string {
+export function buildKey(prefix: string, enterpriseId: string, filename: string): string {
   return `${prefix}${enterpriseId}/${datePath()}/${filename}`
 }
 
@@ -218,13 +219,14 @@ export function createCosAdapter(cfg: StorageConfig): CosAdapter {
   })
 
   return {
-    async saveFromBuffer(buffer, enterpriseId, ext, category) {
+    async saveFromBuffer(buffer, enterpriseId, extension, category, outputId) {
+      const { ext, width, height } = storedImageMetadata(buffer, extension, Boolean(outputId))
       const target = resolveCosTarget(cfg, category)
       if (!target.bucket) throw new Error("COS 上传失败：未配置对应桶名")
       // A replay or concurrent harvest of the same cover writes the same immutable tenant object.
       const key = category === "selection-cover"
         ? `${target.prefix}${enterpriseId}/${createHash("sha256").update(buffer).digest("hex")}.${ext}`
-        : buildKey(target.prefix, enterpriseId, `${randomUUID()}.${ext}`)
+        : buildKey(target.prefix, enterpriseId, `${outputId ?? randomUUID()}.${ext}`)
       const domain = uploadDomain(cfg, target.bucket)
       await cos.putObject({
         Bucket: target.bucket,
@@ -235,19 +237,18 @@ export function createCosAdapter(cfg: StorageConfig): CosAdapter {
         ContentType: contentTypeFromExt(ext),
         // UUID 键对象不可变：声明长缓存，浏览器对原图/缩略的重复访问
         // 直接走本地缓存，不再回源拉流（省 COS 流量与首屏耗时）
-        CacheControl: COS_IMMUTABLE_CACHE_CONTROL,
+        CacheControl: outputId ? "private, no-store" : COS_IMMUTABLE_CACHE_CONTROL,
+        ...(outputId ? { ACL: "private" as const } : {}),
         // SVG（模型图标）强制下载：直接导航到 COS URL 变下载而非执行
         // 脚本（防存储型 XSS），<img> 渲染不受 Content-Disposition 影响
         ...(ext === "svg" ? { ContentDisposition: "attachment" } : {}),
         // Domain 缺省时 SDK 走默认公网域名；内网开关开启时强制 tencentcos.cn
         ...(domain ? { Domain: domain } : {}),
       })
-      // 转存 buffer 在手，顺带探测像素尺寸（失败 null，不阻断上传）
-      const dim = probeImageSize(buffer)
       return {
         url: canonicalUrl(target.bucket, cfg.cosRegion, key),
-        width: dim?.width ?? null,
-        height: dim?.height ?? null,
+        width,
+        height,
       }
     },
 
@@ -256,6 +257,7 @@ export function createCosAdapter(cfg: StorageConfig): CosAdapter {
       enterpriseId,
       category,
       trustedHostHints = [],
+      outputId,
     ) {
       let targetUrl: URL
       try {
@@ -267,7 +269,14 @@ export function createCosAdapter(cfg: StorageConfig): CosAdapter {
       // 复用，省去每张图 2×（下载+上传）应用带宽与转存延迟。
       // buffer 不经过应用，无从探测尺寸（null；调用方回退兜底比例）
       if (isOwnCosObjectUrl(targetUrl, cfg, enterpriseId)) {
-        return { url: sourceUrl, width: null, height: null } satisfies SavedImage
+        const key = keyFromUrl(sourceUrl)
+        if (isPrivateReferencePath(key) || isGenerationImagePath("/" + key) || isPrivateVideoKey(key, cfg.configPrefix)) {
+          throw new Error("私有媒体不能作为中转站预存成品复用")
+        }
+        const { prefix } = resolveCosTarget(cfg, category)
+        if (!outputId && key.startsWith(prefix + enterpriseId + "/")) {
+          return { url: sourceUrl, width: null, height: null } satisfies SavedImage
+        }
       }
       // data: URL（模型 b64_json 回传）：内容自包含，直接解码上传，
       // 不走网络下载与域名白名单（data: 非 https 会被白名单误拒）
@@ -277,7 +286,7 @@ export function createCosAdapter(cfg: StorageConfig): CosAdapter {
           dataImage.buffer,
           enterpriseId,
           dataImage.ext,
-          category,
+          category, outputId,
         )
       }
       const hostCheck = checkAllowedDownloadHost(targetUrl, cfg, trustedHostHints)
@@ -291,14 +300,14 @@ export function createCosAdapter(cfg: StorageConfig): CosAdapter {
       const ext = extFromUrl(sourceUrl)
       // 本桶公网域名 + 内网开关开启 → 下载改走内网域名（同地域免费）
       const buffer = await downloadBuffered(toInternalCosFetchUrl(targetUrl, cfg))
-      return this.saveFromBuffer(buffer, enterpriseId, ext, category)
+      return this.saveFromBuffer(buffer, enterpriseId, ext, category, outputId)
     },
 
     async deleteObjects(urls) {
       let n = 0
       for (const url of urls) {
         const key = keyFromUrl(url)
-        if (!key || !cfg.cosBucket || isPrivateVideoKey(key, cfg.configPrefix)) continue
+        if (!key || !cfg.cosBucket || isPrivateReferencePath(key) || isGenerationImagePath("/" + key) || isPrivateVideoKey(key, cfg.configPrefix)) continue
         try {
           await cos.deleteObject({
             Bucket: cfg.cosBucket,
@@ -357,7 +366,7 @@ export function createCosAdapter(cfg: StorageConfig): CosAdapter {
         const m = parsed.hostname.match(/^([^.]+)\.cos\.[^.]+\.myqcloud\.com$/)
         if (!m || !buckets.has(m[1]!)) return null
         const key = decodeURIComponent(parsed.pathname.replace(/^\/+/, ""))
-        if (!key || isPrivateVideoKey(key, cfg.configPrefix)) return null
+        if (!key || isGenerationImagePath("/" + key) || isPrivateReferencePath(key) || isPrivateVideoKey(key, cfg.configPrefix)) return null
         return cos.getObjectUrl({
           Method: "GET",
           Bucket: m[1]!,

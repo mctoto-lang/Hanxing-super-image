@@ -1,4 +1,4 @@
-import { relations } from "drizzle-orm"
+import { relations, sql } from "drizzle-orm"
 import {
   boolean,
   index,
@@ -42,6 +42,10 @@ export const generationTasks = pgTable(
       onDelete: "restrict",
     }),
     prompt: text("prompt").notNull(),
+    openConnectionId: uuid("open_connection_id"),
+    openLeaseToken: uuid("open_lease_token"),
+    openLeaseUntil: timestamp("open_lease_until", { withTimezone: true }),
+    openNextAttemptAt: timestamp("open_next_attempt_at", { withTimezone: true }),
     imageSize: varchar("image_size", { length: 30 }),
     imageCount: integer("image_count").default(1).notNull(),
     status: taskStatusEnum("status").default("queued").notNull(),
@@ -81,6 +85,7 @@ export const generationTasks = pgTable(
   },
   (t) => [
     // §4.5 索引：按企业+状态查队列、按企业+用户查历史、taskUuid 唯一
+    index("open_image_due").on(t.openNextAttemptAt).where(sql`${t.openConnectionId} is not null and ${t.status} in ('queued','processing')`),
     index("gt_ent_status").on(t.enterpriseId, t.status),
     index("gt_ent_user_created").on(t.enterpriseId, t.userId, t.createdAt),
     uniqueIndex("gt_uuid").on(t.taskUuid),

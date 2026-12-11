@@ -1,4 +1,4 @@
-# 开放平台 1.4 查询指南
+# 开放平台 1.5 查询与库存操作指南
 
 先调用 `access_get_scope({})`。从返回的 `stores` 选择店铺，确认其 `actions` 包含所需工具。主仓查询另需库存读取权限。下文的 `<店铺ID>`、货号与业务单号均为示例。HTTP 接口以 `/api/open/v1` 开头，与 MCP 使用相同的参数名。完整参数和回执见站点的 `/open/docs` 和 `/open/docs/openapi.json`。
 
@@ -33,9 +33,10 @@
 | 任务 | 调用方法 |
 | --- | --- |
 | 查询质检 | `temu_list_inspections` 按结果更新时间筛选。可传采购单、SKU、SKC 和 `result`，1 为合格，2 为不合格。行级结果缺失时保留 `null`，本次筛选条件见 `resultFilter` |
+| 自动核实质检异常 | 传 `view="exceptions"`。缺少结论时按所选店铺和 `qcBillId` 去重查详情。`verification` 标明整单或规格、结论来源和时间。缺号、超时或更正记录冲突的行保留为「待核实」 |
 | 展开质检详情 | 单独传 `storeId` 和 `qcBillId`，从 `detail.histories` 取质检、稽查、更正历史及已记录的疵点、证据图和尺码 |
 | 按运单追踪发货 | `temu_list_shipments` 支持 `expressDeliverySn`、`deliveryOrderSn` 和 `subPurchaseOrderSn`，返回已同步发货单和采集时间 |
-| 查询退供包裹 | `temu_list_returns` 默认查询近 7 天出库的包裹。可按运单、备货子单或退供包裹号查询。指定一个 `returnSupplierPackageNo` 并传 `expand="products"` 可展开该包裹内的商品 |
+| 查询退供包裹 | `temu_list_returns` 默认查询近 7 天出库的包裹。可按运单、备货子单或退供包裹号查询。传入任一上述单号及 `expand="products"` 可逐包展开商品、规格和数量。尚无出库时间的待提货包裹可能不在日期窗口内 |
 | 查询退供规格 | 传 `view="skus"`，可按包裹号、备货子单、SKU、SKC、SPU 或商家货号筛选。按本店映射补充 SKC 和货号。运单和包裹状态在包裹视图查询 |
 
 质检与退供均使用北京时间。`days=1` 表示今天，7 和 30 均包含今天。也可成对传 `dateFrom` 与 `dateTo`，退供规格视图最多 31 天。截止日为今天时，查询截至读取时刻。响应的 `dateRange.startAt` 和 `endAt` 给出实际使用的 UTC 端点，缓存命中时沿用该次读取的端点。质检省略日期时查询全部时间。
@@ -47,3 +48,34 @@
 1. 调用 `inventory_list_stock({"image":"present","limit":100})`，可用 `search` 按部分货号或款名缩小范围。沿 `nextCursor` 翻到末页，即使某一页没有可返回的图片也要继续。
 2. 使用返回的 `imageUrl` 与实拍比对，按配色、图案、配件等特征列出候选货号。图像无法区分的候选交给仓库复核。
 3. 用 `inventory_get_stock({"productCode":"DEMO-001"})` 确认某个候选的主仓余额，或刷新已过期的临时图片地址。
+
+## 分别查询今日预约取货和今日发货统计
+
+| 问法 | `temu_list_shipments` 的参数与读法 |
+| --- | --- |
+| 仓库今天与哪家快递交接几箱？ | 传 `view="pickup"` 和选定的 `storeIds`。按北京时间读取当天的预约时刻、承运商和箱数。 |
+| 运营今天有多少发货单？ | 传 `view="shipping"` 和相同的 `storeIds`。已预约的单按预约日归属，自送等无预约单按装箱日归属。`items[].dateBasis` 标明依据。待装箱和已取消的单排除在发货统计外。 |
+
+省略 `date` 取北京时间今天，也可指定 `YYYY-MM-DD`。`expectPickUpGoodsTime`、`deliverTime`、`capturedAt` 分别是预约取货、装箱和同步采集的 UTC 时刻。所选店铺的镜像单在分页前去重。读取 `total`、`totalPackages` 和 `totalUnits` 得到全量匹配的单数、已知箱数和已知件数。
+
+## 从备货需求追到生产单
+
+运营先按货号查 `deliveryToday="yes"` 的备货子单，用 `purchaseTotal - deliverTotal` 汇总待发件数。用 `deliveryToday="unknown"` 单列尚缺平台标记的单。用 `inventory_get_stock` 对照 `quantity` 主仓现货，将 `producingQty` 在产余量单列。例如待发 80 件、现货 50 件时，当前缺口是 30 件。另有 40 件在产可从生产单追到预计交期。
+
+「查询生产单」独立授权。`inventory_list_production_orders` 支持按工厂、货号、款名及进行中或归档批次分页。仓管以 `orderId` 调用 `inventory_get_production_order`，查收货余量、直发、入库和关联冲正流水。详情中的 `logistics.waybill.checkedAt` 为上次成功查件时间。明确需要最新轨迹时调用 `inventory_refresh_production_logistics`，传该单 ID 和运单版本。外部查询可能消耗企业额度，失败时可读取保留的轨迹。
+
+## 核对库存、条码与变动
+
+已有「查询库存」授权可直接读取本企业完整库存、流水和分析。`totalQty` 是自有仓合计，`quantity` 是主仓可操作余额。状态中文名及判定原因见 `statusLabel` 和 `statusReason`。企业自有码 `enterpriseBarcode` 等于货号原文，预贴状态另见 `barcodePrePasted`。传入已获商品查询授权的 `storeIds`，可在 `temuBarcodes` 按店铺和 SKU 查看实际码值、规格和查询情况。
+
+货号详情带最近 20 笔变动。`inventory_list_movements` 可按日期、货号、类型或来源标识继续查，`currentQuantity` 取查询时余额。核对发货扣减可传 `type="ship_deduct"`、`refType="ship_order"`、`refId=发货单号`，选择覆盖扣账时间的区间。`inventory_get_analysis` 给出近 30 个北京时间业务日的库存趋势、每日出入量、按货号的库存分布及缺少快照的日期。
+
+## 仓库登记与发货库存补扣
+
+写入前逐行列出主仓、货号、原因、变动前数量、有符号增减和预计余额，提交当前用户确认的行。每笔业务使用一个 `operationId`。超时后按原编号查 `operations_get_receipt`。
+
+| 操作 | 授权与回执 |
+| --- | --- |
+| `inventory_batch_inbound`、`inventory_batch_outbound` | 分别需要「登记入库」或「登记出库」。一次 1 至 100 行，同批同方向和原因。任一行不足时整批回滚，成功回执带逐行流水号。 |
+| `inventory_return_inbound` | 需要「登记入库」。按本次实收件数登记 `return_in`。分两次收齐时使用两个操作号，同次重试沿用原号。 |
+| `temu_reconcile_shipment_inventory` | 同一连接须同时具备主仓「登记出库」和每个目标操作店铺的「发货库存补扣」。本地核对已发单，逐张回传操作店铺、货号和扣减流水。跨店同一物理单只扣一次，整批需求超过主仓可用量时返回 `blocked` 和缺口。遇到 `partial` 或 `needs_review` 时，按原号核对哪些单已扣、哪些还需复核。 |

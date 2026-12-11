@@ -22,6 +22,7 @@ export interface StorageAdapter {
     enterpriseId: string,
     category: ImageCategory,
     trustedHostHints?: string[],
+    outputId?: string,
   ): Promise<SavedImage>
   /** 从 Buffer 保存，返回可访问 URL 与探测尺寸 */
   saveFromBuffer(
@@ -29,10 +30,11 @@ export interface StorageAdapter {
     enterpriseId: string,
     ext: string,
     category: ImageCategory,
+    outputId?: string,
   ): Promise<SavedImage>
   /**
    * 删除对象（按可访问 URL）；已不存在视为成功。
-   * cleanup cron 按保留天数清理过期图；保留 DB 中的 URL，前端用占位提示。
+   * 用于显式移除对象。常规媒体到期由 COS 生命周期负责。
    */
   deleteObjects(urls: string[]): Promise<number>
   /**
@@ -48,15 +50,15 @@ function categoryToKind(category: ImageCategory): "image" | "thumb" {
 }
 
 const localAdapter: StorageAdapter = {
-  saveFromUrl: (sourceUrl, enterpriseId, category, trustedHostHints) =>
+  saveFromUrl: (sourceUrl, enterpriseId, category, trustedHostHints, outputId) =>
     saveFromUrl(
       sourceUrl,
       enterpriseId,
       categoryToKind(category),
-      trustedHostHints,
+      trustedHostHints, outputId,
     ),
-  saveFromBuffer: (buffer, enterpriseId, ext, category) =>
-    saveFromBuffer(buffer, enterpriseId, ext, categoryToKind(category)),
+  saveFromBuffer: (buffer, enterpriseId, ext, category, outputId) =>
+    saveFromBuffer(buffer, enterpriseId, ext, categoryToKind(category), outputId),
   deleteObjects,
 }
 

@@ -61,6 +61,16 @@ export function signUploadToken(
   }
 }
 
+/** Bind a capability to one route and an absolute cutoff (rounded down, never extended). */
+export function signMediaPath(pathname: string, expiresAt: Date): string {
+  if (!pathname.startsWith("/api/open/media/") && !pathname.startsWith("/api/video/media/")) throw new Error("媒体路径无效")
+  const url = new URL(pathname, env.NEXT_PUBLIC_APP_URL)
+  const e = Math.floor(expiresAt.getTime() / 1000)
+  url.searchParams.set("e", String(e))
+  url.searchParams.set("s", mac(pathname, e))
+  return url.href
+}
+
 /** 校验请求令牌：未过期且 HMAC 匹配（恒定时间比较） */
 export function verifyUploadToken(
   pathname: string,
@@ -68,7 +78,7 @@ export function verifyUploadToken(
 ): boolean {
   const e = Number(searchParams.get("e"))
   const s = searchParams.get("s") ?? ""
-  if (!Number.isInteger(e) || e < Math.floor(Date.now() / 1000)) return false
+  if (!Number.isInteger(e) || e <= Math.floor(Date.now() / 1000)) return false
   const expected = mac(pathname, e)
   if (!/^[a-f0-9]{64}$/.test(s)) return false
   return timingSafeEqual(Buffer.from(expected, "utf8"), Buffer.from(s, "utf8"))
