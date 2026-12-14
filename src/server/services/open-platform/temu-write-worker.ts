@@ -2,20 +2,22 @@ import { and, asc, eq, isNotNull, isNull, lt, notExists, sql } from "drizzle-orm
 import { alias } from "drizzle-orm/pg-core"
 import { db } from "@/db/client"
 import { openOperations } from "@/db/schema/open-platform"
-import { isTemuWriteAction, temuWriteActions, type TemuWriteAction } from "@/lib/open-platform/temu-write-catalog"
+import { isQueuedTemuAction, queuedTemuActions, type QueuedTemuAction } from "@/lib/open-platform/temu-write-catalog"
+import { changeLogistics, logisticsChangeInput } from "@/lib/open-platform/shipment-logistics"
+import { executeLogisticsChange, readLogisticsPreview } from "./shipment-logistics"
 import type { TemuMutationEvent } from "@/lib/temu-api/client"
 import { isUniqueViolation } from "@/server/services/db-errors"
 import { runAuthorizedTemuMutation } from "@/server/services/temu-mutation-scope"
-import { OpenApiError } from "./access"
+import { loadTemuOperationStore, OpenApiError } from "./access"
 import type { OperationRow } from "./operation-receipts"
-import { loadTemuOperationStore } from "./temu-operations"
 import { applyTemuBusinessWrite } from "./temu-write-business"
 
-const upstreamMethods: Record<TemuWriteAction, string> = {
+const upstreamMethods: Record<QueuedTemuAction, string> = {
   temu_apply_stocking: "bg.purchaseorder.apply",
   temu_stage_purchase_orders: "bg.shiporder.staging.add",
   temu_create_ship_order: "bg.shiporderv3.create",
   temu_confirm_shipment: "bg.shiporder.packing.send",
+  [changeLogistics]: "bg.shiporder.logistics.change",
   temu_publish_from_template: "bg.glo.goods.add",
   temu_update_carousel: "bg.glo.goods.edit.pictures.submit",
   temu_update_video: "bg.glo.goods.edit.pictures.submit",
@@ -30,18 +32,19 @@ function failure(error: unknown) {
   return { status: 503, code: "temu_operation_failed", message: "本次 TEMU 操作暂未执行，请在调用记录中核对结果" }
 }
 
-async function claimTemuOperation() {
+async function claimTemuOperation(enterpriseId?: string) {
   const now = new Date()
+  const tenant = enterpriseId ? eq(openOperations.enterpriseId, enterpriseId) : undefined
   await db.update(openOperations).set({
     state: "uncertain", payload: null, error: waitingError, updatedAt: now,
     receipt: sql`coalesce(${openOperations.receipt}, '{}'::jsonb) || '{"phase":"awaiting_confirmation"}'::jsonb`,
-  }).where(and(eq(openOperations.state, "pending"), isNotNull(openOperations.storeId),
+  }).where(and(tenant, eq(openOperations.state, "pending"), isNotNull(openOperations.storeId),
     isNotNull(openOperations.startedAt), lt(openOperations.updatedAt, new Date(now.getTime() - leaseDuration))))
 
   try {
     return await db.transaction(async tx => {
       const [next] = await tx.select({ id: openOperations.id }).from(openOperations).where(and(
-        eq(openOperations.state, "pending"), isNotNull(openOperations.storeId), isNotNull(openOperations.payload),
+        tenant, eq(openOperations.state, "pending"), isNotNull(openOperations.storeId), isNotNull(openOperations.payload),
         isNull(openOperations.startedAt), notExists(tx.select({ id: running.id }).from(running).where(and(
           eq(running.storeId, openOperations.storeId), eq(running.state, "pending"), isNotNull(running.startedAt),
         ))),
@@ -75,7 +78,7 @@ function officialId(value: unknown) {
   return /^[A-Za-z0-9_.:-]{1,128}$/.test(id) ? id : null
 }
 
-function officialReceipt(event: TemuMutationEvent, action: TemuWriteAction) {
+function officialReceipt(event: TemuMutationEvent, action: QueuedTemuAction) {
   if (event.state === "sending") return {}
   const receipt: Record<string, unknown> = { upstreamRequestId: officialId(event.requestId) }
   if (event.state !== "accepted") {
@@ -86,7 +89,7 @@ function officialReceipt(event: TemuMutationEvent, action: TemuWriteAction) {
   const result = event.result as Record<string, unknown>
   if (action === "temu_publish_from_template") receipt.productId = officialId(result.productId)
   if (action === "temu_apply_stocking") receipt.purchaseOrderSn = officialId(result.purchaseOrderSn)
-  if (action === "temu_confirm_shipment") receipt.expressBatchSn = officialId(result.expressBatchSn)
+  if (action === "temu_confirm_shipment" || action === changeLogistics) receipt.expressBatchSn = officialId(result.expressBatchSn)
   if (action === "temu_create_ship_order") {
     const orders = Array.isArray(result.deliveryOrders) ? result.deliveryOrders : []
     const numbers = orders.slice(0, 50).map(order => officialId(typeof order === "object" && order !== null ? order.deliveryOrderSn : order)).filter(Boolean)
@@ -104,16 +107,16 @@ async function processTemuOperation(job: OperationRow) {
     return update.state
   }
 
-  if (!isTemuWriteAction(action) || !job.payload) {
+  if (!isQueuedTemuAction(action) || !job.payload) {
     return finalize({ state: "rejected", receipt: null, error: failure(new OpenApiError(400, "invalid_operation", "操作数据不可用")) })
   }
-  const input = temuWriteActions[action].input.safeParse(job.payload)
+  const input = queuedTemuActions[action].input.safeParse(job.payload)
   if (!input.success || input.data.storeId !== job.storeId || input.data.operationId !== job.operationId) {
     return finalize({ state: "rejected", receipt: null, error: failure(new OpenApiError(400, "invalid_operation", "操作数据不符合规范")) })
   }
 
   const recorded: { event: TemuMutationEvent | null; receipt: Record<string, unknown> } = {
-    event: null, receipt: jobTargets(input.data),
+    event: null, receipt: action === changeLogistics ? { ...job.receipt } : jobTargets(input.data),
   }
   const heartbeat = setInterval(() => {
     void db.update(openOperations).set({ updatedAt: new Date() }).where(leased).catch(() => undefined)
@@ -122,6 +125,7 @@ async function processTemuOperation(job: OperationRow) {
 
   try {
     const store = await loadTemuOperationStore(job, action)
+    const isLogistics = action === changeLogistics
     const result = await runAuthorizedTemuMutation({
       action, store,
       monitor: {
@@ -129,6 +133,12 @@ async function processTemuOperation(job: OperationRow) {
         async onEvent(event) {
           if (event.state === "sending") {
             if (recorded.event) throw new Error("同一操作只能提交一次 TEMU 写请求")
+            if (isLogistics) {
+              const saved = await readLogisticsPreview(job, logisticsChangeInput.parse(input.data))
+              if (Date.parse(saved.selected.pickupAt) <= Date.now()) {
+                throw new OpenApiError(409, "logistics_changed", "取货时间已过，请重新预览并确认")
+              }
+            }
             const current = await loadTemuOperationStore(job, action)
             if (current.accessTokenEncrypted !== store.accessTokenEncrypted || current.appId !== store.appId || current.mallId !== store.mallId) {
               throw new OpenApiError(409, "store_credentials_changed", "店铺凭证已更新，请重新提交已确认的业务操作")
@@ -146,7 +156,9 @@ async function processTemuOperation(job: OperationRow) {
           recorded.receipt = receipt
         },
       },
-    }, () => applyTemuBusinessWrite(action, store, input.data))
+    }, (): ReturnType<typeof applyTemuBusinessWrite> => isLogistics
+      ? executeLogisticsChange(store, job, logisticsChangeInput.parse(input.data))
+      : applyTemuBusinessWrite(action, store, input.data))
 
     const receipt = { ...recorded.receipt, ...result.receipt }
     if (result.rejected) return finalize({ state: "rejected", receipt: { ...receipt, phase: "rejected" }, error: failure(result.rejected) })
@@ -175,14 +187,15 @@ async function processTemuOperation(job: OperationRow) {
   }
 }
 
-export async function processOpenTemuQueueOnce() {
+export async function processOpenTemuQueueOnce(enterpriseId?: string, reportError = false) {
   try {
-    const job = await claimTemuOperation()
+    const job = await claimTemuOperation(enterpriseId)
     if (!job) return []
     const state = await processTemuOperation(job)
     return [{ processed: state === "succeeded" ? 1 : 0, failed: state === "succeeded" ? 0 : 1 }]
   } catch {
     // Driver errors can embed the pending payload. Keep it out of process logs.
+    if (reportError) throw new Error("操作队列暂不可用")
     console.error("[worker:open-temu] 操作队列暂不可用")
     return []
   }

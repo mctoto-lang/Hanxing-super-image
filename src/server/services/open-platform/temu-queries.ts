@@ -1,6 +1,8 @@
 import { and, asc, desc, eq, inArray } from "drizzle-orm"
 import { db } from "@/db/client"
 import { temuPublishRecords, temuPublishTemplates, temuSkuMaps, temuStores } from "@/db/schema/temu"
+import { isMcpTemu } from "@/lib/open-platform/mcp-business"
+import { readFulfillmentCheck } from "./fulfillment-checks"
 import { stockReadScope } from "@/lib/open-platform/catalog"
 import { temuActions, type TemuQueryAction } from "@/lib/open-platform/temu-catalog"
 import { getTemuAdsAction, getTemuOverviewAction, getTemuProductsPageAction } from "@/server/actions/temu"
@@ -52,6 +54,7 @@ function readWorkbench<T extends { ok: boolean; error?: string }>(result: T): Ex
 }
 
 async function readSource(action: TemuQueryAction, store: Store, raw: unknown) {
+  if (isMcpTemu(action)) return readFulfillmentCheck(action, raw)
   const storeId = store.id
   const imageUrl = openImageUrls(store.enterpriseId, "temu")
   switch (action) {

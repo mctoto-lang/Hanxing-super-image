@@ -1,3 +1,7 @@
+import { insertPaidImageTask, retryPaidImage, listMemberImageModels } from "@/server/services/image-submission"
+import { publishImages } from "@/lib/queue/open-image-dispatch"
+import { providerRequests } from "@/db/schema"
+import { UPLOAD_ROOT } from "@/lib/storage/upload-root"
 import { randomUUID } from "node:crypto"
 import { readFile, rm } from "node:fs/promises"
 import path from "node:path"
@@ -41,6 +45,12 @@ const endpoint = "https://relay.example.invalid"
 const tenants: string[] = []
 const keys: { id: string; key: string }[] = []
 const uploads: string[] = []
+function fixturePath(url: string) {
+  if (!url.startsWith("/uploads/")) throw new Error("Expected a local upload")
+  const file = path.resolve(UPLOAD_ROOT, url.slice("/uploads/".length))
+  if (!file.startsWith(UPLOAD_ROOT + path.sep)) throw new Error("Unexpected upload path")
+  return file
+}
 const clients: Client[] = []
 const imageFiles: string[] = []
 let admin: string, member: string, nextMember: string, foreign: string, imageModel: string, videoModel: string
@@ -76,6 +86,8 @@ beforeAll(async () => {
   const cfg = { enterpriseId: tenants[0]!, isActive: true, apiEndpoint: endpoint, apiKeyEncrypted: encrypt("fixture"), maxConcurrent: 8 }
   imageModel = (await db.insert(models).values({ ...cfg, name: "test-image", displayName: "测试图片", apiFormat: "grsai", costPerImage: 5,
     supportsImageCount: true, supportsReferenceImage: true, maxReferenceImages: 3 }).returning())[0]!.id
+  // 并行测试中的平台模型不应改变本用例的可见集。
+  await db.update(enterprises).set({ visiblePresetModels: [imageModel] }).where(eq(enterprises.id, tenants[0]!))
   videoModel = (await db.insert(videoModels).values({ ...cfg, protocol: "grsai", name: "wan-3.0", displayName: "测试视频",
     capabilities: getVideoCapabilities("grsai", "wan-3.0")!, prices: { "720p": { input: 0, output: 2 } } }).returning())[0]!.id
   session.id = admin
@@ -86,10 +98,10 @@ beforeAll(async () => {
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); session.id = admin })
 afterAll(async () => {
   for (const c of clients) await c.close()
-  for (const file of uploads) await rm(path.resolve("." + file), { force: true })
+  for (const file of uploads) await rm(fixturePath(file), { force: true })
   for (const file of imageFiles) await rm(file, { force: true })
   for (const tenant of tenants) {
-    const root = path.resolve("uploads/.video-output")
+    const root = path.resolve(UPLOAD_ROOT, ".video-output")
     const dir = path.resolve(root, tenant)
     if (path.dirname(dir) === root) await rm(dir, { recursive: true, force: true })
     await db.delete(videoTasks).where(eq(videoTasks.enterpriseId, tenant))
@@ -185,7 +197,7 @@ describe("企业 MCP 原生生成", () => {
     expect((await reference(new Request(link, { method: "HEAD" }), params)).status).toBe(200)
     const expiredTicket = signMediaPath("/api/open/media/reference/" + ref.id, oldDate)
     expect((await reference(new Request(expiredTicket), params)).status).toBe(403)
-    await rm(path.resolve("." + ref.objectUrl))
+    await rm(fixturePath(ref.objectUrl))
     for (const method of ["GET","HEAD"]) expect((await reference(new Request(link, { method }), params)).status).toBe(404)
     const net = vi.fn()
     vi.stubGlobal("fetch", net)
@@ -248,7 +260,7 @@ describe("企业 MCP 原生生成", () => {
     const asset = (await listAssetsAction()).find(t => t.id === id)
     expect(asset?.resultImages).toHaveLength(2)
     const stored = await db.select().from(imageDeliveries).where(eq(imageDeliveries.taskId, id)).orderBy(imageDeliveries.index)
-    imageFiles.push(...stored.flatMap(row => row.resultUrl ? [path.resolve("." + new URL(row.resultUrl).pathname)] : []))
+    imageFiles.push(...stored.flatMap(row => row.resultUrl ? [fixturePath(new URL(row.resultUrl).pathname)] : []))
     const webImage = new URL(asset!.resultImages![0]!, env.NEXT_PUBLIC_APP_URL)
     expect(Buffer.from(await (await imageResult(new Request(webImage), webParams)).arrayBuffer())).toEqual(png)
     const picked = await selectVideoSourceAction("asset", id, 0)
@@ -256,7 +268,7 @@ describe("企业 MCP 原生生成", () => {
     const [selected] = await db.select().from(generationReferences).where(eq(generationReferences.id, referenceId))
     expect(selected).toMatchObject({ userId: member, connectionId: null, contentType: "image/png" })
     uploads.push(selected!.objectUrl)
-    expect(await readFile(path.resolve("." + selected!.objectUrl))).toEqual(png)
+    expect(await readFile(fixturePath(selected!.objectUrl))).toEqual(png)
     session.id = nextMember
     expect((await listAssetsAction()).some(t => t.id === id)).toBe(false)
     await expect(selectVideoSourceAction("asset", id, 0)).rejects.toThrow("找不到可用素材")
@@ -273,7 +285,7 @@ describe("企业 MCP 原生生成", () => {
       .where(and(eq(imageDeliveries.taskId, id), eq(imageDeliveries.index, Number(index))))
     expect((await rawUpload(new Request(raw), params)).status).toBe(404)
     expect((await imageResult(new Request(url, { method: "HEAD" }), webParams)).status).toBe(200)
-    await rm(path.resolve("." + new URL(raw).pathname))
+    await rm(fixturePath(new URL(raw).pathname))
     expect((await imageResult(new Request(url), webParams)).status).toBe(404)
     const expired = data(await call(a, "generation_get_task", { taskId: id, kind: "image" }))
     expect(expired.status).toBe("unavailable")
@@ -311,9 +323,10 @@ describe("企业 MCP 原生生成", () => {
     const partial = String(data(await submitImage({ modelId: model!.id })).taskId)
     await imageWorker(partial)
     const [delivery] = await db.select().from(imageDeliveries).where(and(eq(imageDeliveries.taskId, partial), eq(imageDeliveries.index, 0)))
-    if (delivery?.resultUrl) imageFiles.push(path.resolve("." + new URL(delivery.resultUrl).pathname))
+    if (delivery?.resultUrl) imageFiles.push(fixturePath(new URL(delivery.resultUrl).pathname))
     expect(data(await call(a, "generation_get_task", { taskId: partial, kind: "image" }))).toMatchObject({
       status: "completed", delivered: 1, netCredits: 5, refundedCredits: 5,
+      message: expect.stringContaining("已交付 1/2 张，未交付 1 张，已退回 5 积分"),
     })
     const rejected = String(data(await submitImage({ modelId: model!.id })).taskId)
     await imageWorker(rejected)
@@ -423,7 +436,7 @@ describe("企业 MCP 原生生成", () => {
         const [t] = await db.select().from(videoTasks).where(eq(videoTasks.id,id))
         expect(t?.upstreamId).toBe("existing-video")
       },{ timeout:5000 })
-      await rm(path.resolve("." + ref.objectUrl))
+      await rm(fixturePath(ref.objectUrl))
       await db.update(videoTasks).set({ nextPollAt:new Date(0) }).where(eq(videoTasks.id,id))
       await vi.waitFor(async () => {
         const result = data(await call(a,"generation_get_task",{ kind:"video",taskId:id }))
@@ -454,10 +467,56 @@ describe("企业 MCP 原生生成", () => {
     session.id=nextMember
     const others=await listVideoWorksAction({ taskId:id })
     expect(others.ok && others.data.length).toBe(0)
-    const nativeFile = path.resolve("uploads", ".video-output", tenants[0]!, member, id + ".mp4.bin")
+    const nativeFile = path.resolve(UPLOAD_ROOT, ".video-output", tenants[0]!, member, id + ".mp4.bin")
     await rm(nativeFile)
     expect((await videoMedia(new Request(newUrl, {method: "HEAD"}))).status).toBe(404)
     expect(data(await call(a, "generation_get_task", {kind: "video", taskId: id}))).toMatchObject({status: "unavailable", results: []})
+  })
+
+  it("站内生图按任务投递，已有失败版本仅补未交付图片并保留原图", async () => {
+    const ctx = (await loadUserContext(nextMember))!
+    const [model] = await db.select().from(models).where(eq(models.id, imageModel))
+    const [otherModel] = await db.insert(models).values({ ...model!, id: randomUUID(), enterpriseId: tenants[1]!,
+      name: "other-private-model" }).returning({ id: models.id })
+    expect(otherModel?.id).toBeTruthy()
+    const visible = await listMemberImageModels(ctx)
+    expect(visible.map(m => m.id)).toContain(imageModel)
+    expect(visible.map(m => m.id)).not.toContain(otherModel!.id)
+    expect(visible.every(m => m.enterpriseId === tenants[0])).toBe(true)
+    const before = ctx.user.creditsBalance
+    const id = await db.transaction(tx => insertPaidImageTask(tx, ctx, model!, imageArgs(), 2))
+    await publishImages([id])
+    expect(await queue.isTaskInQueue(tenants[0]!, id)).toBe(true)
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      status: "succeeded", results: [{ url: "data:image/png;base64," + png.toString("base64") }],
+    })))
+    await processOpenImage(id, 8, tenants[0]!)
+    const [row] = await db.select().from(generationTasks).where(eq(generationTasks.id, id))
+    expect(row).toMatchObject({ status: "completed", creditsCharged: 10, succeededIndexes: [0, 1] })
+    expect(row!.resultImages).toHaveLength(2)
+    expect(new URL(row!.resultImages![0]!).pathname).toContain("/uploads/")
+    const [old] = await db.insert(generationTasks).values({ enterpriseId: tenants[0]!, userId: nextMember,
+      modelId: imageModel, prompt: "补一张", status: "failed", imageCount: 2, creditsCharged: 5, costPerImage: 5,
+      adminLogHiddenAt: new Date(), succeededIndexes: [0], resultImages: [row!.resultImages![0]!] }).returning()
+    for (const source of ["product", "weartry", "create"] as const) {
+      const member = { ...ctx, canAccess: () => true }
+      // 模拟旧版页面未传版本号，服务端不能把它当成当前失败版本。
+      // @ts-expect-error 旧页面仍可能发出三个参数的请求
+      const missing = await retryPaidImage(member, old!.id, source)
+      expect(missing).toContain("刷新")
+    }
+    expect(await retryPaidImage(ctx, old!.id, "create", 1)).toContain("刷新")
+    const retries = await Promise.all([0, 0].map(version => retryPaidImage(ctx, old!.id, "create", version)))
+    expect(retries.filter(error => error === null)).toHaveLength(1)
+    await processOpenImage(old!.id, 8, tenants[0]!)
+    const [retried] = await db.select().from(generationTasks).where(eq(generationTasks.id, old!.id))
+    expect(retried).toMatchObject({ status: "completed", creditsCharged: 10, retryCount: 1, succeededIndexes: [0, 1], adminLogHiddenAt: null })
+    expect(retried!.resultImages![0]).toBe(row!.resultImages![0])
+    expect((await db.select().from(providerRequests).where(eq(providerRequests.taskId, old!.id)))).toMatchObject([
+      { attempt: 1, indexes: [1], status: "settled", refundedCredits: 0 },
+    ])
+    expect((await loadUserContext(nextMember))!.user.creditsBalance).toBe(before - 15)
+    expect((await db.select().from(creditTransactions).where(eq(creditTransactions.taskId, old!.id))).map(x => x.amount)).toEqual([-5])
   })
 
   it("余额不足时只登记拒绝，任务和扣款随事务回滚", async () => {

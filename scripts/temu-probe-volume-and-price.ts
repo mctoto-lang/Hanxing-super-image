@@ -30,9 +30,9 @@ async function main() {
   const pick = (fn: (r: (typeof rows)[number]) => boolean, n: number) => rows.filter(fn).slice(0, n)
   const samples = [
     ...pick((r) => r.status === 0, 1),
-    ...pick((r) => r.status === 1 && (r.deliverTime ?? 0) > Date.now() - 2 * 86400_000, 2),
+    ...pick((r) => r.status === 1 && (r.deliverTime?.getTime() ?? 0) > Date.now() - 2 * 86400_000, 2),
     ...pick((r) => r.status === 5, 1),
-    ...pick((r) => r.status === 1 && (r.deliverTime ?? 0) < Date.now() - 5 * 86400_000, 1),
+    ...pick((r) => r.status === 1 && (r.deliverTime?.getTime() ?? 0) < Date.now() - 5 * 86400_000, 1),
   ]
   console.log("== 1) predict.volume.get 分单对比 ==")
   for (const r of samples) {

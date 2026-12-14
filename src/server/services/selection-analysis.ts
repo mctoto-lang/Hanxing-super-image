@@ -277,13 +277,15 @@ export async function runSelectionAnalysisOnce(enterpriseId?: string) {
   return true
 }
 
-export async function runSelectionAnalysisLoop(isRunning: () => boolean) {
+export async function runSelectionAnalysisLoop(isRunning: () => boolean,
+  sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)), onPoll?: (name: string) => void) {
   while (isRunning()) {
     try {
       await runSelectionAnalysisOnce()
+      onPoll?.("selection-analysis")
     } catch (err) {
       console.error("[selection-analysis]", err instanceof Error ? err.message : err)
     }
-    await new Promise((resolve) => setTimeout(resolve, 5000))
+    await sleep(5000)
   }
 }

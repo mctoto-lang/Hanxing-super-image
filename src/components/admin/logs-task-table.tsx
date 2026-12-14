@@ -4,7 +4,7 @@ import { formatDateTime } from "@/lib/datetime"
 import { ConfirmDialog } from "@/components/shared/confirm-dialog"
 
 import { useState, useCallback } from "react"
-import { Eye, Trash2 } from "lucide-react"
+import { Eye, EyeOff } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { MorphingInfinity } from "@/components/ui/morphing-infinity"
@@ -27,7 +27,7 @@ import { toImageSrc } from "@/lib/utils"
 import { SmartImage } from "@/components/ui/smart-image"
 import {
   getTaskDetailAction,
-  deleteTaskLogAction,
+  hideTaskLogAction,
   type TaskLogRow,
   type TaskLogDetail,
 } from "@/server/actions/admin-logs"
@@ -59,15 +59,15 @@ export const STATUS_LABELS: Record<string, string> = {
 }
 
 /**
- * 生图日志表格（客户端：行操作 + 详情/删除弹窗）。
+ * 生图日志表格（客户端：行操作 + 详情/隐藏弹窗）。
  * 数据与分页由服务端页面按 URL 参数取数后传入。
  */
 export function LogsTaskTable({ tasks }: { tasks: TaskLogRow[] }) {
   const [detail, setDetail] = useState<TaskLogDetail | null>(null)
   const [detailOpen, setDetailOpen] = useState(false)
   const [loadingDetail, setLoadingDetail] = useState(false)
-  const [deleteTarget, setDeleteTarget] = useState<TaskLogRow | null>(null)
-  const [deleting, setDeleting] = useState(false)
+  const [hideTarget, setHideTarget] = useState<TaskLogRow | null>(null)
+  const [hiding, setHiding] = useState(false)
 
   const openDetail = useCallback(async (task: TaskLogRow) => {
     setLoadingDetail(true)
@@ -87,21 +87,21 @@ export function LogsTaskTable({ tasks }: { tasks: TaskLogRow[] }) {
     }
   }, [])
 
-  const confirmDelete = async () => {
-    if (!deleteTarget) return
-    setDeleting(true)
+  const confirmHide = async () => {
+    if (!hideTarget) return
+    setHiding(true)
     try {
-      const res = await deleteTaskLogAction(deleteTarget.id)
+      const res = await hideTaskLogAction(hideTarget.id)
       if (res.ok) {
-        toast.success("日志已删除")
-        setDeleteTarget(null)
+        toast.success("日志已隐藏")
+        setHideTarget(null)
       } else {
-        toast.error(res.error ?? "删除失败")
+        toast.error(res.error ?? "隐藏失败")
       }
     } catch {
-      toast.error("删除失败")
+      toast.error("隐藏失败")
     } finally {
-      setDeleting(false)
+      setHiding(false)
     }
   }
 
@@ -166,10 +166,12 @@ export function LogsTaskTable({ tasks }: { tasks: TaskLogRow[] }) {
                     <Button
                       size="sm"
                       variant="ghost"
-                      className="h-7 w-7 p-0 text-destructive hover:text-destructive"
-                      onClick={() => setDeleteTarget(t)}
+                      className="h-7 w-7 p-0"
+                      aria-label="隐藏生图日志"
+                      disabled={t.status !== "completed" && t.status !== "failed"}
+                      onClick={() => setHideTarget(t)}
                     >
-                      <Trash2 className="size-3.5" />
+                      <EyeOff className="size-3.5" />
                     </Button>
                   </div>
                 </TableCell>
@@ -292,26 +294,24 @@ export function LogsTaskTable({ tasks }: { tasks: TaskLogRow[] }) {
         </DialogContent>
       </Dialog>
 
-      {/* 删除确认弹窗（复用 ConfirmDialog，全站确认口径） */}
       <ConfirmDialog
-        open={Boolean(deleteTarget)}
-        onOpenChange={(open) => !open && setDeleteTarget(null)}
-        title="确认删除"
+        open={Boolean(hideTarget)}
+        onOpenChange={(open) => !open && setHideTarget(null)}
+        title="隐藏生图日志"
         description={
           <>
-            确定要删除这条日志记录吗？此操作不可撤销。
-            {deleteTarget ? (
+            隐藏后，企业管理员将无法在生图日志中查看这条记录。用户作品和计费记录仍会保留。
+            {hideTarget ? (
               <span className="mt-2 block rounded-lg bg-muted p-3 text-xs text-muted-foreground">
-                用户：{deleteTarget.username ?? "—"} · 时间：
-                {formatDateTime(deleteTarget.createdAt)}
+                用户：{hideTarget.username ?? "—"} · 时间：
+                {formatDateTime(hideTarget.createdAt)}
               </span>
             ) : null}
           </>
         }
-        confirmText="确认删除"
-        destructive
-        pending={deleting}
-        onConfirm={confirmDelete}
+        confirmText="确认隐藏"
+        pending={hiding}
+        onConfirm={confirmHide}
       />
     </>
   )

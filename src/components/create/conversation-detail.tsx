@@ -80,12 +80,12 @@ export function ConversationDetail({
     tasksRef.current = tasks
   }, [tasks])
 
-  // 轻量状态轮询：只拉 id+status 签名，与本地对比后仅在变化时整页刷新
-  // 拉全量（替代原先每 4s 无条件 router.refresh() 重跑整棵 RSC 树）。
-  // 4s × 300 = 20 分钟上限：任务最长生命周期之后不再无限轮询
+  // 受理不明时状态仍为 processing，退款时间等提示变化也需要刷新。
+  // 等待核实时降低频率，并覆盖两小时结算期限。
+  const awaitingReceipt = tasks.some(t => t.status === "processing" && !!t.errorMessage)
   usePolling(
     hasPending,
-    4000,
+    awaitingReceipt ? 30_000 : 4000,
     async () => {
       try {
         const statuses = await getConversationTaskStatusesAction(conversationId)
@@ -94,14 +94,14 @@ export function ConversationDetail({
           statuses.length !== cur.length ||
           statuses.some((s) => {
             const local = cur.find((t) => t.id === s.id)
-            return !local || local.status !== s.status
+            return !local || local.status !== s.status || local.errorMessage !== s.errorMessage
           })
         if (changed) router.refresh()
       } catch {
         // 网络抖动等瞬态失败：忽略，下一轮重试
       }
     },
-    { maxTicks: 300 },
+    { maxTicks: awaitingReceipt ? 250 : 1900 },
   )
 
   // 收纳触发阈值：展开态高度 + 24px 间隔 + 24px 余量。

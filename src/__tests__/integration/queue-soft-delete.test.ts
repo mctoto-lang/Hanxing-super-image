@@ -100,6 +100,7 @@ beforeAll(async () => {
   const [model] = await db
     .insert(models)
     .values({
+      enterpriseId: entId,
       name: `stopsell-model-${randomUUID().slice(0, 8)}`,
       displayName: "止损测试模型",
       apiEndpoint: "https://stopsell.example.com/v1",

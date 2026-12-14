@@ -40,7 +40,7 @@ export async function listMyTasksAction(opts?: {
 }) {
   const ctx = await requireUserContext()
   const scope = getCurrentEnterpriseScope(ctx)
-  let query = db
+  const query = db
     .select({
       id: generationTasks.id,
       prompt: generationTasks.prompt,
@@ -60,13 +60,9 @@ export async function listMyTasksAction(opts?: {
         eq(generationTasks.enterpriseId, scope.enterpriseId),
         eq(generationTasks.userId, ctx.user.id),
         isNull(generationTasks.deletedAt),
+        opts?.status ? eq(generationTasks.status, opts.status) : undefined,
       ),
     )
-    .$dynamic()
-
-  if (opts?.status) {
-    query = query.where(eq(generationTasks.status, opts.status))
-  }
 
   return await query
     .orderBy(desc(generationTasks.createdAt))

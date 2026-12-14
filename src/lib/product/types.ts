@@ -59,6 +59,7 @@ export interface ProductLanguageOption {
 
 /** 单个生成任务（批次内，前端展示） */
 export interface ProductBatchTaskRow {
+  retryCount: number
   id: string
   status: "queued" | "processing" | "completed" | "failed"
   directionKey: string | null

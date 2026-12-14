@@ -13,7 +13,7 @@ import { verifyUploadToken } from "@/lib/storage/upload-token"
  *   - 路径经 getLocalPath 困在 uploads 根内（防穿越，越界 404）；
  *   - 仅放行白名单图片扩展名并按扩展名设置 Content-Type（拒绝 html/svg 等，
  *     从根本上杜绝把用户上传内容当同源脚本执行的存储型 XSS）；
- *   - 文件名为 UUID 不可变，长缓存 + immutable。
+ *   - 已授权内容禁止共享缓存。
  *
  * 鉴权（登录会话 或 短时效 HMAC 令牌，二选一）：
  *   - 浏览器 <img> 同源请求自带会话 cookie，走会话校验（不再「URL 泄露
@@ -21,9 +21,7 @@ import { verifyUploadToken } from "@/lib/storage/upload-token"
  *   - 无法带 cookie 的机器消费方（上游 AI 拉参考图 / 导出打包 / 样机设计稿
  *     中转 / 图片代理回源）由调用方在 fetch 前用 signUploadToken 追加
  *     ?e&s 令牌（默认 15 分钟）；
- *   - 宽限期：UPLOADS_UNSIGNED_GRACE_END（ISO 日期）之前无签名访问仍放行
- *     （低频告警计数），到期后强制 401。未配置视为宽限中——上线收紧由
- *     运维显式设置日期驱动。
+ *   - 仅固定切换日期前已存在且登记了完整路径的普通素材可短期兼容旧链接。
  *
  * 租户校验（会话路径）：本地存储 key 规范 uploads/<enterpriseId>/...，
  * 首段即租户段——非本企业且非超管 → 403（口径对齐 /api/image/proxy 的
@@ -50,11 +48,23 @@ export const dynamic = "force-dynamic"
 /** 宽限期无签名访问的低频告警计数（每 200 次打一条，避免日志刷屏） */
 let unsignedHits = 0
 
-function unsignedGraceEndMs(): number | null {
-  const raw = env.UPLOADS_UNSIGNED_GRACE_END
-  if (!raw) return null
-  const t = Date.parse(raw)
-  return Number.isFinite(t) ? t : null
+function fixedDate(raw: string | undefined) {
+  if (!raw || !/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z)?$/.test(raw)) return NaN
+  const time = Date.parse(raw)
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === raw.slice(0, 10) ? time : NaN
+}
+
+async function legacyAsset(pathname: string) {
+  const start = fixedDate(env.UPLOADS_UNSIGNED_GRACE_START)
+  const end = Math.min(fixedDate(env.UPLOADS_UNSIGNED_GRACE_END), start + 30 * 86400_000)
+  const now = Date.now()
+  if (!(start <= now && now < end)) return false
+  const listed = env.UPLOADS_UNSIGNED_GRACE_PATHS?.split(",").some(item => item.trim() === pathname)
+  if (!listed) return false
+  const file = getLocalPath(pathname)
+  if (!file) return false
+  const stat = await fs.stat(file).catch(() => null)
+  return !!stat?.isFile() && stat.mtimeMs < start && stat.birthtimeMs < start
 }
 
 async function authorized(
@@ -79,14 +89,10 @@ async function authorized(
     return { ok: false, status: 403 }
   }
   // 3) 宽限期放行无签名访问（到期后 fail-closed）
-  const graceEnd = unsignedGraceEndMs()
-  if (graceEnd === null || Date.now() < graceEnd) {
+  if (!searchParams.has("e") && !searchParams.has("s") && await legacyAsset(pathname)) {
     unsignedHits++
     if (unsignedHits === 1 || unsignedHits % 200 === 0) {
-      console.warn(
-        `[uploads] 无签名访问仍在宽限期内放行（第 ${unsignedHits} 次；` +
-          `设置 UPLOADS_UNSIGNED_GRACE_END 为已过去日期可立即收紧）path=${pathname}`,
-      )
+      console.warn(`[uploads] 旧素材过渡访问 ${unsignedHits} 次，请在截止日前迁移调用方`)
     }
     return { ok: true }
   }
@@ -126,7 +132,7 @@ export async function GET(
   const authz = await authorized(req, pathname, segments[0] ?? "")
   if (!authz.ok) {
     return new Response(authz.status === 403 ? "forbidden" : "unauthorized", {
-      status: authz.status,
+      status: authz.status, headers: { "Cache-Control": "private, no-store" },
     })
   }
 
@@ -139,7 +145,7 @@ export async function GET(
     return new Response(new Uint8Array(data), {
       headers: {
         "Content-Type": contentType,
-        "Cache-Control": "public, max-age=31536000, immutable",
+        "Cache-Control": "private, no-store",
         "X-Content-Type-Options": "nosniff",
         ...(ext === "svg"
           ? { "Content-Disposition": "attachment" }

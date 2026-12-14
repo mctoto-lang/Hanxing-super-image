@@ -2,7 +2,9 @@ import { z } from "zod"
 import { actionNames, connectionLimit, openActions, outputSchema, platformPaths, stdioClientConfig, stockReadScope, type OpenAction } from "./catalog"
 import { isTemuWriteAction, type TemuWriteAction } from "./temu-write-catalog"
 
+import { businessNames, businessTools, type BusinessTool } from "./mcp-business"
 import { generationToolNames, generationTools } from "./generation-catalog"
+import { changeLogistics, previewLogistics } from "./shipment-logistics"
 
 export const openApiVersion = "1.5.0"
 
@@ -144,6 +146,99 @@ export function exampleResponse(action: OpenAction) {
   return { requestId: exampleRequestId, data: examples[action] }
 }
 
+const productCode = "00081"
+const orderId = demoWrite(31).operationId
+const factoryId = demoWrite(32).operationId
+const queriedAt = "2026-12-01T01:15:00Z"
+const stage = { ...demoStore, subPurchaseOrderSn: demoPurchase }
+const stamp = (index: number) => ({ operationId: demoWrite(index).operationId })
+const send = { ...stamp(34), orderId }
+const shipment = { ...stamp(35), orderId, shipDate: "2026-12-06", boxQty: 4 }
+const request = { ...stamp(36), orderId, qty: 40 }
+const previewId = demoWrite(38).operationId
+const quote = { expressCompanyId: 21, expressCompanyName: "示例速递", minFee: "8.5", maxFee: "10.2", feeIncomplete: false }
+const pickupAt = "2026-12-02T18:00:00+08:00"
+const logisticsInput = { ...demoStore, expressDeliverySn: "DEMO-TRACK-001", pickupAt, expressCompanyId: 21 }
+export const businessExamples = {
+  [previewLogistics]: {
+    input: logisticsInput,
+    output: { ...demoStore, expressDeliverySn: logisticsInput.expressDeliverySn, status: "ready", batchCandidates: [],
+      batch: { expressBatchSn: "DEMO-EB-001", deliveryOrderSns: [demoShipping], packageCount: 2, weightKg: 1,
+        volumeM3: 0.01, defaultWeight: true, defaultVolume: true,
+        current: { expressCompanyId: 20, expressCompanyName: "示例快运", pickupAt: "2026-12-01T18:00:00+08:00" } },
+      options: [{ ...quote, availableAtTarget: true, slots: [{ bjDate: "2026-12-02", bjStartTime: "09:00", bjEndTime: "19:00" }] }],
+      selected: { ...quote, pickupAt }, previewId, expiresAt: "2026-12-01T09:25:00+08:00" },
+    retry: "choose_batch 请选定 expressBatchSn。choose_option 请列出可选公司、时段、费用，选定后重新预览。默认重量 1 kg 和体积 0.01 m³ 须标注。预览有效期 10 分钟。",
+  },
+  [changeLogistics]: {
+    input: { ...demoWrite(39), previewId, confirmed: true },
+    output: { ...demoWrite(39), action: changeLogistics, state: "pending", receipt: { phase: "queued" }, error: null },
+    retry: "费用不完整时须经用户明确接受后传 acceptIncompleteFee=true。用原操作号回查 logisticsSnapshots 核对新运单，结果待核实时禁止重复改约。",
+  },
+  temu_list_stockable_products: {
+    input: { ...demoStore, onlyCanPurchase: true },
+    output: { ...demoStore, nextPage: null, items: [{ productSkcId: "100100", productName: "样品", productCode, capturedAt: queriedAt,
+      skus: [{ skuId: "100101", className: "蓝色", canPurchase: true }] }] },
+    retry: "快照中的 null 表示未知。缺少标记时等待同步，不通过真实申报探测上限。",
+  },
+  temu_list_ship_staging: {
+    input: stage,
+    output: { ...demoStore, queriedAt, nextPage: null, complete: true, items: [{ subPurchaseOrderSn: demoPurchase,
+      productName: "样品", skcExtCode: productCode, subWarehouseName: "一仓", purchaseQuantity: 6, actualDeliveredNum: 0,
+      skus: [{ productSkuId: 100101, skuDeliveryQuantityMaxLimit: 6, productSkuPurchaseQuantity: 6 }] }] },
+    retry: "complete=false 表示可能还有未检索到的单据，按子单号重查。nextPage 有值时继续分页。",
+  },
+  temu_list_receiving_warehouses: {
+    input: stage, output: { ...stage, queriedAt, items: [{ subWarehouseId: 201, name: "一仓" }] },
+    retry: "没有可选仓时核对店铺和子单，再刷新发货台。多个结果须请用户选择。",
+  },
+  temu_precheck_ship_order: {
+    input: { ...demoStore, order: exampleInputs.temu_create_ship_order.order, deliveryAddressId: 101, subWarehouseId: 201 },
+    output: { ...demoStore, queriedAt, status: "passed", issues: [] },
+    retry: "blocked 时按 issues 修正数量、分箱或地址。unknown 时重新读取数据。仅 passed 表示本次预检通过，实际建单需独立授权并复核。",
+  },
+  inventory_get_replenishment_advice: {
+    input: { productCode, bufferDays: 7 },
+    output: { nextPage: null, bufferDays: 7, items: [{ productCode, name: "样品", totalQty: 20, producingQty: 10, temuStock: 20,
+      dailySales: 10, leadTimeDays: 5, stockUpper: 140, moq: 80, cartonQty: 24, targetQty: 120,
+      confirmationReasons: ["未满整箱"], suggestQty: 90, expectedDate: "2026-12-06", stagnant: false }] },
+    retry: "权限不足时同时核对库存和补货权限。采用企业全部非演示店铺汇总，可含停用店铺历史。无日销时不要自动下单。",
+  },
+  inventory_list_factories: {
+    input: { search: "F1" }, output: { nextPage: null, items: [{ factoryId, name: "示例工厂", code: "F1" }] },
+    retry: "未匹配时核对代号、启用状态及下一页。不要以工厂名称代替 ID。",
+  },
+  inventory_create_production_order: {
+    input: { ...stamp(33), productCode, factoryId, quantity: 100, productionDate: "2026-12-01" },
+    output: { ...stamp(33), orderId, status: "materials_pending", expectedDate: "2026-12-06" },
+    retry: "货号须保留前导零。停产货号须先恢复生产才能新建，原订单仍可履约。明确拒绝后重新确认并使用新操作号。",
+  },
+  inventory_send_production_materials: {
+    input: { ...send, auxBarcode: true }, output: { ...send, status: "producing" },
+    retry: "仅待出材料可办理。状态不符时先读取生产单详情。",
+  },
+  inventory_register_factory_shipment: {
+    input: shipment, output: { ...shipment, status: "factory_shipped" },
+    retry: "仅生产中或工厂已发可办理。更新前列出原值和新值，请用户确认变更。",
+  },
+  inventory_request_production_receipt: {
+    input: { ...request, reason: "首批实收" },
+    output: { ...request, applicationId: demoWrite(37).operationId, phase: "awaiting_site_review" },
+    retry: "no_approver 时请管理员设置确认人。pending 仍未入库。通过 operations_get_receipt 核对 receipt.phase，received 表示已入库，refused 表示拒绝，invalidated 表示申请因删单或撤权失效。",
+  },
+} satisfies { [K in BusinessTool]: { input: z.input<(typeof businessTools)[K]["input"]>
+  output: z.output<(typeof businessTools)[K]["output"]>; retry: string } }
+
+export function businessGuide(name: BusinessTool) {
+  const tool = businessTools[name]
+  const sample = businessExamples[name]
+  const confirmation = tool.readOnly ? "只读" : name === "inventory_request_production_receipt" ? "星图站内确认" : "用户在 AI 对话中确认"
+  const permission = name === "inventory_get_replenishment_advice" ? "inventory.read + " + tool.permission
+    : name === previewLogistics || name === changeLogistics ? "temu.shipments.read + " + tool.permission : tool.permission
+  const retry = sample.retry + (tool.readOnly ? "" : " 超时先查回执，重试沿用原 operationId 和原参数。更改内容须重新确认并换用新操作号。")
+  return { confirmation, permission, retry, params: { name, arguments: sample.input }, response: { requestId: exampleRequestId, data: sample.output } }
+}
+
 /** Traverse the same JSON Schema that the MCP client receives, including array rows and variant fields. */
 export function documentedFields(schema: z.core.JSONSchema.JSONSchema) {
   const fields = new Map<string, z.core.JSONSchema.JSONSchema>()
@@ -211,6 +306,17 @@ export function agentGuide() {
     "查询生产单需要单独授权。先查 inventory_list_production_orders，再按 orderId 查完整明细。普通详情读取已保存物流。用户明确查最新时调用 inventory_refresh_production_logistics，查询可能消耗企业额度。", "",
     "已有查询库存权限可读企业全部库存字段、近 20 笔变动和库存分析。quantity 为可操作主仓余额，totalQty 为企业自有仓合计。企业条码与货号原文相同。查 TEMU 实码时向 inventory_get_stock 传所选且可查商品的 storeIds。查更早的记录用 inventory_list_movements。核对一张发货单是否已扣时，用 type=ship_deduct、refType=ship_order 和 refId=发货单号查流水，并选择覆盖发货日期的区间。", "",
     "库存写入前逐行列出仓库、货号、原因、变动前余额、有符号增减及预计余额，只提交当前用户确认的行。批量出入库整批提交。退货入库按实收。已确认发货单的补扣需同一连接同时具备 inventory.outbound 与该操作店铺的发货库存补扣授权，按原 operationId 回查逐单结果及流水。outcome=blocked 时整批未扣，shortages 列出所需及可用件数。partial 或 needs_review 时核对每张单的状态和流水后再处理。", "",
+    "## 履约与生产管理（仅 MCP）", "",
+    "每次仅操作用户指定且已授权的店铺。申报快照、发货台上限、卖家发货地址和平台收货仓分别核对。预检无写入能力。", "",
+    "改约先用 temu_list_shipments 传 expressDeliverySn 和 storeId 或 storeIds，不加日期视图，读完全部 nextPage。选定同一操作店铺和批次，再用 temu_preview_shipment_logistics。只改时间时沿用原公司，只换公司时保留可约的原时间。不可约时展示候选与费用，由用户选择后重新预览。", "",
+    "仅 ready 可提交。先展示操作店铺、批次、全部发货单、箱数、重量体积及默认估算标记、新旧公司和北京时间、运费区间。费用未知或只有部分报价时须明确说明并取得用户接受。当前用户确认整批方案后再调用 temu_change_shipment_logistics。方案变化或过期须重新预览确认，禁止用装箱发货代替改约。", "",
+    "建单、发材料、登记工厂发货前逐项展示生产单或原货号、工厂、数量、日期和本次变更，取得用户确认。工厂发货与入库是独立动作。", "",
+    "生产收货只发起申请。管理员在该连接指定成员或权限组，确认人登录星图生产规划 → 待确认入库核对。待收量或余额变化后需重新核对，待收不足不可入库。普通入库不核销生产单，严禁用普通入库代替按单收货或对同一批货重复入库。", "",
+    ...businessNames.map(name => {
+      const guide = businessGuide(name)
+      return "- " + name + " · " + guide.permission + " · " + guide.confirmation + "。" + businessTools[name].description +
+        guide.retry + "\n\n  tools/call 参数 \n\n  `" + JSON.stringify(guide.params) + "`\n\n  成功示例\n\n  `" + JSON.stringify(guide.response) + "`\n"
+    }), "",
     "## TEMU 写入回执", "",
     "- `pending` 表示已登记或正在提交。用原操作号回查。",
     "- `succeeded` 表示已受理。按动作读取 `receipt.purchaseOrderSn`、`receipt.deliveryOrderSns`、`receipt.expressBatchSn` 或 `receipt.productId`。加入发货台的回执会列出 `joined` 和 `rejectedSns`。素材回执的 `mediaStatus=submitted` 表示已提交。",

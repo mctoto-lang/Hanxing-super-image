@@ -37,6 +37,7 @@ async function main() {
     .filter(Number.isFinite)
   console.log("在售 productId 数:", ids.length)
   const built = await getTemuCallContext(store)
+  if ("error" in built) throw new Error(built.error)
   const env = await callTemuApi<{ adsDetail?: unknown[] }>(
     "bg.glo.searchrec.ad.detail.query",
     { productIdList: ids.slice(0, 20) },

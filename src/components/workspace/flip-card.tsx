@@ -209,6 +209,7 @@ export const FlipCard = memo(function FlipCard({
     (i) => i.source !== "uploaded",
   ).length
   const failedImages = images.filter((i) => i.status === "failed")
+  const pendingMessage = images.find(i => (i.status === "pending" || i.status === "generating") && i.errorMessage)?.errorMessage
   const pendingImageCount = images.filter(
     (i) => i.status === "pending" || i.status === "generating",
   ).length
@@ -777,7 +778,7 @@ export const FlipCard = memo(function FlipCard({
                   <div className="flex h-full items-center justify-center">
                     <span className="animate-pulse bg-gradient-to-r from-muted-foreground to-foreground bg-clip-text text-sm font-medium text-transparent">
                       {hasGeneratingImage
-                        ? "生成中"
+                        ? pendingMessage || "生成中"
                         : isAgentReviewing
                           ? "评审中"
                           : "撰写中"}

@@ -365,3 +365,12 @@ export const inventoryProductLogs = pgTable(
   },
   (t) => [index("inv_plog_product").on(t.productId, t.createdAt)],
 )
+
+export const adviceBatches = pgTable("inventory_advice_batch", {
+  enterpriseId: uuid("enterprise_id").notNull().references(() => enterprises.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").notNull(),
+  batchId: uuid("batch_id").notNull(),
+  fingerprint: text("fingerprint").notNull(),
+  receipt: jsonb("receipt").$type<{ productId: string; code: string; orderId: string; qty: number }[]>().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, t => [uniqueIndex("advice_batch_identity").on(t.enterpriseId, t.userId, t.batchId)])

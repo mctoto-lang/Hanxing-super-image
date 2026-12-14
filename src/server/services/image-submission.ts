@@ -1,6 +1,7 @@
-import { and, asc, eq } from "drizzle-orm"
+import { publishImages } from "@/lib/queue/open-image-dispatch"
+import { and, asc, eq, isNull, or, inArray } from "drizzle-orm"
 import { db } from "@/db/client"
-import { models, generationTasks } from "@/db/schema"
+import { models, generationTasks, imageDeliveries, conversations } from "@/db/schema"
 import type { UserContext } from "@/lib/auth/user-context"
 import { checkModelAccess, checkModuleAccess } from "@/lib/auth/permissions"
 import { deductUserCredits, type DbTx } from "./credits-service"
@@ -14,7 +15,9 @@ export async function listMemberImageModels(ctx: UserContext) {
 
   const scope = { enterpriseId: ctx.enterprise.id }
   // 查询 visibleInCreate + isActive 的模型（平台预置 + 企业私有）
-  const createVisible = await db
+  const presets = ctx.enterprise.visiblePresetModels ?? []
+  const allowed = ctx.group?.allowedModels ?? []
+  return db
     .select({
       id: models.id,
       name: models.name,
@@ -34,29 +37,12 @@ export async function listMemberImageModels(ctx: UserContext) {
       enterpriseId: models.enterpriseId,
     })
     .from(models)
-    .where(and(eq(models.isActive, true), eq(models.visibleInCreate, true)))
+    .where(and(eq(models.isActive, true), eq(models.visibleInCreate, true),
+      or(eq(models.enterpriseId, scope.enterpriseId),
+        and(isNull(models.enterpriseId), presets.length ? inArray(models.id, presets) : undefined)),
+      allowed.length ? inArray(models.id, allowed) : undefined))
     .orderBy(asc(models.sortOrder), asc(models.createdAt))
 
-  // 平台 + 本企业私有模型
-  const accessible = createVisible.filter(
-    (m) => m.enterpriseId === null || m.enterpriseId === scope.enterpriseId,
-  )
-
-  // 平台生图模型按企业 visiblePresetModels 白名单过滤（需求 2c：空 = 全部可见）
-  const visiblePreset =
-    (ctx.enterprise?.visiblePresetModels as string[] | null) ?? []
-  const filtered =
-    visiblePreset.length === 0
-      ? accessible
-      : accessible.filter(
-          (m) => m.enterpriseId !== null || visiblePreset.includes(m.id),
-        )
-
-  // 权限组 allowedModels 过滤（空 = 放行全部）
-  if (ctx.group && ctx.group.allowedModels.length > 0) {
-    return filtered.filter((m) => ctx.group!.allowedModels.includes(m.id))
-  }
-  return filtered
 }
 
 export function imageModelDenial(ctx: UserContext, model?: ImageModel) {
@@ -114,7 +100,7 @@ export async function insertPaidImageTask(tx: DbTx, ctx: UserContext, model: Ima
       referenceImages: input.referenceImages ?? null,
       conversationId: input.conversationId,
       openConnectionId: input.openConnectionId,
-      openNextAttemptAt: input.openConnectionId ? new Date() : null,
+      openNextAttemptAt: new Date(),
     })
     .returning({ id: generationTasks.id })
 
@@ -128,4 +114,53 @@ export async function insertPaidImageTask(tx: DbTx, ctx: UserContext, model: Ima
   })
 
   return task!.id
+}
+
+export async function retryPaidImage(ctx: UserContext, taskId: string, source: "create" | "product" | "weartry", expectedVersion: number) {
+  const enterpriseId = ctx.enterprise?.id
+  if (!enterpriseId || checkModuleAccess(ctx, source)) return "无权使用此模块"
+  if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0) return "缺少有效的任务版本，请刷新页面后重试"
+  try {
+    await db.transaction(async tx => {
+      const scope = and(eq(generationTasks.id, taskId), eq(generationTasks.enterpriseId, enterpriseId),
+        eq(generationTasks.userId, ctx.user.id), eq(generationTasks.source, source),
+        isNull(generationTasks.deletedAt), isNull(generationTasks.openConnectionId), eq(generationTasks.status, "failed"))
+      const [row] = await tx.select({ task: generationTasks, model: models }).from(generationTasks)
+        .innerJoin(models, eq(generationTasks.modelId, models.id)).where(scope)
+      if (!row) throw new Error("未找到可重试的失败任务")
+      const { task, model } = row
+      if (expectedVersion !== task.retryCount) throw new Error("任务已更新，请刷新后重试")
+      if (task.conversationId) {
+        const [visibleConversation] = await tx.select({ id: conversations.id }).from(conversations)
+          .where(and(eq(conversations.id, task.conversationId), eq(conversations.enterpriseId, enterpriseId),
+            eq(conversations.userId, ctx.user.id), isNull(conversations.deletedAt))).for("share")
+        if (!visibleConversation) throw new Error("会话已删除或不可用")
+      }
+      const visible = source === "product" ? model.visibleInProduct : source === "weartry" ? model.visibleInWeartry : model.visibleInCreate
+      const presets = ctx.enterprise!.visiblePresetModels ?? []
+      if (!visible || !model.isActive || checkModelAccess(ctx, model.id) ||
+          (model.enterpriseId ? model.enterpriseId !== enterpriseId : presets.length && !presets.includes(model.id))) {
+        throw new Error("模型已停用或当前没有使用权限")
+      }
+      const successes = new Set(task.succeededIndexes ?? task.resultImages?.map((_, i) => i) ?? [])
+      const count = task.imageCount - successes.size
+      if (count <= 0) throw new Error("所有图片均已生成，无需重试")
+      const unit = task.costPerImage ?? model.costPerImage
+      const amount = unit * count
+      const version = task.retryCount + 1
+      const [claimed] = await tx.update(generationTasks).set({
+        retryCount: version, status: "queued", errorMessage: null, startedAt: null, completedAt: null, adminLogHiddenAt: null,
+        openNextAttemptAt: new Date(), openLeaseToken: null, openLeaseUntil: null,
+        priority: ctx.group?.priority ?? 0, creditsCharged: task.creditsCharged + amount, costPerImage: unit,
+      }).where(and(scope, eq(generationTasks.retryCount, expectedVersion))).returning({ id: generationTasks.id })
+      if (!claimed) throw new Error("任务已更新，请刷新后重试")
+      await tx.delete(imageDeliveries).where(and(eq(imageDeliveries.taskId, task.id), eq(imageDeliveries.state, "failed")))
+      if (amount > 0) await deductUserCredits({ tx, enterpriseId, userId: ctx.user.id, amount, taskId,
+        remark: `${model.displayName} 第${version}次重试 ×${count}` })
+    })
+  } catch (e) {
+    return e instanceof Error ? e.message : "重试提交失败"
+  }
+  await publishImages([taskId])
+  return null
 }

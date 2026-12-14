@@ -1,29 +1,19 @@
 "use client"
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode, type RefObject } from "react"
-import { PageTabs } from "@/components/shared/page-tabs"
-import { platformPaths } from "@/lib/open-platform/catalog"
 
-const tabs = [
-  { value: "matrix", label: "授权管理", href: platformPaths.admin },
-  { value: "connections", label: "连接与密钥", href: platformPaths.admin + "?tab=connections" },
-  { value: "calls", label: "调用记录", href: platformPaths.admin + "?tab=calls" },
-]
-
-export type PlatformTab = "matrix" | "connections" | "calls"
+export type PlatformTab = "permissions" | "connections" | "calls"
 type NavigateGuard = (href: string, event: { preventDefault: () => void }) => void
 const NavigationGuard = createContext<RefObject<NavigateGuard | null> | null>(null)
 
-export function PlatformWorkspace({ tab, children }: { tab: PlatformTab; children: ReactNode }) {
+export function useWorkspaceGuard() {
+  const guard = useContext(NavigationGuard)
+  return (href: string, event: { preventDefault: () => void }) => guard?.current?.(href, event)
+}
+
+export function PlatformWorkspace({ children }: { children: ReactNode }) {
   const guard = useRef<NavigateGuard | null>(null)
-  return <NavigationGuard.Provider value={guard}>
-    <div className="min-w-0 space-y-5">
-      <nav aria-label="开放平台">
-        <PageTabs tabs={tabs} value={tab} onNavigate={(href, event) => guard.current?.(href, event)} />
-      </nav>
-      {children}
-    </div>
-  </NavigationGuard.Provider>
+  return <NavigationGuard.Provider value={guard}>{children}</NavigationGuard.Provider>
 }
 
 export function useGrantNavigation(dirty: boolean, saving: boolean) {
@@ -46,5 +36,5 @@ export function useGrantNavigation(dirty: boolean, saving: boolean) {
     }
   }, [dirty, guardRef, onNavigate])
 
-  return { onNavigate, destination, setDestination }
+  return { destination, setDestination }
 }

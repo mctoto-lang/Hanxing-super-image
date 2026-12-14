@@ -1,10 +1,14 @@
+import { toBjDay } from "@/lib/temu-bj-day"
+import { advicePage } from "@/server/services/replenishment-advice"
+import { addDays } from "@/server/services/production-operations"
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest"
 import { randomUUID } from "node:crypto"
-import { and, eq } from "drizzle-orm"
+import { eq } from "drizzle-orm"
 import { db } from "@/db/client"
 import { enterprises, permissionGroups, temuStores, temuSalesOverviews } from "@/db/schema"
 import { MODULE_NAMES } from "@/db/schema/_shared"
 import {
+  inventorySettings,
   inventoryFactories,
   inventoryProducts,
   inventoryProductionOrders,
@@ -53,7 +57,7 @@ async function seedSales(
   opts: { skcId?: string; warehouse?: number; waitDelivery?: number } = {},
 ) {
   const rows = Array.from({ length: days }, (_, i) => {
-    const day = new Date(Date.now() - (days - 1 - i) * 86400000).toISOString().slice(0, 10)
+    const day = toBjDay(new Date(Date.now() - (days - 1 - i) * 86400000))
     return {
       storeId,
       skcId: opts.skcId ?? `SKC-${code}-${i}`,
@@ -166,7 +170,7 @@ describe("日快照 + 补货建议 + 库存分析", () => {
   })
 
   it("补货建议：销速轨 + MOQ/装箱取整 + 上限卡量 + 停止生产排除 + 无销速不出建议 + 滞销标记", async () => {
-    // B9001：销速轨。日均 10、周期 10+缓冲 7 → 目标 170；现有 150 → 建议 20 → MOQ 100 → 装箱 105 取整 → 210 → 上限 200-150=50 → 卡到 50
+    // B9001：销速轨。日均 10、周期 10+缓冲 7 → 目标 170；现有 150 → 建议 20 → MOQ 100 → 装箱 105 取整 → 105 → 上限 200-150=50 → 卡到 50
     const b = await createProduct("B9001", {
       leadTimeDays: 10,
       cartonQty: 105,
@@ -207,7 +211,7 @@ describe("日快照 + 补货建议 + 库存分析", () => {
     await seedSales("D9001", 5, 14)
 
     // E9001：滞销（近30天有数据但 0 销量且有库存）
-    const e = await createProduct("E9001")
+    const e = await createProduct("E9001", { moq: 20, cartonQty: 10 })
     await manualMovementAction({
       productId: e.id,
       warehouseId: mainWhId,
@@ -231,6 +235,8 @@ describe("日快照 + 补货建议 + 库存分析", () => {
 
     const eRow = r.rows.find((x) => x.productCode === "E9001")
     expect(eRow?.stagnant).toBe(true)
+    expect(eRow?.suggestQty).toBe(0)
+    expect(bRow?.confirmationReasons).toEqual(["未达起订量", "未满整箱"])
   })
 
   it("预警汇总（六态）：缺货/补货/滞销；默认阈值 14 天", async () => {
@@ -355,18 +361,17 @@ describe("日快照 + 补货建议 + 库存分析", () => {
   })
 
   it("批量生成生产单（每行一单，待出材料）", async () => {
-    const [c] = await db
-      .select()
-      .from(inventoryProducts)
-      .where(and(eq(inventoryProducts.enterpriseId, entId), eq(inventoryProducts.productCode, "C9001")))
+    const c = await createProduct("BATCH9001", { leadTimeDays: 11 })
+    await seedSales("BATCH9001", 10, 14)
     const r = await createProductionOrdersFromAdviceAction({
+      batchId: randomUUID(), bufferDays: 7,
       factoryId: (
         await db
           .insert((await import("@/db/schema/inventory")).inventoryFactories)
           .values({ enterpriseId: entId, code: "JS", name: "测试工厂" })
           .returning()
       )[0]!.id,
-      items: [{ productId: c!.id, qty: 180 }],
+      items: [{ productId: c.id, qty: 180, confirmed: [] }],
     })
     expect(r.ok).toBe(true)
     if (r.ok) expect(r.created).toBe(1)
@@ -413,4 +418,83 @@ describe("日快照 + 补货建议 + 库存分析", () => {
     expect(r.pending.some((x) => x.productCode === "E9001" && x.status === "stagnant")).toBe(true)
     expect(r.pending.some((x) => x.productCode === "D9001" && x.status === "clearance")).toBe(true)
   })
+  it("整批按确认的有效建议创建 101 单并返回完整回执", { timeout: 30000 }, async () => {
+    const products = await db.insert(inventoryProducts).values(Array.from({ length: 101 }, (_, i) => ({
+      enterpriseId: entId, productCode: "ORD" + (101 + i), name: "批量样本", moq: 10, leadTimeDays: 4,
+    }))).returning()
+    await db.insert(temuSalesOverviews).values(products.map(p => ({
+      storeId, skcId: p.productCode, capturedAt: new Date(), capturedDay: new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }),
+      productSn: p.productCode, todaySalesVolume: 10, contentHash: p.productCode,
+    })))
+    const advice = await getReplenishmentAdviceAction({ bufferDays: 5 })
+    if (!advice.ok) throw Error(advice.error)
+    const items = advice.rows.filter(row => row.productCode.startsWith("ORD")).map(r => ({
+      productId: r.productId, qty: r.suggestQty, confirmed: r.confirmationReasons,
+    }))
+    expect(items).toHaveLength(101)
+    const [factory] = await db.insert(inventoryFactories).values({ enterpriseId: entId, code: "BATCH", name: "批量工厂" }).returning()
+    const request = { factoryId: factory.id, items, bufferDays: 5, batchId: randomUUID() }
+    const result = await createProductionOrdersFromAdviceAction(request)
+    if (!result.ok) throw Error(result.error)
+    expect(result.created).toBe(101)
+    expect(new Set(result.receipt.map(row => row.orderId)).size).toBe(101)
+    expect(await createProductionOrdersFromAdviceAction(request)).toEqual(result)
+    const orders = await db.select().from(inventoryProductionOrders).where(eq(inventoryProductionOrders.factoryId, factory.id))
+    expect(orders).toHaveLength(101)
+  })
+
+  it("复核 150 行，停产和数量变化均暂停整批，重新确认后只建 149 单", { timeout: 30000 }, async () => {
+    const products = await db.insert(inventoryProducts).values(Array.from({ length: 150 }, (_, i) => ({
+      enterpriseId: entId, productCode: "CONFIRM" + i, name: "复核样本", moq: 10, leadTimeDays: 4,
+    }))).returning()
+    await db.insert(temuSalesOverviews).values(products.map(p => ({
+      storeId, skcId: p.productCode, capturedAt: new Date(), capturedDay: new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }),
+      productSn: p.productCode, todaySalesVolume: 10, contentHash: p.productCode,
+    })))
+    const advice = await getReplenishmentAdviceAction({ bufferDays: 5 })
+    if (!advice.ok) throw Error(advice.error)
+    const items = advice.rows.filter(r => r.productCode.startsWith("CONFIRM")).map(r => ({
+      productId: r.productId, qty: r.suggestQty, confirmed: r.confirmationReasons,
+    }))
+    expect(items).toHaveLength(150)
+    const [factory] = await db.insert(inventoryFactories).values({ enterpriseId: entId, code: "CHECK", name: "复核工厂" }).returning()
+    const submit = () => createProductionOrdersFromAdviceAction({ factoryId: factory.id, items, bufferDays: 5, batchId: randomUUID() })
+    const orders = () => db.select().from(inventoryProductionOrders).where(eq(inventoryProductionOrders.factoryId, factory.id))
+    await db.update(inventoryProducts).set({ productionState: "stopped" }).where(eq(inventoryProducts.id, items[149]!.productId))
+    expect(await submit()).toMatchObject({ ok: false, changes: [{ reason: "已停产" }] })
+    expect(await orders()).toHaveLength(0)
+    items.pop()
+    await db.update(inventoryProducts).set({ moq: 500 }).where(eq(inventoryProducts.id, items[0]!.productId))
+    expect(await submit()).toMatchObject({ ok: false, changes: [{ reason: "建议量已改变", now: 500 }] })
+    expect(await orders()).toHaveLength(0)
+    items[0]!.qty = 500
+    expect(await submit()).toMatchObject({ ok: true, created: 149 })
+    expect(await orders()).toHaveLength(149)
+  })
+
+  it("北京跨月生产日按自然日计算交期，滞销有缺口须明确确认，单品与列表销量一致", async () => {
+    const date = toBjDay(new Date("2026-01-31T16:05:00Z"))
+    expect(date).toBe("2026-02-01")
+    expect(addDays(date, 28)).toBe("2026-03-01")
+    expect(addDays(date, null)).toBeNull()
+    const p = await createProduct("L007", { leadTimeDays: 10 })
+    await db.update(inventorySettings).set({ stagnantDays: 7 }).where(eq(inventorySettings.enterpriseId, entId))
+    await manualMovementAction({ productId: p.id, warehouseId: mainWhId, type: "manual_in", qty: 1, reason: "样本" })
+    await seedSales("L7", 0, 7)
+    await db.insert(temuSalesOverviews).values({
+      storeId, productSn: "L7", skcId: "prev-activity", capturedAt: new Date(),
+      capturedDay: toBjDay(new Date(Date.now() - 9 * 86400000)), todaySalesVolume: 30, contentHash: "prev-activity",
+    })
+    const web = await getReplenishmentAdviceAction({ bufferDays: 0 })
+    const page = await advicePage(entId, 0, "L007", 1, 1)
+    expect(page.items[0]).toEqual(web.ok && web.rows.find(row => row.productId === p.id))
+    expect(page.items[0]).toMatchObject({ stagnant: true, confirmationReasons: ["滞销"], dailySales: 0.6, suggestQty: 5 })
+    const [factory] = await db.insert(inventoryFactories).values({ enterpriseId: entId, code: "SLOW", name: "滞销单选" }).returning()
+    const item = { productId: p.id, qty: page.items[0]!.suggestQty, confirmed: [] as string[] }
+    const input = { factoryId: factory.id, items: [item], bufferDays: 0 }
+    expect(await createProductionOrdersFromAdviceAction({ ...input, batchId: randomUUID() })).toMatchObject({ ok: false })
+    item.confirmed = ["滞销"]
+    expect(await createProductionOrdersFromAdviceAction({ ...input, batchId: randomUUID() })).toMatchObject({ created: 1 })
+  })
+
 })

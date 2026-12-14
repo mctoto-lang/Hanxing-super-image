@@ -89,7 +89,7 @@ export function OrderFormDialog({
   }, [open, editing])
 
   const submit = () => {
-    if (!editing && !product) {
+    if (!product) {
       toast.error("请选择货号")
       return
     }
@@ -111,7 +111,7 @@ export function OrderFormDialog({
       }
     }
     const payload = {
-      productId: product!.id,
+      productId: product.id,
       factoryId,
       quantity: qty,
       productionDate,
@@ -142,13 +142,14 @@ export function OrderFormDialog({
           <DialogTitle>{editing ? "编辑生产单" : "新建生产单"}</DialogTitle>
           <DialogDescription>
             预计交期 = 生产日期 + 商品档案生产周期（自动计算，超期标红）。
-            编辑仅限进行中前三态。
+            新建或更换货号时只可选择在产货号。
           </DialogDescription>
         </DialogHeader>
         <div className="grid gap-3">
           <div className="grid gap-1.5">
             <Label>货号 *</Label>
             <ProductPicker
+              activeProductionOnly
               value={product}
               onChange={(p) => {
                 setProduct(p)

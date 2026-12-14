@@ -1,3 +1,4 @@
+import { UPLOAD_ROOT } from "@/lib/storage/upload-root"
 import path from "node:path"
 import { createReadStream } from "node:fs"
 import { stat } from "node:fs/promises"
@@ -14,7 +15,7 @@ export function templateObject(cfg: StorageConfig, file: string) {
 }
 
 export function localTemplateFile(file: string) {
-  return path.resolve("uploads", ".video-templates", file)
+  return path.resolve(UPLOAD_ROOT, ".video-templates", file)
 }
 
 async function templateResponse(file: string, request?: Request) {

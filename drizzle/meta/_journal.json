@@ -904,6 +904,34 @@
       "when": 1796774400003,
       "tag": "0128_open_media_generation",
       "breakpoints": true
+    },
+    {
+      "idx": 129,
+      "version": "7",
+      "when": 1796774400004,
+      "tag": "0129_mcp_production_receipts",
+      "breakpoints": true
+    },
+    {
+      "idx": 130,
+      "version": "7",
+      "when": 1797206400000,
+      "tag": "0130_inventory_advice_batch",
+      "breakpoints": true
+    },
+    {
+      "idx": 131,
+      "version": "7",
+      "when": 1797206400001,
+      "tag": "0131_delivery_and_sync",
+      "breakpoints": true
+    },
+    {
+      "idx": 132,
+      "version": "7",
+      "when": 1797206400002,
+      "tag": "0132_admin_log_visibility",
+      "breakpoints": true
     }
   ]
 }

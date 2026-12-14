@@ -18,7 +18,7 @@ export const redis: Redis =
     // 连接失败时打印而不是直接崩（队列降级策略见 §R10）
     maxRetriesPerRequest: 3,
     enableReadyCheck: true,
-    lazyConnect: false,
+    lazyConnect: true,
     retryStrategy: (times) => Math.min(times * 200, 2000),
   })
 
@@ -26,6 +26,6 @@ if (process.env.NODE_ENV !== "production") {
   globalForRedis.__redis = redis
 }
 
-redis.on("error", (err) => {
+if (!redis.listenerCount("error")) redis.on("error", (err) => {
   console.error("[redis] 连接错误:", err.message)
 })

@@ -1,3 +1,4 @@
+import { UPLOAD_ROOT } from "@/lib/storage/upload-root"
 import { randomUUID } from "node:crypto"
 import { readFile, rm } from "node:fs/promises"
 import path from "node:path"
@@ -41,7 +42,7 @@ const fixture = path.resolve("src/__tests__/fixtures/video-two-seconds.mp4")
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); ctx.value = null; cloud.enabled = false; cloud.objects.clear() })
 afterAll(async () => {
   for (const kind of ["input", "output"]) {
-    const root = path.resolve("uploads", ".video-" + kind)
+    const root = path.resolve(UPLOAD_ROOT, ".video-" + kind)
     const dir = path.resolve(root, tenant)
     if (path.dirname(dir) === root) await rm(dir, { recursive: true, force: true })
   }

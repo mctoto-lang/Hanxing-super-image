@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, vi } from "vitest"
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest"
 import { createHash, randomUUID } from "node:crypto"
 import { eq, inArray, sql } from "drizzle-orm"
 import { db } from "@/db/client"
@@ -33,6 +33,10 @@ import { temuDayStr, temuStartOfToday, temuStartOfWeek } from "@/server/services
  * 列表 action 状态预设/货号过滤/分页/店铺归属守卫。
  * 官方 API mock fetch 按 type 分发；企业鉴权与落库走真库。
  */
+
+// 列表也会补全发货地址，默认提供空地址簿。
+beforeEach(() => { vi.stubGlobal("fetch", mockWizardFetch({ "bg.mall.address.get": [] })) })
+afterEach(() => { vi.unstubAllGlobals() })
 
 const mockSession = vi.hoisted(() => ({ userId: null as string | null }))
 vi.mock("@/lib/auth/config", () => ({
@@ -1339,8 +1343,6 @@ describe("发货五步向导写操作", () => {
       if (deadline != null) {
         expect(Math.abs(deadline - (before + leftMs))).toBeLessThan(60_000)
       }
-      vi.unstubAllGlobals()
-
       // 无取消剩余毫秒（已发货单）→ cancelDeadline null（不造假）
       await upsertShipOrderRows(storeId, new Date(), [
         SHIP_ROW({ deliveryOrderSn: "FH-OFFICIAL-2", subPurchaseOrderSn: "WB-OFFICIAL-2", status: 1, deliveryOrderCancelLeftTime: "" }),

@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { temuShipCreateOrderSchema, temuShipSendActionSchema } from "@/server/schemas/temu"
 import { openOperationResult } from "./operation-receipts"
+import { changeLogistics, logisticsTools } from "./shipment-logistics"
 export { openOperationResult } from "./operation-receipts"
 
 const storeId = z.uuid().describe("该连接已获当前动作授权的 TEMU 店铺 ID")
@@ -82,5 +83,10 @@ export const temuWriteActions = {
 
 export type TemuWriteAction = keyof typeof temuWriteActions
 export function isTemuWriteAction(action: string): action is TemuWriteAction { return Object.hasOwn(temuWriteActions, action) }
+
+// The worker consumes both transports. Keep the HTTP action directory separate.
+export const queuedTemuActions = { ...temuWriteActions, [changeLogistics]: logisticsTools[changeLogistics] }
+export type QueuedTemuAction = keyof typeof queuedTemuActions
+export function isQueuedTemuAction(action: string): action is QueuedTemuAction { return Object.hasOwn(queuedTemuActions, action) }
 
 export const temuVideoInput = z.strictObject({ storeId, vid: videoId })

@@ -23,6 +23,7 @@ async function main() {
     process.exit(1)
   }
   const built = await getTemuCallContext(store)
+  if ("error" in built) throw new Error(built.error)
   const onSale = (
     await db
       .select({ productId: temuProducts.productId })

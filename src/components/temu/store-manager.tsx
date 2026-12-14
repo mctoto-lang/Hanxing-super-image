@@ -233,7 +233,7 @@ export function TemuStoreManager({
   /**
    * 手动同步：action 只置排队标记（单店全量同步含官方限速冷却实测要数分钟，
    * HTTP 请求内等待会被前置反代超时掐断报 unexpected response），由 worker
-   * tick 认领后台执行；本组件轮询页面数据，检测到该店 lastSyncAt 更新即弹结果
+   * tick 认领后台执行；本组件轮询页面数据，收到指定轮次回执后再弹结果
    */
   const doSync = (store: { id: string; name: string }) => {
     void (async () => {
@@ -243,11 +243,10 @@ export function TemuStoreManager({
           toast.warning(`「${store.name}」未同步：${r.skipped}`)
           return
         }
-        if (r.queued) {
-          const cur = stores.find((s) => s.id === store.id)
-          const baseline = cur?.lastSyncAt ? new Date(cur.lastSyncAt).getTime() : 0
-          setSyncAwaiting((prev) => ({ ...prev, [store.id]: { baseline, t0: Date.now() } }))
-          toast.info(`「${store.name}」已加入同步队列，完成后自动刷新`)
+        if (r.queued && r.requestId) {
+          const requestId = r.requestId
+          setSyncAwaiting(prev => ({ ...prev, [store.id]: { requestId, t0: Date.now() } }))
+          toast.info(`「${store.name}」${r.appended ? "已排队，将在本轮结束后同步" : "已加入同步队列，完成后自动刷新"}`)
         } else {
           toast.error(`「${store.name}」同步排队失败，请稍后重试`)
         }
@@ -257,62 +256,50 @@ export function TemuStoreManager({
     })()
   }
 
-  /** 手动同步等待中：storeId → { baseline=入队时该店 lastSyncAt 时间戳, t0=入队时刻 } */
-  const [syncAwaiting, setSyncAwaiting] = React.useState<
-    Record<string, { baseline: number; t0: number }>
-  >({})
+  const [syncAwaiting, setSyncAwaiting] = React.useState<Record<string, { requestId: string; t0: number }>>({})
 
-  // 等待期间每 5s 拉一次最新页面数据供完成检测比对：走 server action 通道
-  // （revalidatePath 随响应回传新鲜 RSC）。须包 startTransition——action 响应的
-  // 路由树更新只在 transition 上下文里被 React 应用（站内其他 action 同款）；
-  // router.refresh() 在部分内嵌 webview 不生效（实测请求成功返回新数据但界面不动）。
-  // 隐藏页定时器会被冻结：回前台时立即补一拉，完成检测马上兑现
-  React.useEffect(() => {
-    if (Object.keys(syncAwaiting).length === 0) return
-    const poll = () =>
-      startTransition(() => {
-        void refreshTemuStoresAction().catch(() => {})
-      })
-    const timer = setInterval(poll, 5000)
-    const onVisible = () => {
-      if (!document.hidden) poll()
-    }
-    document.addEventListener("visibilitychange", onVisible)
-    return () => {
-      clearInterval(timer)
-      document.removeEventListener("visibilitychange", onVisible)
-    }
-  }, [syncAwaiting])
-
-  // 完成检测：该店 lastSyncAt 新于入队基线即弹同步结果；8 分钟未完成提示仍在后台
+  const latestStores = React.useRef(stores)
+  React.useEffect(() => { latestStores.current = stores }, [stores])
   React.useEffect(() => {
     const entries = Object.entries(syncAwaiting)
-    if (entries.length === 0) return
-    const finished: string[] = []
-    for (const [id, aw] of entries) {
-      const s = stores.find((x) => x.id === id)
-      if (!s) {
-        // 店铺已删除等：放弃等待
-        finished.push(id)
-        continue
-      }
-      const at = s.lastSyncAt ? new Date(s.lastSyncAt).getTime() : 0
-      if (at > aw.baseline) {
-        finished.push(id)
-        if (s.lastSyncStatus) toastSyncOutcome(s.name, s.lastSyncStatus)
-      } else if (Date.now() - aw.t0 > 8 * 60_000) {
-        finished.push(id)
-        toast.warning(`「${s.name}」同步仍在后台进行，可稍后刷新查看结果`)
-      }
-    }
-    if (finished.length > 0) {
-      setSyncAwaiting((prev) => {
-        const next = { ...prev }
-        for (const id of finished) delete next[id]
-        return next
+    if (!entries.length) return
+    let cancelled = false
+    let polling = false
+    const poll = () => {
+      if (polling || cancelled) return
+      polling = true
+      startTransition(async () => {
+        try {
+          const { receipts } = await refreshTemuStoresAction(entries.map(([, aw]) => aw.requestId))
+          if (cancelled) return
+          const finished = entries.filter(([id, aw]) => {
+            const store = latestStores.current.find(x => x.id === id)
+            if (!store) return true
+            const receipt = receipts.find(row => row.storeId === id && row.id === aw.requestId)
+            if (receipt) toastSyncOutcome(store.name, receipt.status)
+            else if (Date.now() - aw.t0 > 8 * 60_000) toast.warning(`「${store.name}」同步仍在后台进行，可稍后刷新查看结果`)
+            else return false
+            return true
+          })
+          if (finished.length) setSyncAwaiting(prev => {
+            const next = { ...prev }
+            for (const [id, aw] of finished) if (next[id]?.requestId === aw.requestId) delete next[id]
+            return next
+          })
+        } catch {
+          // 保留轮次编号，下次仍查询同一回执。
+        } finally { polling = false }
       })
     }
-  }, [stores, syncAwaiting])
+    const timer = setInterval(poll, 5000)
+    const visible = () => { if (!document.hidden) poll() }
+    document.addEventListener("visibilitychange", visible)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+      document.removeEventListener("visibilitychange", visible)
+    }
+  }, [syncAwaiting])
 
   const submitAdding = () => {
     if (!adding) return
@@ -898,9 +885,9 @@ function StoreFormCard({
             >
               {store.tokenState === "none" ? "录入 Token" : "重录 Token"}
             </Button>
-            <Button size="sm" variant="outline" disabled={pending || syncing} onClick={() => onSync(store)}>
+            <Button size="sm" variant="outline" disabled={pending} onClick={() => onSync(store)}>
               <RefreshCw className={cn("size-3.5", syncing && "animate-spin")} />
-              {syncing ? "同步中…" : "立即同步"}
+              {syncing ? "再次同步" : "立即同步"}
             </Button>
             <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
               定时同步

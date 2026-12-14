@@ -5,10 +5,12 @@
 #   --build-arg NPM_REGISTRY=https://registry.npmjs.org .
 ARG NODE_IMAGE=docker.m.daocloud.io/library/node:22-alpine
 ARG NPM_REGISTRY=https://registry.npmmirror.com
+ARG APK_MIRROR=mirrors.aliyun.com
 
 # 各阶段共用同一份 Alpine 软件源配置。
 FROM ${NODE_IMAGE} AS alpine-base
-RUN sed -i 's#dl-cdn.alpinelinux.org#mirrors.aliyun.com#g' /etc/apk/repositories
+ARG APK_MIRROR
+RUN sed -i "s#dl-cdn.alpinelinux.org#${APK_MIRROR}#g" /etc/apk/repositories
 
 # ─── Stage 1: deps ──────────────────────────────────────────────
 FROM alpine-base AS deps
@@ -25,7 +27,10 @@ WORKDIR /app
 # patch 文件应用并校验哈希，缺失直接失败（增删补丁时与 workspace 同步维护）。
 COPY package.json pnpm-lock.yaml* pnpm-workspace.yaml ./
 COPY patches/ ./patches/
-RUN pnpm install --frozen-lockfile
+# 显式把源传给 pnpm 11。大包在慢链路上允许更长的下载时间，重试复用已校验缓存。
+RUN --mount=type=cache,id=hanxing-pnpm-v11,target=/pnpm/store \
+    pnpm --config.registry="${NPM_REGISTRY}" --config.fetch-timeout=180000 \
+    --config.store-dir=/pnpm/store --config.package-import-method=copy install --frozen-lockfile
 
 
 # Web 与 worker 共用 FFmpeg 安装层。
@@ -50,7 +55,7 @@ RUN mkdir -p /app/uploads/.video-input /app/uploads/.video-output && \
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV NODE_ENV=production
 
-# 迁移产物由开发机 `pnpm db:generate` 生成并随代码提交（.dockerignore
+# 迁移 SQL 与 journal 配套提交（.dockerignore
 # 不排除 drizzle/meta），此处直接使用——镜像内绝不能再 generate（无
 # snapshot 会从零生成全新初始迁移，导致 migrate 服务执行漂移的迁移链）
 RUN pnpm build
@@ -84,7 +89,7 @@ RUN mkdir -p /app/uploads/.video-input /app/uploads/.video-output && \
 
 # 复制启动脚本
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
-RUN chmod +x /app/docker-entrypoint.sh
+RUN sed -i 's/\r$//' /app/docker-entrypoint.sh && chmod +x /app/docker-entrypoint.sh
 
 USER nextjs
 

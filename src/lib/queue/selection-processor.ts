@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, sql } from "drizzle-orm"
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm"
 import { db } from "@/db/client"
 import { selectionTasks } from "@/db/schema"
 import { env } from "@/lib/env"
@@ -196,31 +196,44 @@ export async function processSelectionStartOnce(): Promise<LoopResult> {
   }
 }
 
+export async function listSelectionHarvestPage(pageSize: number, cursor?: { created: string; id: string }, enterpriseId?: string) {
+  return await db
+      .select({ id: selectionTasks.id, created: sql<string>`${selectionTasks.createdAt}::text` })
+      .from(selectionTasks)
+      .where(and(enterpriseId ? eq(selectionTasks.enterpriseId, enterpriseId) : undefined,
+        isNull(selectionTasks.actualCredits), inArray(selectionTasks.status, ["processing", "cancelled"]),
+        cursor ? sql`(${selectionTasks.createdAt}, ${selectionTasks.id}) > (${cursor.created}::timestamptz, ${cursor.id}::uuid)` : undefined))
+      .orderBy(asc(selectionTasks.createdAt), asc(selectionTasks.id))
+      .limit(pageSize)
+}
+
 /** 收割单轮：扫描在途任务（覆盖全部并发在途 + 滞留 cancelled，防 orderBy+limit 饥饿） */
-async function processSelectionHarvestOnce(): Promise<LoopResult> {
+async function processSelectionHarvestOnce(running: () => boolean = () => true): Promise<LoopResult> {
 
-  const tasks = await db
-    .select()
-    .from(selectionTasks)
-    .where(inArray(selectionTasks.status, ["processing", "cancelled"]))
-    .orderBy(asc(selectionTasks.createdAt))
-    .limit(Math.max(POLL_BATCH, env.SELECTION_MAX_CONCURRENT_RUNS + 50))
-
+  const pageSize = Math.max(POLL_BATCH, env.SELECTION_MAX_CONCURRENT_RUNS + 50)
+  let cursor: { created: string; id: string } | undefined
   let processed = 0
   let failed = 0
-  for (const task of tasks) {
-    try {
-      const outcome = await harvestOne(task.id)
-      if (outcome === "settled-completed") processed += 1
-      else if (outcome === "settled-failed") failed += 1
-    } catch (err) {
-      // 单任务异常不中断整轮（对齐 temu-sync 源级隔离口径）；连续失败由
-      // 超时分支兜底强制 abort 结算
-      console.error(
-        `[worker:selection] 任务 ${task.id} 收割异常:`,
-        err instanceof Error ? err.message : err,
-      )
+  for (;;) {
+    // 保留 PostgreSQL 的微秒精度，同一毫秒内创建的任务也只读取一次。
+    const tasks = await listSelectionHarvestPage(pageSize, cursor)
+    for (const task of tasks) {
+      if (!running()) return [{ processed, failed }]
+      try {
+        const outcome = await harvestOne(task.id)
+        if (outcome === "settled-completed") processed += 1
+        else if (outcome === "settled-failed") failed += 1
+      } catch (err) {
+        // 单任务异常不中断整轮（对齐 temu-sync 源级隔离口径）；连续失败由
+        // 超时分支兜底强制 abort 结算
+        console.error(
+          `[worker:selection] 任务 ${task.id} 收割异常:`,
+          err instanceof Error ? err.message : err,
+        )
+      }
     }
+    if (tasks.length < pageSize) break
+    cursor = tasks.at(-1)
   }
   return [{ processed, failed }]
 }
@@ -468,13 +481,15 @@ export async function harvestOne(taskId: string): Promise<HarvestOutcome> {
 export async function runSelectionLoops(
   isRunning: () => boolean,
   startIntervalMs = 2000,
+  sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms)),
+  onPoll?: (name: string) => void,
 ): Promise<void> {
-  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
   const startLoop = async (): Promise<void> => {
     while (isRunning()) {
       try {
         const results = await processSelectionStartOnce()
+        onPoll?.("selection-start")
         const total = results.reduce((s, r) => s + r.processed + r.failed, 0)
         if (total > 0) {
           console.log(`[worker:selection-start] 本轮: ${JSON.stringify(results)}`)
@@ -492,7 +507,8 @@ export async function runSelectionLoops(
   const harvestLoop = async (): Promise<void> => {
     while (isRunning()) {
       try {
-        const results = await processSelectionHarvestOnce()
+        const results = await processSelectionHarvestOnce(isRunning)
+        onPoll?.("selection-harvest")
         const total = results.reduce((s, r) => s + r.processed + r.failed, 0)
         if (total > 0) {
           console.log(`[worker:selection-harvest] 本轮: ${JSON.stringify(results)}`)

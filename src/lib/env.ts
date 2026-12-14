@@ -74,9 +74,9 @@ const envSchema = z.object({
   // 经验值 ≈ 入方向带宽 Mbps × 2 ÷ 平均图片 MB（12M 带宽、2MB 图 ≈ 16）
   TRANSFER_CONCURRENCY: z.coerce.number().int().min(4).max(128).default(16),
 
-  // /uploads 无签名访问宽限期截止（ISO 日期，如 2026-10-08）。到期后本地
-  // 存储图片强制「登录会话或 HMAC 令牌」；未配置视为宽限中。上线后将此值
-  // 设为部署日 + 30 天，到期观察日志无无签名流量后保持强制。
+  // 普通本地旧素材默认关闭匿名读取。仅明确登记的路径可在固定窗口内过渡。
+  UPLOADS_UNSIGNED_GRACE_START: z.string().optional(),
+  UPLOADS_UNSIGNED_GRACE_PATHS: z.string().optional(),
   UPLOADS_UNSIGNED_GRACE_END: z.string().optional(),
 
   // Apify（选品工具数据抓取；可选平台级兜底 token——企业可各自配置
@@ -100,16 +100,13 @@ function loadEnv(): Env {
   const parsed = envSchema.safeParse(process.env)
 
   if (!parsed.success) {
+    // 镜像构建时不注入业务密钥，真实进程启动时仍执行完整校验。
+    if (process.env.NEXT_PHASE === "phase-production-build") return process.env as unknown as Env
     console.error("❌ 环境变量校验失败：")
     for (const issue of parsed.error.issues) {
       console.error(`   - ${issue.path.join(".")}: ${issue.message}`)
     }
-    // next build 的页面数据收集会模块级求值本文件，而镜像构建期没有密钥
-    // （.dockerignore 排除 .env*）是常态：构建期放行（NEXT_PHASE 由 Next.js
-    // 注入），真实校验留给运行时（standalone server / worker / migrate 均
-    // 会重新求值且无 NEXT_PHASE，缺失即拒绝启动）。
-    const isBuildPhase = process.env.NEXT_PHASE === "phase-production-build"
-    if (process.env.NODE_ENV === "production" && !isBuildPhase) {
+    if (process.env.NODE_ENV === "production") {
       throw new Error("环境变量校验失败，拒绝启动")
     }
     console.warn(

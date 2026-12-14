@@ -1,6 +1,6 @@
 "use server"
 
-import { and, desc, eq, gte, ilike, lt, or, sql } from "drizzle-orm"
+import { and, desc, eq, gte, ilike, isNull, lt, or, sql } from "drizzle-orm"
 import { db } from "@/db/client"
 import {
   generationTasks,
@@ -81,7 +81,7 @@ export async function listTaskLogsAction(params?: {
   const pageSize = Math.min(50, params?.pageSize ?? 20)
   const offset = (page - 1) * pageSize
 
-  const conds = [eq(generationTasks.enterpriseId, enterpriseId)]
+  const conds = [eq(generationTasks.enterpriseId, enterpriseId), isNull(generationTasks.adminLogHiddenAt)]
   const q = params?.q?.trim()
   if (q) {
     const kw = `%${q}%`
@@ -199,9 +199,8 @@ export async function getTaskDetailAction(
     .from(generationTasks)
     .leftJoin(users, eq(users.id, generationTasks.userId))
     .leftJoin(models, eq(models.id, generationTasks.modelId))
-    .where(
-      sql`${generationTasks.id} = ${taskId} AND ${generationTasks.enterpriseId} = ${enterpriseId}`,
-    )
+    .where(and(eq(generationTasks.id, taskId), eq(generationTasks.enterpriseId, enterpriseId),
+      isNull(generationTasks.adminLogHiddenAt)))
     .limit(1)
 
   if (!task) return { ok: false, error: "任务不存在" }
@@ -222,22 +221,25 @@ export async function getTaskDetailAction(
   return { ok: true, detail: { ...task, apiCallLogs: calls } }
 }
 
-/** 删除任务日志（企业隔离） */
-export async function deleteTaskLogAction(
+/** 隐藏本企业已结算日志，保留任务、交付记录与批次记账依据。 */
+export async function hideTaskLogAction(
   taskId: string,
 ): Promise<{ ok: boolean; error?: string }> {
   const ctx = await requireEnterpriseAdmin()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
 
   const result = await db
-    .delete(generationTasks)
+    .update(generationTasks)
+    .set({ adminLogHiddenAt: new Date() })
     .where(
-      sql`${generationTasks.id} = ${taskId} AND ${generationTasks.enterpriseId} = ${enterpriseId}`,
+      and(eq(generationTasks.id, taskId), eq(generationTasks.enterpriseId, enterpriseId),
+        isNull(generationTasks.adminLogHiddenAt),
+        or(eq(generationTasks.status, "completed"), eq(generationTasks.status, "failed"))),
     )
     .returning({ id: generationTasks.id })
 
   if (result.length === 0) {
-    return { ok: false, error: "任务不存在或无权删除" }
+    return { ok: false, error: "日志不存在、已隐藏或任务尚未结算" }
   }
 
   revalidatePath("/admin/logs")

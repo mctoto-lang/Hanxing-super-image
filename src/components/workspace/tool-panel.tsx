@@ -981,6 +981,8 @@ export function ToolPanel({
                   <AlertCircle className="h-4 w-4 text-destructive/70" />
                 </span>
               </TooltipHint>
+            ) : image.errorMessage ? (
+              <TooltipHint text={image.errorMessage} focusable><span className="text-xs">待核实</span></TooltipHint>
             ) : (
               <MorphingInfinity className="h-4 w-4 text-muted-foreground" />
             )}

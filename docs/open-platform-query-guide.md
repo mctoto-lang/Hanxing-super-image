@@ -49,6 +49,33 @@
 2. 使用返回的 `imageUrl` 与实拍比对，按配色、图案、配件等特征列出候选货号。图像无法区分的候选交给仓库复核。
 3. 用 `inventory_get_stock({"productCode":"DEMO-001"})` 确认某个候选的主仓余额，或刷新已过期的临时图片地址。
 
+## 用 MCP 调整预约物流
+
+在开放平台的「MCP 工具」连接列表进入「工具权限」，选择对应自研应用，在 TEMU 履约下同时勾选「查询发货单」和「修改预约物流」。保存后刷新客户端工具列表，用 `access_get_scope` 核对实际操作店铺。新权限 `temu.shipments.change_logistics` 默认关闭，一次授权同时开放预览和提交。仅 MCP 支持，REST 与 OpenAPI 不增加接口。
+
+1. 用 `temu_list_shipments` 按完整 `expressDeliverySn` 定位发货单，不附加日期过滤。读取全部 `nextPage`，在授权店铺中确定实际操作店铺。跨店镜像只选一店。
+2. 调用 `temu_preview_shipment_logistics`。下面是虚构的改时间示例，省略 `expressCompanyId` 优先沿用原公司。只换公司时传用户选定的 `expressCompanyId`，省略 `pickupAt` 尝试保留原预约。
+
+```json
+{"name":"temu_preview_shipment_logistics","arguments":{"storeId":"<店铺ID>","expressDeliverySn":"DEMO-TRACK-001","pickupAt":"2026-12-15T18:00:00+08:00"}}
+```
+
+| 预览状态 | Agent 下一步 |
+|---|---|
+| `choose_batch` | 列出 `batchCandidates`，由用户选定 `expressBatchSn` 后重新预览 |
+| `choose_option` | 从 `options` 展示公司、费用和北京时间时段。`availableAtTarget` 为 false 的公司在目标时刻不可约。按用户选择重新预览，不能自动换公司 |
+| `ready` | 展示操作店铺、批次、全部发货单号、总箱数、新旧公司和取货时间、预估商家承担运费及重量体积，等待当前用户确认整批变更 |
+
+仅支持待仓库收货、平台推荐物流、上门揽收。先核对实时运单全部分页与本店已同步的批次成员。若无法确认整批，请先同步本店发货单。比价排除企业黑名单，优先显示目标时间可约且符合企业偏好的公司。`defaultWeight` 或 `defaultVolume` 为 true 时分别标注默认估算 1 kg 或 0.01 m³。`minFee`、`maxFee` 单位为元，缺失时只展示已知下限或上限，均缺失时标明费用未知。
+
+3. 用户确认后，在 10 分钟内用本连接、原店铺提交。若 `feeIncomplete=true`，必须另外取得用户对不完整费用的明确接受，并在下方参数中增加 `"acceptIncompleteFee":true`。
+
+```json
+{"name":"temu_change_shipment_logistics","arguments":{"storeId":"<店铺ID>","previewId":"<预览UUID>","operationId":"<本次操作UUID>","confirmed":true}}
+```
+
+4. `pending` 仅表示已排队。用 `operations_get_receipt` 传原 `operationId` 回查，核对 `receipt.expressBatchSn` 和 `receipt.logisticsSnapshots` 中每张原发货单的公司、运单号及取货时间。结果为 `uncertain` 时只回查，不换操作号重发。明确拒绝且条件已变化时重新预览确认。改约保留原发货地址及包裹数量，不重新装箱或扣库存。
+
 ## 分别查询今日预约取货和今日发货统计
 
 | 问法 | `temu_list_shipments` 的参数与读法 |
@@ -59,6 +86,8 @@
 省略 `date` 取北京时间今天，也可指定 `YYYY-MM-DD`。`expectPickUpGoodsTime`、`deliverTime`、`capturedAt` 分别是预约取货、装箱和同步采集的 UTC 时刻。所选店铺的镜像单在分页前去重。读取 `total`、`totalPackages` 和 `totalUnits` 得到全量匹配的单数、已知箱数和已知件数。
 
 ## 从备货需求追到生产单
+
+网页和 MCP 仅允许为在产货号新建生产单。停产不影响已有生产单的收货和直发，恢复生产后可以继续建单。删除生产单会让关联的待确认收货申请失效。使用原 `operationId` 查询 `operations_get_receipt`，此时回执中的 `phase` 为 `invalidated`，已处理的回执保留。
 
 运营先按货号查 `deliveryToday="yes"` 的备货子单，用 `purchaseTotal - deliverTotal` 汇总待发件数。用 `deliveryToday="unknown"` 单列尚缺平台标记的单。用 `inventory_get_stock` 对照 `quantity` 主仓现货，将 `producingQty` 在产余量单列。例如待发 80 件、现货 50 件时，当前缺口是 30 件。另有 40 件在产可从生产单追到预计交期。
 

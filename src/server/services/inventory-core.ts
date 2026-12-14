@@ -70,8 +70,8 @@ export type InventoryStatusConfig = {
 }
 
 /** 状态判定三件套（一次查询带回补货阈值 + 滞销判定天数/上限；无行回落默认值） */
-export async function getInventoryStatusConfig(enterpriseId: string): Promise<InventoryStatusConfig> {
-  const [row] = await db
+export async function getInventoryStatusConfig(enterpriseId: string, reader: Pick<InventoryTx, "select"> = db): Promise<InventoryStatusConfig> {
+  const [row] = await reader
     .select({
       days: inventorySettings.restockThresholdDays,
       stagnantDays: inventorySettings.stagnantDays,
@@ -98,6 +98,12 @@ export function normalizeSn(sn: string): string {
   // 首个数字串去前导零用纯正则（至少保留一位数字）：String(Number(m)) 对
   // ≥16 位有效数字串会产生精度碰撞/科学计数法，与 SQL 镜像（保留原数字）不一致
   return sn.trim().replace(/[0-9]+/, (m) => m.replace(/^0+(?=\d)/, ""))
+}
+
+/** 与 normalizeSn 的 trim 和首个数字串去零规则保持一致。 */
+function normalizedProductSn(column: SQLWrapper) {
+  const trimChars = " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+  return sql<string>`regexp_replace(btrim(${column}, ${trimChars}), '^([^0-9]*)0+([0-9])', '\\1\\2')`
 }
 
 export type DailySalesLoad = {
@@ -129,13 +135,15 @@ function bjDayMinus(dayStr: string, days: number): string {
 export async function loadDailySalesBySn(
   enterpriseId: string,
   stagnantDays: number = DEFAULT_STAGNANT_DAYS,
+  reader: Pick<InventoryTx, "select" | "selectDistinct"> = db,
+  codes?: string[],
 ): Promise<DailySalesLoad> {
   const since7 = bjDayMinus(temuDayStr(), 6)
   const since30 = bjDayMinus(temuDayStr(), 29)
   const sinceStagnant = bjDayMinus(temuDayStr(), Math.max(1, stagnantDays) - 1)
   // 查询窗取三者最早，一次查询内存聚三窗（不随窗口配置增加查询次数）
   const since = sinceStagnant < since30 ? sinceStagnant : since30
-  const storeRows = await db
+  const storeRows = await reader
     .select({ id: temuStores.id })
     .from(temuStores)
     .where(and(eq(temuStores.enterpriseId, enterpriseId), eq(temuStores.isDemo, false)))
@@ -148,7 +156,14 @@ export async function loadDailySalesBySn(
       sumStagnantMap: new Map(),
     }
   }
-  const rows = await db
+  // 分母仍按企业全部有效采集日计算，不能随单品筛选变化。
+  const globalDays = codes ? await reader.selectDistinct({ day: temuSalesOverviews.capturedDay })
+    .from(temuSalesOverviews).where(and(
+      inArray(temuSalesOverviews.storeId, storeRows.map(s => s.id)),
+      gte(temuSalesOverviews.capturedDay, since30), sql`${temuSalesOverviews.productSn} is not null`,
+    )) : []
+  const sn = normalizedProductSn(temuSalesOverviews.productSn)
+  const rows = await reader
     .select({
       productSn: temuSalesOverviews.productSn,
       capturedDay: temuSalesOverviews.capturedDay,
@@ -159,6 +174,7 @@ export async function loadDailySalesBySn(
       and(
         inArray(temuSalesOverviews.storeId, storeRows.map((s) => s.id)),
         gte(temuSalesOverviews.capturedDay, since),
+        codes ? inArray(sn, codes.map(normalizeSn)) : undefined,
         sql`${temuSalesOverviews.productSn} is not null`,
       ),
     )
@@ -169,6 +185,10 @@ export async function loadDailySalesBySn(
   const days7Set = new Set<string>()
   const days30Set = new Set<string>()
   const sumStagnantMap = new Map<string, number>()
+  for (const { day } of globalDays) {
+    if (day >= since7) days7Set.add(day)
+    days30Set.add(day)
+  }
   for (const r of rows) {
     const key = normalizeSn(r.productSn!)
     const day = String(r.capturedDay)
@@ -215,13 +235,13 @@ export function stagnantWindowQtyOf(load: DailySalesLoad, productCode: string): 
  * 只扫近 90 天（北京日界）：超窗未同步的 SKC 本就视为 0（消费方 map.get(...) ?? 0），
  * 避免随表增长全表 selectDistinctOn 线性劣化。
  */
-export async function loadTemuNetStockBySn(enterpriseId: string): Promise<Map<string, number>> {
-  const storeRows = await db
+export async function loadTemuNetStockBySn(enterpriseId: string, reader: Pick<InventoryTx, "select" | "selectDistinctOn"> = db, codes?: string[]): Promise<Map<string, number>> {
+  const storeRows = await reader
     .select({ id: temuStores.id })
     .from(temuStores)
     .where(and(eq(temuStores.enterpriseId, enterpriseId), eq(temuStores.isDemo, false)))
   if (storeRows.length === 0) return new Map()
-  const latest = await db
+  const subquery = reader
     .selectDistinctOn(
       [temuSalesOverviews.storeId, temuSalesOverviews.skcId],
       {
@@ -245,6 +265,10 @@ export async function loadTemuNetStockBySn(enterpriseId: string): Promise<Map<st
       desc(temuSalesOverviews.capturedAt),
     )
 
+  // 必须先选出每个 SKC 最新记录，再按货号过滤，避免命中旧的货号。
+  const current = subquery.as("current_stock")
+  const sn = normalizedProductSn(current.productSn)
+  const latest = codes ? await reader.select().from(current).where(inArray(sn, codes.map(normalizeSn))) : await subquery
   const map = new Map<string, number>()
   for (const r of latest) {
     const net = Math.max(0, (r.warehouse ?? 0) - (r.waitDelivery ?? 0))

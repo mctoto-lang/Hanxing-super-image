@@ -86,6 +86,9 @@ export async function getStorage(): Promise<StorageAdapter> {
     return adapterCache.adapter
   }
   const cfg = await loadStorageConfig()
+  if (cfg.provider === "cos" && !isCosConfigured(cfg)) {
+    console.warn("[storage] COS 配置不完整，当前实际使用本地 uploads，请确认 Web 与 Worker 挂载相同目录")
+  }
   const adapter =
     cfg.provider === "cos" && isCosConfigured(cfg)
       ? createCosAdapter(cfg)

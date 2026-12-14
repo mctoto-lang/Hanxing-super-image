@@ -16,6 +16,7 @@ import {
   temuApps,
 } from "@/db/schema/temu"
 import { syncStore, syncStorePreflight, syncDueStores, verifyStoreToken } from "@/server/services/temu-sync"
+import { refreshTemuStoresAction, syncTemuStoreAction } from "@/server/actions/temu"
 import { encrypt } from "@/lib/crypto"
 import { productSyncIssues } from "@/server/services/temu-sync-issues"
 
@@ -33,6 +34,11 @@ import { productSyncIssues } from "@/server/services/temu-sync-issues"
  */
 
 // app 凭证固定注入（不打真库 system_setting，也不发真实请求）
+vi.mock("@/lib/auth/session", () => ({
+  requireEnterpriseAdmin: async () => ({ canAccess: () => true }),
+  getCurrentEnterpriseScope: () => ({ enterpriseId: entId }),
+}))
+vi.mock("next/cache", () => ({ revalidatePath: () => {} }))
 vi.mock("@/lib/temu-api/app-config", () => ({
   getTemuAppCredential: async () => ({
     appKey: "test-app-key",
@@ -506,6 +512,44 @@ describe("syncStore 全源链路", () => {
 })
 
 describe("token 失效路径", () => {
+  it.each([false, true])("运行中重复手动同步合并，旧凭证失效后核对待执行回执（已换凭证 %s）", { timeout: 30_000 }, async (changed) => {
+    const [shop] = await db.insert(temuStores).values({
+      enterpriseId: entId, name: "同步中追加申请", syncEnabled: false, mallType: "semi",
+      accessTokenEncrypted: encrypt("old-token"), tokenState: "active",
+    }).returning()
+    const id = shop.id
+    const first = await syncTemuStoreAction({ id })
+    const expired = mockTemuFetch({ tokenExpired: true })
+    let appended: Awaited<ReturnType<typeof syncTemuStoreAction>>[] = []
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (changed) await db.update(temuStores).set({ accessTokenEncrypted: encrypt("new-token") }).where(eq(temuStores.id, id))
+      appended = await Promise.all([syncTemuStoreAction({ id }), syncTemuStoreAction({ id })])
+      return expired(url, init)
+    })
+    expect((await syncStore(id)).status?.ok).toBe(false)
+    expect(first.requestId).toBeTruthy()
+    const pendingId = appended[0]?.requestId
+    expect(pendingId).toBeTruthy()
+    expect(pendingId).not.toBe(first.requestId)
+    expect(appended).toEqual(Array(2).fill({ ok: true, queued: true, appended: true, requestId: pendingId }))
+    const receipts = async (request: string) => (await refreshTemuStoresAction([request])).receipts
+    expect(await receipts(first.requestId!)).toMatchObject([{ storeId: id, status: { ok: false } }])
+    const [after] = await db.select().from(temuStores).where(eq(temuStores.id, id))
+    expect(after.syncRunningId).toBeNull()
+    if (changed) {
+      expect(after).toMatchObject({ tokenState: "active", syncPendingId: pendingId })
+      expect(await receipts(pendingId!)).toHaveLength(0)
+      vi.stubGlobal("fetch", mockTemuFetch({ semiMall: true }))
+      expect((await syncStore(id)).status?.ok).toBe(true)
+      expect(await receipts(pendingId!)).toMatchObject([{ storeId: id, status: { ok: true } }])
+    } else {
+      expect(after).toMatchObject({ tokenState: "invalid", syncPendingId: null, syncRequestedAt: null })
+      expect(await receipts(pendingId!)).toMatchObject([{ storeId: id, status: {
+        ok: false, sources: { fatal: { error: expect.stringContaining("未执行") } },
+      } }])
+    }
+  })
+
   it("7000007 → 标记店铺 invalid 并中止余下源", async () => {
     // 单独店铺，避免污染上面的 active 店
     const [store2] = await db

@@ -510,7 +510,7 @@ export async function searchProductsAction(input: unknown = {}) {
       barcodePrePasted: inventoryProducts.barcodePrePasted,
     })
     .from(inventoryProducts)
-    .where(where)
+    .where(and(where, q.data.activeProductionOnly ? eq(inventoryProducts.productionState, "active") : undefined))
     .orderBy(asc(inventoryProducts.productCode))
     .limit(q.data.limit)
 

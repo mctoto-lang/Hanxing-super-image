@@ -14,21 +14,6 @@ try {
 
 const IMAGE_DATA_URL_RE = /^data:(image\/(?:png|jpeg));base64,/
 
-interface GuideFile {
-  fileName: string
-  pdfMaterialId?: number
-  languages: string[]
-  sourceUrl?: string
-  base64?: string
-}
-
-interface Defaults {
-  imageUrls: string[]
-  dimensionImageUrl?: string
-  outerPackageImages?: string[]
-  guideFile?: GuideFile
-}
-
 async function main() {
   const apply = process.argv.includes("--apply")
   const { db } = await import("../src/db/client")
@@ -49,7 +34,8 @@ async function main() {
     }
     const mime = isPdf ? "application/pdf" : (m![1] ?? "image/jpeg")
     const ext = mime === "image/png" ? "png" : isPdf ? "pdf" : "jpg"
-    return storage.saveFromBuffer(buf, enterpriseId, ext, "temu")
+    if (!apply) return "(dry-run)"
+    return (await storage.saveFromBuffer(buf, enterpriseId, ext, "temu")).url
   }
 
   /** 列表内 data: 项逐一物化；无 data: 原样返回（引用相等用于变更检测） */
@@ -80,7 +66,7 @@ async function main() {
   let failed = 0
 
   for (const row of rows) {
-    const d = row.defaults as Defaults
+    const d = row.defaults
     try {
       const imageUrls = await materializeList(d.imageUrls, row.enterpriseId)
       const outerPackageImages = await materializeList(d.outerPackageImages, row.enterpriseId)

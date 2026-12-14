@@ -1,3 +1,4 @@
+import { UPLOAD_ROOT } from "@/lib/storage/upload-root"
 import { getReference, referenceIdFromPath, saveWebsiteVideoReference, signedReference } from "@/server/services/open-platform/generation-references"
 import type { DbTx } from "@/server/services/credits-service"
 import { randomUUID } from "node:crypto"
@@ -39,7 +40,7 @@ const run = promisify(execFile)
 // Store private files with an unservable extension as an extra guard against /uploads aliases.
 function localFile(media: MediaPath) {
   // app (inputs) and worker (outputs) can run with different UIDs on the shared volume.
-  return path.resolve("uploads", ".video-" + media.kind, media.enterpriseId!, media.userId!, media.id + "." + media.ext + ".bin")
+  return path.resolve(UPLOAD_ROOT, ".video-" + media.kind, media.enterpriseId!, media.userId!, media.id + "." + media.ext + ".bin")
 }
 
 export class VideoMediaError extends Error {

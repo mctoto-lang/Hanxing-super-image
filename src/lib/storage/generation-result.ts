@@ -1,18 +1,19 @@
+import { UPLOAD_ROOT } from "@/lib/storage/upload-root"
 import { opendir, stat, unlink } from "node:fs/promises"
 import path from "node:path"
-import { and, eq, isNull } from "drizzle-orm"
+import { and, eq, isNotNull, isNull } from "drizzle-orm"
 import { db } from "@/db/client"
 import { generationTasks, imageDeliveries } from "@/db/schema"
 import { readGenerationImage } from "./generation-reference"
 
-export const generationTransferDirectory = path.resolve("uploads", ".mcp-transfer")
+export const generationTransferDirectory = path.resolve(UPLOAD_ROOT, ".mcp-transfer")
 
 /** The download route can supply a signed ticket. Website callers pass the current owner. */
 export async function readImageResult(taskId: string, index: number, head: boolean, owner?: { enterpriseId: string; userId: string }) {
   const [row] = await db.select({ url: imageDeliveries.resultUrl })
     .from(imageDeliveries).innerJoin(generationTasks, eq(generationTasks.id, imageDeliveries.taskId))
     .where(and(eq(imageDeliveries.taskId, taskId), eq(imageDeliveries.index, index), eq(imageDeliveries.state, "completed"),
-      eq(generationTasks.status, "completed"), isNull(generationTasks.deletedAt),
+      eq(generationTasks.status, "completed"), isNotNull(generationTasks.openConnectionId), isNull(generationTasks.deletedAt),
       owner && eq(generationTasks.userId, owner.userId), owner && eq(generationTasks.enterpriseId, owner.enterpriseId)))
   if (!row) return new Response(null, { status: 404 })
   if (!row.url) return new Response(null, { status: 410 })

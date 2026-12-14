@@ -99,6 +99,9 @@ export const temuStores = pgTable(
     /** 是否参与定时同步 */
     syncEnabled: boolean("sync_enabled").default(true).notNull(),
     /** 手动同步排队标记（「立即同步」置位，worker 认领后清空；长耗时同步不在 HTTP 请求内等待） */
+    syncToken: uuid("sync_token"),
+    syncPendingId: uuid("sync_pending_id"),
+    syncRunningId: uuid("sync_running_id"),
     syncRequestedAt: timestamp("sync_requested_at", { withTimezone: true }),
     /** 同步运行认领标记（worker CAS 写入、syncStore 收尾清空；多副本互斥，
      *  超 30 分钟视为残留认领可被重新抢占——进程崩溃自愈） */
@@ -982,4 +985,12 @@ export const temuSettings = pgTable("temu_settings", {
   stagnantThresholdQty: integer("stagnant_threshold_qty").default(0).notNull(),
   updatedBy: uuid("updated_by"),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+})
+
+/** 手动轮次的独立回执，后续自动同步不覆盖等待中的结果。 */
+export const temuSyncReceipts = pgTable("temu_sync_receipt", {
+  id: uuid("id").primaryKey(),
+  storeId: uuid("store_id").notNull().references(() => temuStores.id, { onDelete: "cascade" }),
+  status: jsonb("status").$type<TemuSyncStatus>().notNull(),
+  finishedAt: timestamp("finished_at", { withTimezone: true }).defaultNow().notNull(),
 })

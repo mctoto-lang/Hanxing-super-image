@@ -7,8 +7,8 @@ import { cardImages, chatTasks, generationTasks, models, promptCards, workspaceT
 import { getCurrentEnterpriseScope, requireUserContext } from "@/lib/auth/session"
 import { checkModelAccess, checkModuleAccess, isEnterpriseAdmin } from "@/lib/auth/permissions"
 import { extractNumberedPromptReplacements, getExecutableTemplate } from "@/server/services/workspace-ai"
-import { deductUserCredits, refundUserCredits } from "@/server/services/credits-service"
-import { enqueueMany } from "@/lib/queue/task-queue"
+import { deductUserCredits } from "@/server/services/credits-service"
+import { publishImages } from "@/lib/queue/open-image-dispatch"
 import { validateReferenceImageUrls } from "@/lib/storage/reference-url"
 import { batchAttachUrlsSchema, batchGenerateImageSchema, batchReplacePromptsSchema, extractNumberedPromptsSchema, templateOnlySchema, wsCardIdsSchema, wsIdSchema } from "@/server/schemas/workspace"
 import { revalidatePath } from "next/cache"
@@ -237,11 +237,12 @@ export async function batchGenerateImageAction(
   let imageIdByCard = new Map<string, string>()
   try {
     const r = await db.transaction(async (tx) => {
+      const batchId = crypto.randomUUID()
       await deductUserCredits({
         enterpriseId,
         amount: totalCost,
         userId: ctx.user.id,
-        taskId: null,
+        taskId: batchId,
         remark: `工作台批量生图 ${model!.displayName} x${valid.length}`,
         tx,
       })
@@ -250,8 +251,9 @@ export async function batchGenerateImageAction(
       const insertedTasks = await tx
         .insert(generationTasks)
         .values(
-          valid.map((v) => ({
-            enterpriseId,
+          valid.map((v, i) => ({
+            id: i === 0 ? batchId : crypto.randomUUID(), billingBatchId: batchId,
+            openNextAttemptAt: new Date(), enterpriseId,
             userId: ctx.user.id,
             modelId: model!.id,
             prompt: v.prompt,
@@ -333,77 +335,19 @@ export async function batchGenerateImageAction(
     }
   }
 
-  // ── pipeline 一次入队（事务外：Redis 不可用不能吞掉已落库的任务，
-  // 失败走补偿——全额退款 + 已提交行批量置 failed）──
-  try {
-    await enqueueMany(
-      valid.map((v, i) => ({
-        taskId: insertedTaskIds[i]!,
-        enterpriseId,
-        modelId: model!.id,
-        prompt: v.prompt,
-        imageSize: input.size || "1024x1024",
-        imageCount: 1,
-        referenceImages: v.card.referenceImages,
-        priority: ctx.group?.priority ?? 0,
-        costPerImage: model!.costPerImage,
-        apiTimeout: model!.apiTimeout,
-        taskTimeout: model!.taskTimeout,
-        maxRetries: model!.maxRetries,
-      })),
-    )
+  await publishImages(insertedTaskIds)
+  const resultTasks = valid.map((v, i) => ({
+    cardId: v.card.id,
+    cardImageId: imageIdByCard.get(v.card.id)!,
+    generationTaskId: insertedTaskIds[i]!,
+  }))
 
-    const resultTasks = valid.map((v, i) => ({
-      cardId: v.card.id,
-      cardImageId: imageIdByCard.get(v.card.id)!,
-      generationTaskId: insertedTaskIds[i]!,
-    }))
-
-    revalidatePath("/workspace")
-    return {
-      ok: true,
-      submitted: agentSubmitted + valid.length,
-      tasks: [...tasks, ...resultTasks],
-      errors,
-    }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "批量提交失败"
-    console.error("[workspace] 批量生图入队失败，执行补偿:", msg)
-    // 全额退款 + 已插入行批量置 failed，保证积分与任务状态一致
-    try {
-      await refundUserCredits({
-        enterpriseId,
-        amount: totalCost,
-        userId: ctx.user.id,
-        taskId: null,
-        remark: `工作台批量生图失败退还 x${valid.length}`,
-      })
-    } catch (refundErr) {
-      console.error(
-        "[workspace] 批量生图退款失败（需人工对账）:",
-        refundErr instanceof Error ? refundErr.message : refundErr,
-      )
-    }
-    if (insertedTaskIds.length > 0) {
-      await db
-        .update(generationTasks)
-        .set({ status: "failed", errorMessage: `批量提交失败：${msg}` })
-        .where(inArray(generationTasks.id, insertedTaskIds))
-      await db
-        .update(cardImages)
-        .set({
-          status: "failed",
-          errorMessage: `批量提交失败：${msg}`,
-          updatedAt: new Date(),
-        })
-        .where(inArray(cardImages.generationTaskId, insertedTaskIds))
-    }
-    return {
-      ok: true,
-      submitted: agentSubmitted,
-      tasks,
-      errors: [...errors, ...valid.map((v) => ({ cardId: v.card.id, error: msg }))],
-    }
+  revalidatePath("/workspace")
+  return {
+    ok: true,
+    submitted: agentSubmitted + valid.length,
+    tasks: [...tasks, ...resultTasks],
+    errors,
   }
 }
 

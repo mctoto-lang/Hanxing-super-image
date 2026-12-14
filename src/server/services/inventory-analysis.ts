@@ -21,8 +21,8 @@ import {
 
 import { BJ_DAY_MS, lastDaysRange, toBjDay } from "@/lib/temu-bj-day"
 
-export async function loadProducingBySn(enterpriseId: string) {
-  const rows = await db
+export async function loadProducingBySn(enterpriseId: string, reader: Pick<typeof db, "select"> = db, ids?: string[]) {
+  const rows = await reader
     .select({
       productCode: inventoryProducts.productCode,
       remain: sql<number>`coalesce(sum(${inventoryProductionOrders.quantity} - ${inventoryProductionOrders.shippedQty} - ${inventoryProductionOrders.directQty}), 0)::int`,
@@ -33,6 +33,7 @@ export async function loadProducingBySn(enterpriseId: string) {
     .where(
       and(
         eq(inventoryProductionOrders.enterpriseId, enterpriseId),
+        ids ? inArray(inventoryProductionOrders.productId, ids) : undefined,
         inArray(inventoryProductionOrders.status, ["materials_pending", "producing", "factory_shipped"]),
       ),
     )

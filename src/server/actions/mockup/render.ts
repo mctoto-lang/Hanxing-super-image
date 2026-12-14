@@ -12,7 +12,7 @@ import { getTemplate } from "@/lib/mockup/client"
 import { loadMockupConfig } from "@/lib/mockup/settings"
 import { parseMockupAiInfo, parseMockupInfo, type MockupTaskInfo } from "@/lib/mockup/task-info"
 import type { MockupBackgroundTaskView, MockupBatchDetail, MockupBatchTaskView, MockupBatchView, MockupStatusUpdate, RenderMockupResult } from "@/lib/mockup/types"
-import { enqueue } from "@/lib/queue/task-queue"
+import { publishImages } from "@/lib/queue/open-image-dispatch"
 import { validateReferenceImageUrls } from "@/lib/storage/reference-url"
 import { deductUserCredits, refundFailedTask } from "@/server/services/credits-service"
 import { mockupRenderWebhookUrl, submitExternalRenderJobsBatch, submitMockupTasksToExternal, syncMockupTasks } from "@/server/services/mockup-service"
@@ -1301,7 +1301,7 @@ export async function submitMockupBackgroundAction(input: {
 
       await tx
         .update(generationTasks)
-        .set({ creditsCharged: cost })
+        .set({ creditsCharged: cost, costPerImage: cost, openNextAttemptAt: new Date() })
         .where(eq(generationTasks.id, row!.id))
       return row!.id
     })
@@ -1309,33 +1309,7 @@ export async function submitMockupBackgroundAction(input: {
     return { ok: false, error: err instanceof Error ? err.message : "积分扣减失败", taskId: null, cost }
   }
 
-  try {
-    await enqueue({
-      taskId,
-      enterpriseId: scope.enterpriseId,
-      modelId: d.modelId,
-      prompt,
-      imageSize: d.imageSize,
-      imageCount: 1,
-      referenceImages,
-      priority: ctx.group?.priority ?? 0,
-      costPerImage: model.costPerImage,
-      apiTimeout: model.apiTimeout,
-      taskTimeout: model.taskTimeout,
-      maxRetries: model.maxRetries,
-    })
-  } catch (err) {
-    await refundFailedTask(taskId)
-    await db
-      .update(generationTasks)
-      .set({ status: "failed", errorMessage: "任务入队失败，积分已退还" })
-      .where(eq(generationTasks.id, taskId))
-    console.error(
-      `[mockup] AI 生图任务 ${taskId} 入队失败，已退款:`,
-      err instanceof Error ? err.message : err,
-    )
-    return { ok: false, error: "任务入队失败，积分已退还", taskId: null, cost }
-  }
+  await publishImages([taskId])
 
   return { ok: true, error: null, taskId, cost }
 }

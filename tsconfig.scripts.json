@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "moduleDetection": "force",
+    "incremental": false
+  },
+  "include": ["next-env.d.ts", "scripts/**/*.ts", "scripts/**/*.mts", "src/**/*.d.ts"],
+  "exclude": ["node_modules"]
+}

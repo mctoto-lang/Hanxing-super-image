@@ -8,7 +8,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest"
 type PipelineCommand = { cmd: string; args: unknown[] }
 
 const pipelineCommands: PipelineCommand[][] = []
-const execMock = vi.fn(async () => [])
+const execMock = vi.fn(async () => pipelineCommands.at(-1)!.map(() => [null, 1]))
 
 function makePipeline() {
   const commands: PipelineCommand[] = []

@@ -89,6 +89,46 @@ export const openOperations = pgTable("open_platform_operation", {
   uniqueIndex("open_op_temu_running_store").on(t.storeId).where(sql`${t.storeId} is not null and ${t.state} = 'pending' and ${t.startedAt} is not null`),
 ])
 
+export const receiptApprovers = pgTable("open_production_receipt_approver", {
+  enterpriseId: uuid("enterprise_id").notNull(),
+  connectionId: uuid("connection_id").notNull(),
+  kind: varchar("kind", { length: 8 }).$type<"member" | "group">().notNull(),
+  subjectId: uuid("subject_id").notNull(),
+  createdBy: uuid("created_by").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, t => [
+  primaryKey({ columns: [t.enterpriseId, t.connectionId, t.kind, t.subjectId] }),
+  foreignKey({ columns: [t.connectionId, t.enterpriseId], foreignColumns: [openConnections.id, openConnections.enterpriseId] }).onDelete("cascade"),
+])
+
+// Keep the snapshot and decision when a production order is deleted and reversed.
+export const receiptRequests = pgTable("open_production_receipt_request", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  enterpriseId: uuid("enterprise_id").notNull(),
+  connectionId: uuid("connection_id").notNull(),
+  operationId: uuid("operation_id").notNull(),
+  orderId: uuid("order_id").notNull(),
+  productId: uuid("product_id").notNull(),
+  productCode: varchar("product_code", { length: 32 }).notNull(),
+  warehouseId: uuid("warehouse_id").notNull(),
+  qty: integer("qty").notNull(),
+  boxQty: integer("box_qty"),
+  reason: varchar("reason", { length: 255 }).notNull(),
+  initialStock: integer("initial_stock").notNull(),
+  initialRemaining: integer("initial_remaining").notNull(),
+  status: varchar("status", { length: 24 }).$type<"awaiting_site_review" | "received" | "refused" | "invalidated">().default("awaiting_site_review").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  reviewedBy: uuid("reviewed_by"),
+  reviewedAt: timestamp("reviewed_at", { withTimezone: true }),
+  decisionReason: text("decision_reason"),
+  movementId: uuid("movement_id"),
+}, t => [
+  unique().on(t.enterpriseId, t.connectionId, t.operationId),
+  foreignKey({ columns: [t.enterpriseId, t.connectionId, t.operationId], foreignColumns: [openOperations.enterpriseId, openOperations.connectionId, openOperations.operationId] }).onDelete("cascade"),
+  index("open_receipt_pending").on(t.enterpriseId, t.status, t.createdAt),
+  index("open_receipt_order").on(t.enterpriseId, t.orderId),
+])
+
 export const generationReferences = pgTable("open_generation_reference", {
   id: uuid("id").defaultRandom().primaryKey(),
   enterpriseId: uuid("enterprise_id").notNull().references(() => enterprises.id, { onDelete: "cascade" }),

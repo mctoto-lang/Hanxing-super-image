@@ -3,6 +3,8 @@ import { z } from "zod"
 import { env } from "@/lib/env"
 import { actionNames, isOpenAction, openActions, outputSchema } from "@/lib/open-platform/catalog"
 import { OpenApiError, publicError, withOpenRequest, type OpenRequest } from "@/server/services/open-platform/access"
+import { businessNames, businessTools, isBusinessTool } from "@/lib/open-platform/mcp-business"
+import { executeBusinessTool } from "@/server/services/open-platform/business-tools"
 import { executeOpenAction } from "@/server/services/open-platform/actions"
 
 import { generationTools, generationToolNames, isGenerationTool, supportsGenerationTool } from "@/lib/open-platform/generation-catalog"
@@ -16,13 +18,25 @@ const objectSchema = z.looseObject({
 
 const tools = actionNames.map(name => {
   const action = openActions[name]
-  return { name, title: action.title, description: action.description,
+  const description = name === "operations_get_receipt"
+    ? action.description + " 生产收货看 receipt.phase，awaiting_site_review 尚未入库，received 已入库，refused 已拒绝，invalidated 已失效。改约按原发货单号核对 receipt.logisticsSnapshots 中的新批次、物流公司、运单和北京时间，uncertain 仅回查，禁止重发。"
+    : action.description
+  return { name, title: action.title, description,
     inputSchema: objectSchema.parse(z.toJSONSchema(action.input)),
     outputSchema: objectSchema.parse(z.toJSONSchema(outputSchema(name))),
     annotations: { readOnlyHint: action.method === "GET", destructiveHint: action.method === "POST",
       idempotentHint: name !== "inventory_refresh_production_logistics",
       openWorldHint: name === "inventory_refresh_production_logistics" || name === "inventory_get_stock" ||
         (name.startsWith("temu_") && name !== "temu_reconcile_shipment_inventory") } }
+})
+
+const business = businessNames.map(name => {
+  const tool = businessTools[name]
+  return { name, title: tool.title, description: tool.description,
+    inputSchema: objectSchema.parse(z.toJSONSchema(tool.input, { io: "input" })),
+    outputSchema: objectSchema.parse(z.toJSONSchema(z.object({ requestId: z.uuid(), data: tool.output }))),
+    annotations: { readOnlyHint: tool.readOnly, destructiveHint: !tool.readOnly, idempotentHint: true,
+      openWorldHint: name.startsWith("temu_") && name !== "temu_list_stockable_products" } } as const
 })
 
 const mediaTools = generationToolNames.map(name => {
@@ -40,13 +54,14 @@ function createServer(context: OpenRequest) {
     return { tools: [...tools.filter(({ name }) => {
       const permission = openActions[name].permission
       return !permission || context.actor.scopes.includes(permission)
-    }), ...mediaTools.filter(tool => supportsGenerationTool(tool.name, kinds))] }
+    }), ...business.filter(t => context.actor.scopes.includes(businessTools[t.name].permission)), ...mediaTools.filter(tool => supportsGenerationTool(tool.name, kinds))] }
   })
   server.setRequestHandler("tools/call", async ({ params }) => {
     try {
       const name = params.name
-      if (!isOpenAction(name) && !isGenerationTool(name)) throw new OpenApiError(404, "unknown_action", "没有此工具")
+      if (!isOpenAction(name) && !isGenerationTool(name) && !isBusinessTool(name)) throw new OpenApiError(404, "unknown_action", "没有此工具")
       const result = isGenerationTool(name) ? await executeGenerationTool(context, name, params.arguments ?? {})
+        : isBusinessTool(name) ? await executeBusinessTool(context, name, params.arguments ?? {})
         : await executeOpenAction(context, name, params.arguments ?? {})
       return { structuredContent: result, content: [{ type: "text", text: JSON.stringify(result) }] }
     } catch (err) {

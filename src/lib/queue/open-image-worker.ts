@@ -1,9 +1,11 @@
+import { signUploadToken } from "@/lib/storage/upload-token"
+import { syncImageResultOnTerminal, runAgentTerminalHooksSafely } from "./image-terminal"
 import { randomUUID } from "node:crypto"
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { and, asc, eq, exists, inArray, isNull, lte, or, sql } from "drizzle-orm"
 import { db } from "@/db/client"
-import { apiCallLogs, enterprises, generationTasks as tasks, imageDeliveries as images, models, permissionGroups, users } from "@/db/schema"
+import { apiCallLogs, cardImages, providerRequests, enterprises, generationTasks as tasks, imageDeliveries as images, models, permissionGroups, users } from "@/db/schema"
 import { callImageApi, isContentPolicyError } from "@/lib/ai"
 import { ImageProviderHttpError } from "@/lib/ai/error-limits"
 import { buildGrsaiRequestBody, resolveGrsaiImageSizeOverride } from "@/lib/ai/image-model-config"
@@ -28,7 +30,11 @@ const leaseMs = 90_000
 const deadlineMs = 2 * 3_600_000
 const active = ["queued", "processing"] as const
 const pending = ["waiting","submitting","polling","transferring","uncertain"] as const
-const uncertain = "中转站受理状态待核实。任务开始满 2 小时仍未交付时退回对应积分"
+const expired = "超过交付期限，未交付部分已退回积分"
+function uncertainText(started: Date) {
+  const at = new Date(started.getTime() + deadlineMs).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })
+  return `中转站受理状态待核实。任务开始满 2 小时未交付的部分预计于北京时间 ${at} 退回积分`
+}
 
 function groupSize(model: Model) {
   return model.apiFormat === "midjourney" || model.apiFormat === "jimeng" ? 4 : 1
@@ -39,6 +45,7 @@ async function advance(task: Task, model: Model, rows: Item[], enterpriseLimit: 
   const lease = and(eq(tasks.id, task.id), eq(tasks.openLeaseToken, task.openLeaseToken!), isNull(tasks.deletedAt), inArray(tasks.status, [...active]))
   const owned = exists(db.select({ id: tasks.id }).from(tasks).where(lease))
   const deadline = task.startedAt!.getTime() + deadlineMs
+  const uncertain = uncertainText(task.startedAt!)
   const width = groupSize(model)
   const extra = model.extraConfig ?? {}
   const mj = { ...model, mjFlags: typeof extra.mjFlags === "string" ? extra.mjFlags : null }
@@ -62,7 +69,7 @@ async function advance(task: Task, model: Model, rows: Item[], enterpriseLimit: 
 
   async function archive(row: Item) {
     const storage = await getStorage()
-    const id = generationImageName(task.id, row.index)
+    const id = task.openConnectionId ? generationImageName(task.id, row.index) : undefined
     const source = row.sourceUrl!
     let saved
     if (source.startsWith("spool:")) {
@@ -70,21 +77,34 @@ async function advance(task: Task, model: Model, rows: Item[], enterpriseLimit: 
     } else {
       saved = await storage.saveFromUrl(source, task.enterpriseId, "generate", [new URL(model.apiEndpoint).hostname], id)
     }
-    if (!saved.width || !saved.height || !(await readGenerationImage(saved.url, true)).ok) throw new Error("成品尚不可读")
+    if (task.openConnectionId && (!saved.width || !saved.height || !(await readGenerationImage(saved.url, true)).ok)) throw new Error("成品尚不可读")
+    if (Date.now() >= deadline) return
     const wrote = await patch([row.index], ["transferring"], { state: "completed", resultUrl: saved.url,
       width: saved.width, height: saved.height, sourceUrl: null, error: null })
     if (wrote.length && source.startsWith("spool:")) await rm(spoolFile(task.id, row.index), { force: true })
   }
 
   async function work(group: Item[]) {
+    if (group.every(row => row.state === "completed" || row.state === "failed")) return
     const first = group[0]!
     const indexes = group.map(r => r.index)
-    const unit = task.id + ":" + Math.floor(first.index / width)
+    const unit = task.id + ":" + (task.retryCount ? task.retryCount + ":" : "") + Math.floor(first.index / width)
     if (Date.now() >= deadline) {
-      await patch(indexes, pending, { state: "failed", sourceUrl: null, error: "超过交付期限，未交付部分已退回积分" })
-      await releaseOpenImageSlot(unit)
+      await patch(indexes, pending, { state: "failed", sourceUrl: null, error: expired })
+      await releaseOpenImageSlot(unit).catch(() => {})
       await Promise.all(group.filter(r => r.sourceUrl?.startsWith("spool:")).map(r => rm(spoolFile(task.id, r.index), { force: true })))
       return
+    }
+    // 回执和任务进度可能分两次落库。能取回上游编号时只查询同一次请求。
+    if (group.some(row => row.state === "submitting" || row.state === "uncertain")) {
+      const receipts = await db.select({ upstreamId: providerRequests.upstreamId, indexes: providerRequests.indexes })
+        .from(providerRequests).where(and(eq(providerRequests.taskId, task.id), eq(providerRequests.kind, "image"),
+          eq(providerRequests.attempt, task.retryCount), eq(providerRequests.status, "submitted")))
+      const id = receipts.find(r => r.upstreamId && r.indexes?.some(i => indexes.includes(i)))?.upstreamId
+      if (id) {
+        await patch(indexes, ["submitting","uncertain"], { state: "polling", upstreamId: id, error: null })
+        group = await db.select().from(images).where(and(eq(images.taskId, task.id), inArray(images.index, indexes)))
+      }
     }
     // Transfer and accounting stay available even if the provider credentials change.
     let apiKey: string | null = null
@@ -94,7 +114,7 @@ async function advance(task: Task, model: Model, rows: Item[], enterpriseLimit: 
         await patch(indexes, ["polling"], { error: "模型凭证暂不可用，待恢复后查询原任务" })
       }
     }
-    const relay = { protocol: "grsai" as const, name: model.name, apiEndpoint: model.apiEndpoint, apiKey: apiKey ?? "" }
+    const relay = { media: "image" as const, protocol: "grsai" as const, name: model.name, apiEndpoint: model.apiEndpoint, apiKey: apiKey ?? "" }
     // This state survives a process exit between sending the paid POST and recording its response.
     await patch(indexes, ["submitting"], { state: "uncertain", error: uncertain })
     const polling = group.filter(r => r.state === "polling")
@@ -124,6 +144,7 @@ async function advance(task: Task, model: Model, rows: Item[], enterpriseLimit: 
       try {
         if (!model.isActive) throw new Error("模型已停用")
         refs = await Promise.all((task.referenceImages ?? []).map(async raw => {
+          if (!task.openConnectionId) return model.apiFormat === "grsai" || model.apiFormat === "midjourney" ? signUploadToken(raw) : raw
           const id = referenceIdFromPath(raw)
           if (!id) throw new Error("参考图无效")
           return signedReference(await getReference(id, task.enterpriseId, task.userId, task.openConnectionId!))
@@ -135,8 +156,25 @@ async function advance(task: Task, model: Model, rows: Item[], enterpriseLimit: 
         await releaseOpenImageSlot(unit)
         return
       }
-      const claimed = await patch(waiting.map(r => r.index), ["waiting"], { state: "submitting" })
-      if (!claimed.length) return
+      // 同一次提交的阶段和请求编号必须共同落库，只有持有租约的执行者能发出 POST。
+      const request = await db.transaction(async tx => {
+        const [current] = await tx.select({ id: tasks.id }).from(tasks).where(lease).for("update")
+        if (!current || Date.now() >= deadline) return
+        const claimed = await tx.update(images).set({ state: "submitting", updatedAt: new Date() })
+          .where(and(eq(images.taskId, task.id), inArray(images.index, waiting.map(r => r.index)), eq(images.state, "waiting")))
+          .returning({ index: images.index })
+        if (claimed.length !== waiting.length) throw new Error("图片状态已更新")
+        const [entry] = await tx.insert(providerRequests).values({ taskId: task.id, enterpriseId: task.enterpriseId,
+          kind: "image", attempt: task.retryCount, modelId: model.id, indexes: claimed.map(r => r.index), startedAt: task.startedAt! })
+          .returning({ id: providerRequests.id })
+        return entry
+      })
+      if (!request) return
+      const accepted = async (upstreamId: string) => {
+        // 迟到的回执只补充上游凭据。推进交付还须验证任务当前租约。
+        await db.update(providerRequests).set({ upstreamId }).where(eq(providerRequests.id, request.id))
+        await patch(indexes, ["submitting"], { state: "polling", upstreamId })
+      }
       const imageSize = task.imageSize || "1024x1024"
       try {
         if (model.apiFormat === "grsai") {
@@ -144,11 +182,11 @@ async function advance(task: Task, model: Model, rows: Item[], enterpriseLimit: 
             imageSizeOverride: resolveGrsaiImageSizeOverride(extra) })
           const result = await submitGrsaiGeneration(relay, { ...body, replyType: "async" })
           if (result.kind === "ready") await recordSource(first.index, result.url)
-          else await patch(indexes, ["submitting"], { state: "polling", upstreamId: result.id })
+          else await accepted(result.id)
         } else if (model.apiFormat === "midjourney") {
-          const id = await submitMidjourneyTask({ model: mj, apiKey, state: unit,
+          const id = await submitMidjourneyTask({ model: mj, apiKey, state: request.id,
             task: { prompt: task.prompt, imageSize, imageCount: width, referenceImages: refs } })
-          await patch(indexes, ["submitting"], { state: "polling", upstreamId: id })
+          await accepted(id)
         } else {
           const output = await callImageApi({ model, prompt: task.prompt, imageSize, imageCount: waiting.length, referenceImages: refs,
             signal: AbortSignal.timeout(Math.max(30, model.taskTimeout) * 1000),
@@ -163,7 +201,7 @@ async function advance(task: Task, model: Model, rows: Item[], enterpriseLimit: 
               continue
             }
             const error = result?.error
-            const rejected = !!error && (isContentPolicyError(error) || /(?:API 错误|HTTP)\s*(?:400|401|403|422)\b/.test(error))
+            const rejected = !!error && (isContentPolicyError(error) || /^参考图下载/.test(error) || /(?:API 错误|HTTP)\s*(?:400|401|403|422)\b/.test(error))
             await patch([row.index], ["submitting"], { state: rejected ? "failed" : "uncertain", error: rejected ? "模型拒绝了该图片请求" : uncertain })
           }
         }
@@ -174,7 +212,9 @@ async function advance(task: Task, model: Model, rows: Item[], enterpriseLimit: 
       }
     }
     const latest = await db.select().from(images).where(and(eq(images.taskId, task.id), inArray(images.index, indexes)))
-    if (!latest.some(r => ["waiting","polling","submitting","uncertain"].includes(r.state))) await releaseOpenImageSlot(unit)
+    if (!latest.some(r => ["waiting","polling","submitting"].includes(r.state))) {
+      await releaseOpenImageSlot(unit).catch(() => console.warn("[image] 额度待过期释放", unit))
+    }
     for (const row of latest) {
       if (row.state === "transferring") {
         try { await archive(row) }
@@ -195,81 +235,146 @@ async function advance(task: Task, model: Model, rows: Item[], enterpriseLimit: 
   }
 }
 
-async function settle(task: Task) {
+async function settle(task: Task, model: Model) {
   return db.transaction(async tx => {
     const [owned] = await tx.select().from(tasks).where(and(eq(tasks.id, task.id), eq(tasks.openLeaseToken, task.openLeaseToken!),
-      inArray(tasks.status, [...active]))).for("update")
+      isNull(tasks.deletedAt), eq(tasks.status, "processing"))).for("update")
     if (!owned) return
+    const deadline = task.startedAt!.getTime() + deadlineMs
+    if (Date.now() >= deadline) {
+      await tx.update(images).set({ state: "failed", sourceUrl: null, error: expired, updatedAt: new Date() })
+        .where(and(eq(images.taskId, task.id), inArray(images.state, [...pending])))
+    }
     const rows = await tx.select().from(images).where(eq(images.taskId, task.id)).orderBy(asc(images.index))
+    if (rows.length !== owned.imageCount) throw new Error("交付记录数量不匹配")
+    const done = rows.filter(r => r.state === "completed" && r.resultUrl)
+    const web = !owned.openConnectionId
+    const results = {
+      succeededIndexes: done.map(r => r.index),
+      resultImages: done.map(r => web ? r.resultUrl! : generationResultPath(task.id, r.index)),
+      resultImageSizes: done.map(r => r.width && r.height ? { width: r.width, height: r.height } : null),
+    }
     const unfinished = rows.filter(r => r.state !== "completed" && r.state !== "failed")
-    const uncertainState = unfinished.some(r => r.state === "uncertain")
+    const release = { openLeaseToken: null, openLeaseUntil: null }
     if (unfinished.length) {
-      await tx.update(tasks).set({ openLeaseToken: null, openLeaseUntil: null,
-        openNextAttemptAt: new Date(Date.now() + (uncertainState && unfinished.every(r => r.state === "uncertain") ? 60_000 : 5_000)),
-        errorMessage: uncertainState ? uncertain : unfinished.find(r => r.error)?.error ?? null }).where(eq(tasks.id, task.id))
+      const unknown = unfinished.some(r => r.state === "uncertain" || r.state === "submitting")
+      const delay = unfinished.every(r => r.state === "uncertain") ? 60_000 : 5_000
+      await tx.update(tasks).set({ ...release, ...(web ? results : {}),
+        openNextAttemptAt: new Date(Math.min(deadline, Date.now() + delay)),
+        errorMessage: unknown ? uncertainText(task.startedAt!) : unfinished.find(r => r.error)?.error ?? null }).where(eq(tasks.id, task.id))
+      if (web && unknown) await tx.update(cardImages).set({ errorMessage: uncertainText(task.startedAt!), updatedAt: new Date() })
+        .where(eq(cardImages.generationTaskId, task.id))
       return
     }
-    const done = rows.filter(r => r.state === "completed" && r.resultUrl)
-    const cost = Math.min(owned.creditsCharged, done.length * owned.costPerImage!)
-    const refund = owned.creditsCharged - cost
+    const failed = rows.filter(r => r.state === "failed")
+    const error = failed.find(r => r.error === expired)?.error ?? failed[0]?.error ?? null
+    const retry = web && failed.length > 0 && owned.retryCount < model.maxRetries && Date.now() < deadline && error !== expired
+    const unit = owned.costPerImage ?? Math.floor(owned.creditsCharged / Math.max(1, owned.imageCount))
+    const refund = retry ? 0 : Math.min(owned.creditsCharged, done.length === 0 ? owned.creditsCharged : failed.length * unit)
+    const requests = await tx.select().from(providerRequests).where(and(eq(providerRequests.taskId, task.id),
+      eq(providerRequests.kind, "image"), eq(providerRequests.attempt, owned.retryCount), eq(providerRequests.status, "submitted")))
+    for (const req of requests) {
+      const missing = failed.filter(r => req.indexes?.includes(r.index))
+      const review = missing.some(r => r.error === expired)
+      await tx.update(providerRequests).set({ status: review ? "refunded_pending_review" : "settled",
+        refundedCredits: Math.min(refund, missing.length * unit) }).where(eq(providerRequests.id, req.id))
+    }
+    if (retry) {
+      await tx.update(images).set({ state: "waiting", upstreamId: null, sourceUrl: null, error: null, updatedAt: new Date() })
+        .where(and(eq(images.taskId, task.id), eq(images.state, "failed")))
+      await tx.update(tasks).set({ ...release, ...results, retryCount: owned.retryCount + 1,
+        retryErrors: [...(owned.retryErrors ?? []), error ?? "未成功交付"], openNextAttemptAt: new Date(Date.now() + 5000),
+        errorMessage: null }).where(eq(tasks.id, task.id))
+      return
+    }
     if (refund > 0) await refundUserCredits({ tx, enterpriseId: owned.enterpriseId, userId: owned.userId,
-      taskId: owned.id, amount: refund, remark: "MCP 生图未交付部分退款" })
-    const status = done.length ? "completed" : "failed"
-    const error = done.length < owned.imageCount ? rows.find(r => r.state === "failed")?.error ?? "图片未能全部交付" : null
-    await tx.update(tasks).set({ status, creditsCharged: cost, succeededIndexes: done.map(r => r.index),
-      resultImages: done.map(r => generationResultPath(task.id, r.index)), resultImageSizes: done.map(r => r.width && r.height ? { width: r.width, height: r.height } : null),
-      errorMessage: error, completedAt: new Date(), openLeaseToken: null, openLeaseUntil: null, openNextAttemptAt: null }).where(eq(tasks.id, task.id))
+      taskId: owned.id, amount: refund, remark: `${web ? "" : "MCP "}生图未交付 ${failed.length} 张退款（第 ${owned.retryCount + 1} 轮）` })
+    const status = done.length ? "completed" as const : "failed" as const
+    const message = done.length && failed.length
+      ? `已交付 ${done.length}/${owned.imageCount} 张，未交付 ${failed.length} 张，已退回 ${refund} 积分。${error ?? ""}`
+      : error
+    await tx.update(tasks).set({ ...release, ...results, status, creditsCharged: owned.creditsCharged - refund,
+      errorMessage: message, completedAt: new Date(), openNextAttemptAt: null }).where(eq(tasks.id, task.id))
+    await syncImageResultOnTerminal(tx, owned, status, results.resultImages, message)
     await tx.insert(apiCallLogs).values({ modelId: task.modelId!, taskId: task.id, enterpriseId: task.enterpriseId,
-      requestSummary: "MCP 图片生成 ×" + task.imageCount, responseSummary: "已交付 " + done.length, errorMessage: error,
+      requestSummary: (web ? "" : "MCP ") + "图片生成 ×" + task.imageCount, responseSummary: "已交付 " + done.length, errorMessage: error,
       durationMs: Date.now() - task.startedAt!.getTime() })
     return status
   })
 }
 
-export async function processOpenImage(taskId: string, enterpriseLimit: number) {
+export async function processOpenImage(taskId: string, enterpriseLimit: number, queueEnterprise?: string) {
   const now = new Date()
   const token = randomUUID()
   const [task] = await db.update(tasks).set({ status: "processing", startedAt: sql`coalesce(${tasks.startedAt}, now())`,
-    openLeaseToken: token, openLeaseUntil: new Date(now.getTime() + leaseMs) })
-    .where(and(eq(tasks.id, taskId), inArray(tasks.status, [...active]), isNull(tasks.deletedAt),
+    openNextAttemptAt: now, openLeaseToken: token, openLeaseUntil: new Date(now.getTime() + leaseMs) })
+    .where(and(eq(tasks.id, taskId), queueEnterprise ? and(eq(tasks.enterpriseId, queueEnterprise), eq(tasks.status, "queued"))
+      : inArray(tasks.status, [...active]), isNull(tasks.deletedAt),
       or(isNull(tasks.openLeaseUntil), lte(tasks.openLeaseUntil, now)))).returning()
-  if (!task) return
-  const beat = setInterval(() => { void db.update(tasks).set({ openLeaseUntil: new Date(Date.now() + leaseMs) })
+  if (!task) {
+    if (queueEnterprise) {
+      const [other] = await db.select({ status: tasks.status, deleted: tasks.deletedAt }).from(tasks)
+        .where(and(eq(tasks.id, taskId), eq(tasks.enterpriseId, queueEnterprise)))
+      if (other?.status === "completed") await completeTask(queueEnterprise, taskId)
+      else if (!other || other.deleted || other.status === "failed") await failTask(queueEnterprise, taskId, false)
+    }
+    return
+  }
+  const deadline = task.startedAt!.getTime() + deadlineMs
+  const beat = setInterval(() => { void db.update(tasks).set({ openLeaseUntil: new Date(Math.min(deadline, Date.now() + leaseMs)) })
     .where(and(eq(tasks.id, taskId), eq(tasks.openLeaseToken, token))).catch(() => {}) }, leaseMs / 3)
   try {
     const [model] = await db.select().from(models).where(eq(models.id, task.modelId!))
     const [group] = await db.select({ id: permissionGroups.id, limit: permissionGroups.maxConcurrent }).from(users)
       .innerJoin(permissionGroups, and(eq(permissionGroups.id, users.groupId), eq(permissionGroups.enterpriseId, task.enterpriseId)))
       .where(eq(users.id, task.userId))
+    if (!task.openConnectionId) {
+      const prior = task.succeededIndexes ?? task.resultImages?.map((_, i) => i) ?? []
+      await db.insert(images).values(Array.from({ length: task.imageCount }, (_, index) => {
+        const pos = prior.indexOf(index)
+        const resultUrl = task.resultImages?.[pos]
+        return { taskId, index, state: resultUrl ? "completed" as const : "waiting" as const,
+          resultUrl, ...task.resultImageSizes?.[pos] }
+      })).onConflictDoNothing()
+    }
     const rows = await db.select().from(images).where(eq(images.taskId, taskId)).orderBy(asc(images.index))
     if (!model) throw new Error("模型不存在")
     await advance(task, model, rows, enterpriseLimit, group?.id ?? null, group?.limit ?? 0)
-    const status = await settle(task)
+    const status = await settle(task, model)
+    if (status && task.source === "agent") await runAgentTerminalHooksSafely(task.id)
     if (status === "completed") await completeTask(task.enterpriseId, taskId)
     if (status === "failed") await failTask(task.enterpriseId, taskId, false)
+    return status
   } finally { clearInterval(beat) }
 }
 
-const resuming = new Map<string, Promise<void>>()
+const resuming = new Map<string, Promise<unknown>>()
+export const resumedImageCount = () => resuming.size
 
 export async function drainOpenImageRecovery() {
   await Promise.allSettled(resuming.values())
 }
 
-export async function scheduleOpenImages(waitForRecovery = false, enterpriseId?: string) {
+export async function scheduleOpenImages(waitForRecovery = false, enterpriseId?: string, available = env.WORKER_TASK_CONCURRENCY) {
   const now = new Date()
   const scope = enterpriseId ? eq(tasks.enterpriseId, enterpriseId) : undefined
   const queued = await db.select({ id: tasks.id }).from(tasks)
-    .where(and(scope, eq(tasks.status, "queued"), dispatchableOpenImage(now))).orderBy(asc(tasks.openNextAttemptAt)).limit(64)
-  for (const row of queued) await enqueueOpenImageTask(row.id)
+    .where(and(scope, eq(tasks.status, "queued"), dispatchableOpenImage(now))).orderBy(asc(tasks.openNextAttemptAt), asc(tasks.id)).limit(64)
+  let dispatchError: unknown
+  for (const row of queued) {
+    try { await enqueueOpenImageTask(row.id) }
+    catch (err) { dispatchError = err; break }
+  }
 
   // A web task may be waiting for a relay slot held by an MCP task. Poll the existing
   // relay jobs independently of the web consumer window so those slots can be released.
-  const capacity = env.WORKER_TASK_CONCURRENCY - resuming.size
+  const capacity = available - resuming.size
   if (capacity > 0) {
     const due = await db.select({ id: tasks.id, limit: enterprises.maxConcurrent }).from(tasks)
       .innerJoin(enterprises, eq(tasks.enterpriseId, enterprises.id))
-      .where(and(scope, eq(tasks.status, "processing"), dispatchableOpenImage(now))).orderBy(asc(tasks.openNextAttemptAt)).limit(capacity)
+      .where(and(scope, eq(tasks.status, "processing"), dispatchableOpenImage(now),
+        // 暂停企业后仍需退还到期未交付的预扣积分。
+        or(eq(enterprises.status, "active"), lte(tasks.startedAt, new Date(now.getTime() - deadlineMs))))).orderBy(asc(tasks.openNextAttemptAt), asc(tasks.id)).limit(capacity)
     for (const row of due) {
       if (resuming.has(row.id)) continue
       const work = processOpenImage(row.id, row.limit)
@@ -279,4 +384,5 @@ export async function scheduleOpenImages(waitForRecovery = false, enterpriseId?:
     }
   }
   if (waitForRecovery) await drainOpenImageRecovery()
+  if (dispatchError) throw dispatchError
 }

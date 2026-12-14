@@ -1,4 +1,6 @@
 import { z } from "zod"
+import { mcpTemuTools } from "./mcp-business"
+import { logisticsTools, previewLogistics, type LogisticsTool } from "./shipment-logistics"
 import type { TemuTabModule } from "@/db/schema/_shared"
 import { temuProductFiltersSchema } from "@/server/schemas/temu"
 import { days, inspectionInput, inspectionOutput, numeric, page, purchaseInput, purchaseOutput, returnInput,
@@ -13,7 +15,7 @@ const metric = (label: string) => z.object({
 const filters = temuProductFiltersSchema.shape
 const saleMeaning = "SKC 站点状态：on 为在售（1 或历史值 11），off 为明确未上架（0）或已下架。缺少依据、未识别状态或在售与下架标记冲突时为 unknown"
 
-export const temuActions = {
+export const sharedTemuActions = {
   temu_get_overview: {
     group: "TEMU 经营", method: "GET", tab: "temu_overview", permission: "temu.overview.read", title: "查询店铺经营概览", path: "/temu/overview",
     description: "读取店铺销量、预估销售额及趋势。省略 storeId 时汇总获授概览权限的店铺。",
@@ -137,14 +139,17 @@ export const temuActions = {
   ...temuWriteActions,
 } as const
 
+export const temuActions = { ...sharedTemuActions, ...mcpTemuTools, ...logisticsTools }
 export type TemuAction = keyof typeof temuActions
-export type TemuQueryAction = Exclude<TemuAction, TemuWriteAction | "temu_reconcile_shipment_inventory">
-export const temuActionNames = Object.keys(temuActions) as TemuAction[]
+export type TemuQueryAction = Exclude<TemuAction, TemuWriteAction | LogisticsTool | "temu_reconcile_shipment_inventory">
+export const temuActionNames = Object.keys(sharedTemuActions) as (keyof typeof sharedTemuActions)[]
+// Only the change action is persisted. Preview is granted with it for the same store.
+export const managedTemuActions = Object.keys(temuActions).filter(name => name !== previewLogistics) as TemuAction[]
 export type StoreGrant = { storeId: string; action: TemuAction }
 export type TemuAppGrant = { appId: string; action: TemuAction }
 export type StoreAccess = { id: string; name: string; actions: TemuAction[] }
 
 export function isTemuAction(value: string): value is TemuAction { return Object.hasOwn(temuActions, value) }
 export function enabledTemuActions(canAccess: (tab: TemuTabModule | "temu") => boolean) {
-  return canAccess("temu") ? temuActionNames.filter(name => canAccess(temuActions[name].tab)) : []
+  return canAccess("temu") ? managedTemuActions.filter(name => canAccess(temuActions[name].tab)) : []
 }

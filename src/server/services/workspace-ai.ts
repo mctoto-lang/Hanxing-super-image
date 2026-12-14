@@ -1,6 +1,6 @@
-import { and, eq, isNull, or } from "drizzle-orm"
+import { and, asc, eq, isNull, lte, or, sql } from "drizzle-orm"
 import { db } from "@/db/client"
-import { chatApiConfigs, enterprises, promptTemplates, workspaceApiLogs } from "@/db/schema"
+import { chatTasks, promptCards, chatApiConfigs, enterprises, promptTemplates, workspaceApiLogs } from "@/db/schema"
 import { decrypt } from "@/lib/crypto"
 import { API_ERROR_BODY_MAX_LENGTH } from "@/lib/ai/error-limits"
 
@@ -693,22 +693,17 @@ export async function processChatTask(opts: {
   chatTaskId: string
   enterpriseId: string
 }): Promise<void> {
-  const { chatTasks, promptCards } = await import("@/db/schema")
-  const [task] = await db
-    .select()
-    .from(chatTasks)
-    .where(eq(chatTasks.id, opts.chatTaskId))
-    .limit(1)
-  if (!task || task.status !== "queued") return
-
-  // 原子抢占：UPDATE ... WHERE status='queued' RETURNING。
-  // 并发消费者中只有一个能拿到返回行，其余拿到空数组即放弃，避免重复处理同一任务。
-  const claimed = await db
-    .update(chatTasks)
-    .set({ status: "processing", startedAt: new Date(), nextRetryAt: null })
-    .where(and(eq(chatTasks.id, opts.chatTaskId), eq(chatTasks.status, "queued")))
-    .returning()
-  if (claimed.length === 0) return
+  const leaseToken = crypto.randomUUID()
+  const [task] = await db.update(chatTasks).set({
+    status: "processing", startedAt: new Date(), nextRetryAt: null,
+    leaseToken, leaseUntil: new Date(Date.now() + 90_000),
+  }).where(and(eq(chatTasks.id, opts.chatTaskId), eq(chatTasks.enterpriseId, opts.enterpriseId),
+    eq(chatTasks.status, "queued"), or(isNull(chatTasks.nextRetryAt), lte(chatTasks.nextRetryAt, new Date())))).returning()
+  if (!task) return
+  const owned = and(eq(chatTasks.id, task.id), eq(chatTasks.status, "processing"), eq(chatTasks.leaseToken, leaseToken))
+  const beat = setInterval(() => {
+    void db.update(chatTasks).set({ leaseUntil: new Date(Date.now() + 90_000) }).where(owned).catch(() => {})
+  }, 30_000)
 
   // 在 try 外声明，使 catch 也能读取到已解析的 chatApi.maxRetries（模板解析本身失败时为 undefined）
   let tpl: ExecutableTemplate | undefined
@@ -735,56 +730,44 @@ export async function processChatTask(opts: {
       apiConfigName: tpl.chatApi.name,
     })
 
-    if (task.taskType === "translate") {
-      await db
-        .update(promptCards)
-        .set({
-          translatedPrompt: result,
-          translationSourcePrompt: task.originalPrompt,
-          translationStatus: "synced",
-          translationTemplateId: task.templateId,
-          updatedAt: new Date(),
-        })
-        .where(eq(promptCards.id, task.cardId))
-    } else {
-      // deepen / regenerate：更新主提示词，译文标记过期
-      await db
-        .update(promptCards)
-        .set({
-          prompt: result,
-          translationStatus: "outdated",
-          updatedAt: new Date(),
-        })
-        .where(eq(promptCards.id, task.cardId))
-    }
-
-    await db
-      .update(chatTasks)
-      .set({
-        status: "completed",
-        resultPrompt: result,
-        completedAt: new Date(),
-      })
-      .where(eq(chatTasks.id, opts.chatTaskId))
+    await db.transaction(async tx => {
+      const [committed] = await tx.update(chatTasks).set({ status: "completed", resultPrompt: result, completedAt: new Date(),
+        errorMessage: null, leaseToken: null, leaseUntil: null }).where(owned).returning({ id: chatTasks.id })
+      if (!committed) return
+      // 用户已编辑卡片时只保留本次任务结果，不覆盖新版文案。
+      await tx.update(promptCards).set(task.taskType === "translate" ? {
+        translatedPrompt: result, translationSourcePrompt: task.originalPrompt,
+        translationStatus: "synced", translationTemplateId: task.templateId, updatedAt: new Date(),
+      } : { prompt: result, translationStatus: "outdated", updatedAt: new Date() })
+        .where(and(eq(promptCards.id, task.cardId), eq(promptCards.enterpriseId, opts.enterpriseId),
+          eq(promptCards.prompt, task.originalPrompt)))
+    })
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    // 读取该任务所用 chatApi 配置的 maxRetries（DB 默认 3）。
-    // 优先用本次已解析的模板 chatApi；模板解析失败时按 task.apiConfigId 回查配置。
-    const maxRetries =
-      tpl?.chatApi.maxRetries ?? (await resolveChatMaxRetries(task.apiConfigId))
-    const shouldRetry = task.retryCount < maxRetries
-    await db
-      .update(chatTasks)
-      .set({
-        status: shouldRetry ? "queued" : "failed",
-        retryCount: task.retryCount + 1,
-        retryErrors: [...(task.retryErrors ?? []), msg],
-        errorMessage: shouldRetry ? msg : `最终失败: ${msg}`,
-        // 指数退避：重试时延迟可见，最终失败清空
-        nextRetryAt: shouldRetry ? computeNextRetryAt(task.retryCount) : null,
-        completedAt: shouldRetry ? undefined : new Date(),
-      })
-      .where(eq(chatTasks.id, opts.chatTaskId))
+    await retryChat(task, err instanceof Error ? err.message : String(err), tpl?.chatApi.maxRetries)
+  } finally { clearInterval(beat) }
+}
+
+const expiredLease = () => sql`coalesce(${chatTasks.leaseUntil}, coalesce(${chatTasks.startedAt}, ${chatTasks.createdAt}) + interval '15 minutes') <= now()`
+
+async function retryChat(task: typeof chatTasks.$inferSelect, msg: string, limit?: number, expired = false) {
+  const retry = task.retryCount < (limit ?? await resolveChatMaxRetries(task.apiConfigId))
+  await db.update(chatTasks).set({
+    status: retry ? "queued" : "failed", retryCount: task.retryCount + 1,
+    retryErrors: [...task.retryErrors, msg], errorMessage: retry ? msg : `最终失败: ${msg}`,
+    nextRetryAt: retry ? computeNextRetryAt(task.retryCount) : null, completedAt: retry ? null : new Date(),
+    leaseToken: null, leaseUntil: null,
+  }).where(and(eq(chatTasks.id, task.id), eq(chatTasks.status, "processing"),
+    task.leaseToken ? eq(chatTasks.leaseToken, task.leaseToken) : isNull(chatTasks.leaseToken),
+    expired ? expiredLease() : undefined))
+}
+
+export async function recoverExpiredChatTasks() {
+  // 已处理的行离开 processing 集合，下一页无需 OFFSET。
+  for (;;) {
+    const rows = await db.select().from(chatTasks).where(and(eq(chatTasks.status, "processing"), expiredLease()))
+      .orderBy(asc(chatTasks.leaseUntil), asc(chatTasks.id)).limit(100)
+    for (const row of rows) await retryChat(row, "上次执行的租约已到期", undefined, true)
+    if (rows.length < 100) return
   }
 }
 

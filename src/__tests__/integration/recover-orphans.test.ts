@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto"
 import { eq } from "drizzle-orm"
 import { db } from "@/db/client"
 import {
+  conversations,
   enterprises,
   generationTasks,
   models,
@@ -85,6 +86,7 @@ beforeAll(async () => {
   const [model] = await db
     .insert(models)
     .values({
+      enterpriseId: entId,
       name: `rec-model-${randomUUID().slice(0, 8)}`,
       displayName: "回收测试模型",
       apiEndpoint: "https://recover.example.com/v1",
@@ -190,18 +192,23 @@ describe("recoverOrphanTasks 孤儿任务回收", () => {
   })
 
   it("全部序号已成功的陈旧任务 → 直接补 completed（不入队不重跑）", async () => {
+    const [conversation] = await db.insert(conversations).values({ enterpriseId: entId, userId, title: "恢复缩略图" }).returning()
     const task = await insertTask({
       status: "processing",
       imageCount: 1,
       succeededIndexes: [0],
       resultImages: ["https://cos/done.png"],
     })
+    await db.update(generationTasks).set({ conversationId: conversation.id, errorMessage: "等待中" }).where(eq(generationTasks.id, task.id))
     await recoverOrphanTasks()
     const [row] = await db
       .select()
       .from(generationTasks)
       .where(eq(generationTasks.id, task.id))
     expect(row!.status).toBe("completed")
+    expect(row!.errorMessage).toBeNull()
+    const [updated] = await db.select().from(conversations).where(eq(conversations.id, conversation.id))
+    expect(updated.lastImageThumb).toBe("https://cos/done.png")
     const rank = await redis.zrank(`hanxing:ent:${entId}:queue:tasks`, `${entId}:${task.id}`)
     expect(rank).toBeNull()
   })

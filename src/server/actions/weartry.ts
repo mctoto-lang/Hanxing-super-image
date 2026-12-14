@@ -1,6 +1,6 @@
 "use server"
 
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm"
+import { and, asc, desc, eq, sql } from "drizzle-orm"
 import { db } from "@/db/client"
 import {
   generationTasks,
@@ -14,8 +14,9 @@ import {
   type UserContext,
 } from "@/lib/auth/session"
 import { checkModelAccess, checkModuleAccess } from "@/lib/auth/permissions"
-import { deductUserCredits, refundFailedTask, refundUserCredits } from "@/server/services/credits-service"
-import { enqueue } from "@/lib/queue/task-queue"
+import { deductUserCredits } from "@/server/services/credits-service"
+import { retryPaidImage } from "@/server/services/image-submission"
+import { publishImages } from "@/lib/queue/open-image-dispatch"
 import { generationDurationMs } from "@/lib/utils"
 import { validateReferenceImageUrls } from "@/lib/storage/reference-url"
 import { aiActionRateLimiter } from "@/lib/rate-limit"
@@ -357,7 +358,7 @@ async function loadWeartryModel(
 
 /**
  * 批次提交核心（与商品 V2 步骤 4~8 同构）：
- * 计费 → 建任务 → 扣费（失败标 failed）→ 均摊 → 入队（失败全额退款）。
+ * 计费 → 建任务 → 扣费（失败标 failed）→ 均摊 → 持久化投递。
  * taskItems 的 prompt/templateInfo 已由各模式组装完成。
  */
 async function submitWeartryBatch(opts: {
@@ -429,7 +430,7 @@ async function submitWeartryBatch(opts: {
         const share = perTaskCost + (i === 0 ? remainder : 0)
         await tx
           .update(generationTasks)
-          .set({ creditsCharged: share })
+          .set({ creditsCharged: share, costPerImage: share, billingBatchId: rows[0]!.id, openNextAttemptAt: new Date() })
           .where(eq(generationTasks.id, rows[i]!.id))
       }
       return rows
@@ -441,51 +442,7 @@ async function submitWeartryBatch(opts: {
     }
   }
 
-  // 5. 入队（失败全额退款兜底）
-  try {
-    for (let i = 0; i < createdTasks.length; i++) {
-      await enqueue({
-        taskId: createdTasks[i]!.id,
-        enterpriseId: scope.enterpriseId,
-        modelId: model.id,
-        prompt: taskItems[i]!.prompt,
-        imageSize: opts.imageSize ?? "1024x1024",
-        imageCount: 1,
-        referenceImages: opts.referenceImages,
-        priority: ctx.group?.priority ?? 0,
-        costPerImage: model.costPerImage,
-        apiTimeout: model.apiTimeout,
-        taskTimeout: model.taskTimeout,
-        maxRetries: model.maxRetries,
-      })
-    }
-  } catch (err) {
-    await refundUserCredits({
-      enterpriseId: scope.enterpriseId,
-      amount: totalCost,
-      userId: ctx.user.id,
-      taskId: createdTasks[0]!.id,
-      remark: "穿戴图片任务入队失败，全额退还",
-    })
-    await db
-      .update(generationTasks)
-      .set({
-        creditsCharged: 0,
-        status: "failed",
-        errorMessage: "任务入队失败，积分已退还",
-      })
-      .where(
-        inArray(
-          generationTasks.id,
-          createdTasks.map((t) => t.id),
-        ),
-      )
-    console.error(
-      `[weartry] 批量任务入队失败，已退款 ${totalCost}:`,
-      err instanceof Error ? err.message : err,
-    )
-    return { ok: false, error: "任务入队失败，积分已退还，请稍后重试" }
-  }
+  await publishImages(createdTasks.map(t => t.id))
 
   revalidatePath("/weartry")
   return {
@@ -778,6 +735,7 @@ function toBatchTaskRow(t: {
   templateInfo: unknown
   resultImages: string[] | null
   errorMessage: string | null
+  retryCount: number
   costPerImage: number | null
   createdAt: Date
   startedAt: Date | null
@@ -795,6 +753,7 @@ function toBatchTaskRow(t: {
     sceneName: (info.sceneName as string) ?? null,
     imageUrl: Array.isArray(t.resultImages) ? t.resultImages[0] ?? null : null,
     errorMessage: t.errorMessage,
+    retryCount: t.retryCount,
     refunded: t.status === "failed" ? t.costPerImage ?? 0 : 0,
     createdAt: t.createdAt,
     model: t.modelDisplayName,
@@ -845,6 +804,7 @@ export async function listWeartryBatchesAction(opts?: {
       templateInfo: generationTasks.templateInfo,
       resultImages: generationTasks.resultImages,
       errorMessage: generationTasks.errorMessage,
+      retryCount: generationTasks.retryCount,
       costPerImage: generationTasks.costPerImage,
       createdAt: generationTasks.createdAt,
       startedAt: generationTasks.startedAt,
@@ -912,6 +872,7 @@ export async function getWeartryBatchStatusAction(
       templateInfo: generationTasks.templateInfo,
       resultImages: generationTasks.resultImages,
       errorMessage: generationTasks.errorMessage,
+      retryCount: generationTasks.retryCount,
       costPerImage: generationTasks.costPerImage,
       createdAt: generationTasks.createdAt,
       startedAt: generationTasks.startedAt,
@@ -936,120 +897,13 @@ export async function getWeartryBatchStatusAction(
 /** 重试失败任务（首次失败已退款，重试按未成功张数重新扣费） */
 export async function retryWeartryTaskAction(
   taskId: string,
+  version: number,
 ): Promise<{ ok: boolean; error: string | null }> {
   const ctx = await requireUserContext()
   const denied = checkModuleAccess(ctx, "weartry")
   if (denied) return { ok: false, error: denied }
-  const scope = getCurrentEnterpriseScope(ctx)
-  const [task] = await db
-    .select()
-    .from(generationTasks)
-    .where(
-      and(
-        eq(generationTasks.id, taskId),
-        eq(generationTasks.enterpriseId, scope.enterpriseId),
-        eq(generationTasks.userId, ctx.user.id),
-        eq(generationTasks.source, "weartry"),
-      ),
-    )
-    .limit(1)
-  if (!task) return { ok: false, error: "任务不存在" }
-  if (task.status !== "failed") return { ok: false, error: "仅失败任务可重试" }
-  // 样机渲染等无模型任务不走图像队列，不由此 action 重试
-  if (!task.modelId) {
-    return { ok: false, error: "该任务类型不支持在此重试" }
-  }
-
-  const [model] = await db
-    .select()
-    .from(models)
-    .where(eq(models.id, task.modelId))
-    .limit(1)
-  if (!model || !model.isActive) {
-    return { ok: false, error: "模型不存在或已下线，无法重试" }
-  }
-
-  const succeeded = task.succeededIndexes ?? []
-  const pendingIndexes = Array.from(
-    { length: task.imageCount },
-    (_, i) => i,
-  ).filter((i) => !succeeded.includes(i))
-  if (pendingIndexes.length === 0) {
-    return { ok: false, error: "所有图片均已生成，无需重试" }
-  }
-
-  // 重新扣费：首次失败时退款已把 creditsCharged 归零，重试必须重新计费
-  const unitPrice = task.costPerImage ?? model.costPerImage
-  const retryCost = unitPrice * pendingIndexes.length
-  if (ctx.user.creditsBalance < retryCost) {
-    return {
-      ok: false,
-      error: `个人配额不足，需要 ${retryCost}，当前 ${ctx.user.creditsBalance}`,
-    }
-  }
-
-  // 重新扣费 + 翻转状态（单事务）：扣费与记账分离提交的崩溃窗口会造成
-  // 「已扣费但 creditsCharged 未累加 → 失败退款按记账额少退」。
-  // 先翻转 DB 状态再入队（消费端终态守卫读 DB status）
-  try {
-    await db.transaction(async (tx) => {
-      await deductUserCredits({
-        enterpriseId: scope.enterpriseId,
-        amount: retryCost,
-        userId: ctx.user.id,
-        taskId: task.id,
-        remark: `重试穿戴图片 ${model.displayName} x${pendingIndexes.length}`,
-        tx,
-      })
-      await tx
-        .update(generationTasks)
-        .set({
-          status: "queued",
-          retryCount: task.retryCount + 1,
-          errorMessage: null,
-          creditsCharged: task.creditsCharged + retryCost,
-          costPerImage:
-            succeeded.length === 0 ? unitPrice : task.costPerImage,
-        })
-        .where(eq(generationTasks.id, taskId))
-    })
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : "积分扣减失败",
-    }
-  }
-
-  try {
-    await enqueue({
-      taskId: task.id,
-      enterpriseId: scope.enterpriseId,
-      modelId: task.modelId,
-      prompt: task.prompt,
-      imageSize: task.imageSize ?? "1024x1024",
-      imageCount: task.imageCount,
-      pendingIndexes,
-      referenceImages: (task.referenceImages as string[]) ?? [],
-      priority: task.priority,
-      costPerImage: unitPrice,
-      apiTimeout: model.apiTimeout,
-      taskTimeout: model.taskTimeout,
-      maxRetries: model.maxRetries,
-    })
-  } catch (err) {
-    // 入队失败：退还重试扣费并标记失败，避免资金损失
-    await refundFailedTask(task.id)
-    await db
-      .update(generationTasks)
-      .set({ status: "failed", errorMessage: "任务入队失败，积分已退还" })
-      .where(eq(generationTasks.id, taskId))
-    console.error(
-      `[weartry] 任务 ${task.id} 重试入队失败，已退款:`,
-      err instanceof Error ? err.message : err,
-    )
-    return { ok: false, error: "任务入队失败，积分已退还，请稍后重试" }
-  }
-
+  const error = await retryPaidImage(ctx, taskId, "weartry", version)
+  if (error) return { ok: false, error }
   revalidatePath("/weartry")
   return { ok: true, error: null }
 }

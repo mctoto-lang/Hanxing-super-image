@@ -1,3 +1,5 @@
+import { env } from "@/lib/env"
+import { signUploadToken } from "@/lib/storage/upload-token"
 import { describe, it, expect, afterEach, vi } from "vitest"
 import { GET } from "@/app/uploads/[...path]/route"
 
@@ -28,7 +30,10 @@ const mockReadFile = vi.hoisted(() =>
   vi.fn(async () => new Uint8Array([1, 2, 3])),
 )
 vi.mock("node:fs", () => ({
-  promises: { readFile: mockReadFile },
+  promises: {
+    readFile: mockReadFile,
+    stat: async () => ({ isFile: () => true, birthtimeMs: 1, mtimeMs: 1 }),
+  },
 }))
 
 const ENT_A = "11111111-1111-1111-1111-111111111111"
@@ -126,5 +131,36 @@ describe("/uploads 直连路由租户校验", () => {
     )
     const resp = await GET(req, ctx)
     expect(resp.status).toBe(200)
+  })
+})
+
+describe("本地素材过渡与机器签名", () => {
+  const legacy = `/uploads/${ENT_A}/image/2026/11/old.png`
+  const saved = {
+    UPLOADS_UNSIGNED_GRACE_START: env.UPLOADS_UNSIGNED_GRACE_START,
+    UPLOADS_UNSIGNED_GRACE_END: env.UPLOADS_UNSIGNED_GRACE_END,
+    UPLOADS_UNSIGNED_GRACE_PATHS: env.UPLOADS_UNSIGNED_GRACE_PATHS,
+  }
+  afterEach(() => { Object.assign(env, saved) })
+  it("只在首次切换起三十日内兼容已登记的旧素材", async () => {
+    const { req, ctx } = await uploadsRequest(...legacy.slice(9).split("/"))
+    const now = Date.now()
+    env.UPLOADS_UNSIGNED_GRACE_START = new Date(now - 86400_000).toISOString()
+    env.UPLOADS_UNSIGNED_GRACE_END = new Date(now + 40 * 86400_000).toISOString()
+    env.UPLOADS_UNSIGNED_GRACE_PATHS = legacy
+    const resp = await GET(req, ctx)
+    expect(resp.status).toBe(200)
+    expect(resp.headers.get("cache-control")).toBe("private, no-store")
+    const other = await uploadsRequest(ENT_A, "image", "other.png")
+    expect((await GET(other.req, other.ctx)).status).toBe(401)
+    env.UPLOADS_UNSIGNED_GRACE_START = new Date(now - 31 * 86400_000).toISOString()
+    expect((await GET(req, ctx)).status).toBe(401)
+  })
+
+  it("默认关闭过渡后机器调用可使用短期签名", async () => {
+    env.UPLOADS_UNSIGNED_GRACE_START = undefined
+    const { req, ctx } = await uploadsRequest(...legacy.slice(9).split("/"))
+    expect((await GET(req, ctx)).status).toBe(401)
+    expect((await GET(new Request(signUploadToken(legacy)), ctx)).status).toBe(200)
   })
 })

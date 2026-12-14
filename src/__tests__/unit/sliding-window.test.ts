@@ -1,3 +1,4 @@
+vi.mock("@/lib/redis", () => ({ redis: {} }))
 import { describe, it, expect, vi, beforeAll } from "vitest"
 
 /**
@@ -22,6 +23,7 @@ const state = vi.hoisted(() => ({
   /** 待出队任务（FIFO） */
   queue: [] as MockTask[],
   /** 事件流：start:<prompt> / end:<prompt> */
+  prompts: new Map<string, string>(),
   events: [] as string[],
   concurrent: 0,
   peak: 0,
@@ -36,6 +38,7 @@ vi.mock("@/lib/queue/task-queue", () => ({
   dequeueNext: vi.fn(async () => {
     const t = state.queue.shift()
     if (!t) return null
+    state.prompts.set(t.taskId, t.prompt)
     return {
       taskId: t.taskId,
       enterpriseId: "ent-1",
@@ -62,76 +65,32 @@ vi.mock("@/lib/queue/task-queue", () => ({
   enqueue: vi.fn(async () => undefined),
 }))
 
-vi.mock("@/lib/ai", () => ({
-  callImageApi: vi.fn(
-    async (opts: { prompt: string; imageCount: number; indexes?: number[] }) => {
-      const slow = opts.prompt === "slow"
-      const indexes =
-        opts.indexes && opts.indexes.length > 0
-          ? opts.indexes
-          : Array.from({ length: opts.imageCount }, (_, i) => i)
-      state.concurrent++
-      state.peak = Math.max(state.peak, state.concurrent)
-      state.events.push(`start:${opts.prompt}`)
-      try {
-        await new Promise((r) => setTimeout(r, slow ? 400 : 30))
-        state.events.push(`end:${opts.prompt}`)
-        return indexes.map((i) => ({ index: i, url: `https://cos/${opts.prompt}/${i}` }))
-      } finally {
-        state.concurrent--
-      }
-    },
-  ),
-}))
-
-vi.mock("@/lib/storage", () => ({
-  getStorage: vi.fn(async () => ({})),
-}))
-
-vi.mock("@/server/actions/create", () => ({
-  refundFailedTask: vi.fn(async () => undefined),
+vi.mock("@/lib/queue/open-image-worker", () => ({
+  scheduleOpenImages: async () => {},
+  drainOpenImageRecovery: async () => {},
+  resumedImageCount: () => 0,
+  processOpenImage: async (id: string) => {
+    const prompt = state.prompts.get(id)!
+    state.concurrent++
+    state.peak = Math.max(state.peak, state.concurrent)
+    state.events.push(`start:${prompt}`)
+    try {
+      await new Promise(r => setTimeout(r, prompt === "slow" ? 400 : 30))
+      state.events.push(`end:${prompt}`)
+      return "completed"
+    } finally {
+      state.concurrent--
+    }
+  },
 }))
 
 vi.mock("@/db/client", async () => {
   const schema = await vi.importActual<typeof import("@/db/schema")>("@/db/schema")
-  /** 按表引用返回行数据（where 条件忽略，测试数据全库唯一） */
-  const rowsFor = (table: unknown): unknown[] => {
-    if (table === (schema.enterprises as unknown))
-      return [{ id: "ent-1", status: "active", maxConcurrent: 100 }]
-    if (table === (schema.models as unknown))
-      return [{ id: "model-1", apiEndpoint: "https://api.example.com", maxConcurrent: 0 }]
-    if (table === (schema.generationTasks as unknown))
-      return [{ id: "task-x", status: "queued", imageCount: 1, succeededIndexes: null, resultImages: null, retryCount: 0 }]
-    if (table === (schema.cardImages as unknown)) return []
-    return []
-  }
-  /** 可 await 也可 .limit() 的查询结果（兼容 syncCardImagesOnTerminal 无 limit 的用法） */
-  const queryResult = (rows: unknown[]) => {
-    const promise = Promise.resolve(rows)
-    return {
-      limit: async () => rows,
-      then: promise.then.bind(promise),
-      catch: promise.catch.bind(promise),
-    }
-  }
-  const db = {
-    select: () => ({
-      from: (table: unknown) => ({
-        where: () => queryResult(rowsFor(table)),
-        // processor 的权限组并发上限查询走 innerJoin（测试无组数据 → 空结果）
-        innerJoin: () => ({
-          where: () => queryResult([]),
-        }),
-      }),
-    }),
-    update: (_table: unknown) => ({
-      set: () => ({ where: async () => undefined }),
-    }),
-    insert: (_table: unknown) => ({
-      values: async () => undefined,
-    }),
-  }
-  return { db }
+  return { db: { select: () => ({ from: (table: unknown) => ({
+    where: () => table === schema.enterprises
+      ? Promise.resolve([{ id: "ent-1", status: "active", maxConcurrent: 100 }])
+      : { orderBy: () => ({ limit: async () => [] }) },
+  }) }) } }
 })
 
 describe("processQueueContinuous 滑动窗口补位", () => {

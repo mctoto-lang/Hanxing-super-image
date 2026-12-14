@@ -15,6 +15,7 @@ import {
 import { toast } from "sonner"
 import { endOfDay, startOfDay } from "date-fns"
 import type { DateRange } from "react-day-picker"
+import { usePolling } from "@/hooks/use-polling"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
@@ -241,6 +242,7 @@ export function ProductClient({
   const [activeBatchTag, setActiveBatchTag] = useState<string | null>(null)
   const [batchTasks, setBatchTasks] = useState<ProductBatchTaskRow[]>([])
   const [retryingId, setRetryingId] = useState<string | null>(null)
+  const [retryRound, setRetryRound] = useState(0)
   const [batches, setBatches] = useState<ProductBatchRow[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
 
@@ -848,7 +850,12 @@ export function ProductClient({
     }
   }
 
-  // ── 批次轮询（5s；页面隐藏暂停；全部终态停止）──
+  usePolling(tab === "history" && batches.some(b => b.status === "processing"), 5000, async () => {
+    try { setBatches(await listProductBatchesAction()) }
+    catch { /* 保留当前列表，下一轮重试 */ }
+  })
+
+  // 终态时已停止的轮询，在当前批次补图后重新启动。
   useEffect(() => {
     if (!activeBatchTag) return
     let stop = false
@@ -877,29 +884,29 @@ export function ProductClient({
         return false
       }
     }
-    const timer = setInterval(async () => {
-      const done = await tick()
-      if (done) clearInterval(timer)
-    }, 5000)
-    void tick()
+    let timer: ReturnType<typeof setTimeout>
+    const poll = async () => {
+      if (!await tick() && !stop) timer = setTimeout(poll, 5000)
+    }
+    void poll()
     return () => {
       stop = true
-      clearInterval(timer)
+      clearTimeout(timer)
     }
-  }, [activeBatchTag, router])
+  }, [activeBatchTag, router, retryRound])
 
-  const retryTask = async (taskId: string) => {
+  const retryTask = async (taskId: string, version: number) => {
     setRetryingId(taskId)
     try {
-      const res = await retryProductV2TaskAction(taskId)
+      const res = await retryProductV2TaskAction(taskId, version)
       if (!res.ok) {
         toast.error(res.error ?? "重试失败")
         return
       }
       toast.success("已重新入队")
-      // 立即刷新一次状态
-      if (activeBatchTag) {
-        setBatchTasks(await getProductBatchStatusAction(activeBatchTag))
+      if (batchTasks.some(task => task.id === taskId)) setRetryRound(round => round + 1)
+      if (tab === "history") {
+        await refreshHistory().catch(() => toast.warning("任务已提交，请刷新历史查看结果"))
       }
     } finally {
       setRetryingId(null)
@@ -982,7 +989,7 @@ export function ProductClient({
         <div className="min-h-0 flex-1 overflow-y-auto scrollbar-hide">
           <HistoryPanel
             batches={filteredBatches}
-            onRetry={(id) => void retryTask(id)}
+            onRetry={(id, version) => void retryTask(id, version)}
             retryingId={retryingId}
             loading={historyLoading}
             filterActive={historyFilterActive}
@@ -1296,7 +1303,7 @@ export function ProductClient({
             {activeBatchTag ? (
               <BatchView
                 tasks={batchTasks}
-                onRetry={(id) => void retryTask(id)}
+                onRetry={(id, version) => void retryTask(id, version)}
                 retryingId={retryingId}
               />
             ) : (

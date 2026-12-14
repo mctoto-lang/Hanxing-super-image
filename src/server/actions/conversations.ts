@@ -146,6 +146,18 @@ export async function deleteConversationAction(id: string) {
 
   const now = new Date()
   const result = await db.transaction(async (tx) => {
+    const [current] = await tx.select({ id: conversations.id }).from(conversations).where(and(
+      eq(conversations.id, id), eq(conversations.enterpriseId, scope.enterpriseId),
+      eq(conversations.userId, ctx.user.id), isNull(conversations.deletedAt),
+    )).for("update")
+    if (!current) return []
+    // 已预扣的任务要留给 Worker 完成交付或退款，避免整段会话删除后无人结算。
+    const [unsettled] = await tx.select({ id: generationTasks.id }).from(generationTasks).where(and(
+      eq(generationTasks.conversationId, id), isNull(generationTasks.deletedAt),
+      inArray(generationTasks.status, ["queued", "processing"]),
+      or(isNotNull(generationTasks.openConnectionId), sql`${generationTasks.creditsCharged} > 0`),
+    )).limit(1)
+    if (unsettled) return null
     const [conv] = await tx
       .update(conversations)
       .set({ deletedAt: now })
@@ -183,6 +195,7 @@ export async function deleteConversationAction(id: string) {
     return [conv]
   })
 
+  if (result === null) return { ok: false, error: "会话内有任务尚未结算，请等待交付或退款后再删除" }
   if (result.length === 0) {
     return { ok: false, error: "会话不存在或无权操作" }
   }
@@ -245,7 +258,7 @@ export async function listConversationTasksAction(conversationId: string) {
 }
 
 /**
- * 会话任务状态轻量轮询：仅取 id + status（join 会话表内联归属校验，单查询）。
+ * 会话任务状态轻量轮询：仅取 id、状态及结算提示（join 会话表内联归属校验，单查询）。
  *
  * 创作页有 pending 任务时每 4s 调一次——只拉状态签名与本地对比，发生变化才
  * router.refresh() 拉全量，替代原先无条件整页 SSR 重跑（多任务生成期间每轮
@@ -253,12 +266,12 @@ export async function listConversationTasksAction(conversationId: string) {
  */
 export async function getConversationTaskStatusesAction(
   conversationId: string,
-): Promise<{ id: string; status: string }[]> {
+): Promise<{ id: string; status: string; errorMessage: string | null }[]> {
   const ctx = await requireUserContext()
   const scope = getCurrentEnterpriseScope(ctx)
 
   return db
-    .select({ id: generationTasks.id, status: generationTasks.status })
+    .select({ id: generationTasks.id, status: generationTasks.status, errorMessage: generationTasks.errorMessage })
     .from(generationTasks)
     .innerJoin(
       conversations,
@@ -299,8 +312,8 @@ export async function deleteTaskAction(taskId: string) {
         and(
           eq(generationTasks.id, taskId),
           eq(generationTasks.source, "create"),
-          // Keep paid MCP work reachable by its worker until its ledger is settled.
-          or(isNull(generationTasks.openConnectionId), inArray(generationTasks.status, ["completed", "failed"])),
+          or(and(isNull(generationTasks.openConnectionId), eq(generationTasks.creditsCharged, 0)),
+            inArray(generationTasks.status, ["completed", "failed"])),
           eq(generationTasks.enterpriseId, scope.enterpriseId),
           eq(generationTasks.userId, ctx.user.id),
           isNull(generationTasks.deletedAt),
@@ -315,7 +328,7 @@ export async function deleteTaskAction(taskId: string) {
   })
 
   if (result.length === 0) {
-    return { ok: false, error: "任务不存在或无权操作" }
+    return { ok: false, error: "任务不存在、无权操作或尚未结算，请等待交付或退款后再删除" }
   }
   revalidatePath("/create")
   return { ok: true, error: null }

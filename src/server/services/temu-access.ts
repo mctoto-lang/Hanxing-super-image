@@ -5,7 +5,7 @@ import { getCurrentEnterpriseScope, requireEnterpriseContext, type UserContext }
 import { MODULE_LABELS } from "@/lib/modules"
 import { currentOpenTemuQuery } from "./temu-query-scope"
 import { authorizedTemuMutation } from "./temu-mutation-scope"
-import type { TemuWriteAction } from "@/lib/open-platform/temu-write-catalog"
+import type { QueuedTemuAction } from "@/lib/open-platform/temu-write-catalog"
 
 export async function temuReportScope(storeId: string | undefined, tab: TemuTabModule) {
   const query = currentOpenTemuQuery(storeId, tab)
@@ -40,7 +40,7 @@ export async function requireTemuStore(storeId: string, tab: TemuTabModule) {
   return requireTemuStoreForUser(storeId, tab)
 }
 
-export async function requireTemuWriteStore(storeId: string, tab: TemuTabModule, action: TemuWriteAction) {
+export async function requireTemuWriteStore(storeId: string, tab: TemuTabModule, action: QueuedTemuAction) {
   const mutation = authorizedTemuMutation(action, storeId)
   if (mutation) return { ok: true as const, store: mutation.store }
   return requireTemuStoreForUser(storeId, tab)

@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { barcodeResults, barcodeStores, inventoryActions, inventoryStockRow, movement, productionReadScope } from "./inventory-catalog"
-import { temuActions } from "./temu-catalog"
+import { sharedTemuActions } from "./temu-catalog"
+import { businessScopes } from "./mcp-business"
 import { openOperationResult, stockReceiptSchema } from "./operation-receipts"
 export { stockReceiptSchema } from "./operation-receipts"
 
@@ -34,6 +35,7 @@ export const inventoryScopeOptions = [
   { value: "inventory.outbound", label: "登记出库" },
   { value: "inventory.stocktake", label: "盘点过账" },
 ] as const
+export const managedInventoryScopes = [...inventoryScopeOptions, ...businessScopes] as const
 export const receiptScope = "operations.read"
 export const connectionLimit = 120
 const productCode = z.string().trim().min(1).max(32).describe("本企业已建档的货号，按原值匹配")
@@ -109,7 +111,7 @@ export const openActions = {
     input: z.strictObject({ operationId }), output: openOperationResult,
   },
   ...inventoryActions,
-  ...temuActions,
+  ...sharedTemuActions,
 } as const
 
 export type OpenAction = keyof typeof openActions

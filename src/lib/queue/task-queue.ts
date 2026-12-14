@@ -245,7 +245,10 @@ export async function enqueueMany(tasks: QueueTaskInput[]): Promise<void> {
     pipeline.zadd(entQueueKey(task.enterpriseId), score as unknown as string, member)
     pipeline.zadd(GLOBAL_QUEUE_KEY, score as unknown as string, member)
   })
-  await pipeline.exec()
+  const replies = await pipeline.exec()
+  if (!replies || replies.length !== tasks.length * 3 || replies.some(([error]) => error)) {
+    throw new Error("生图队列写入不完整，等待数据库重新投递")
+  }
 }
 
 /** 出队：取下一个可执行任务（要求企业至少剩 1 个图片槽位；实际槽位由处理阶段逐张占用） */
@@ -258,9 +261,12 @@ export async function dequeueNext(opts: {
   // 检查企业图片并发是否已满（无槽位则本轮不再出队）。
   // maxConcurrent <= 0 与 Lua 槽位脚本、effectiveConcurrentLimit 语义一致：
   // 视为不限制（若按 0 比较，0 >= 0 恒真 → 该企业任务永远不出队）
-  const current = Number((await redis.get(entConcurrentKey(enterpriseId))) ?? 0)
-  if (enterpriseMaxConcurrent > 0 && current >= enterpriseMaxConcurrent) {
-    return null
+  if (enterpriseMaxConcurrent > 0) {
+    const key = entConcurrentKey(enterpriseId)
+    const [direct, reserved] = await Promise.all([
+      redis.get(key), redis.zcount(key + ":open", "(" + Date.now(), "+inf"),
+    ])
+    if (Number(direct ?? 0) + reserved >= enterpriseMaxConcurrent) return null
   }
 
   // ZSet 按分数倒序取第一个（最高优先级；同优先级因时间分量取反，
@@ -325,16 +331,20 @@ export async function dequeueNext(opts: {
   }
 }
 
-/** 扫描所有有待处理任务的企业（供消费者轮询） */
-export async function listEnterprisesWithPendingTasks(): Promise<string[]> {
-  const members = await (redis.zrange as unknown as (k: string, a: number, b: number) => Promise<string[]>)(
-    GLOBAL_QUEUE_KEY, 0, -1,
-  )
+/** 常驻 Worker 增量扫描，每轮保留游标。单次 cron 调用遍历全部页。 */
+let scanCursor = "0"
+export async function listEnterprisesWithPendingTasks(incremental = false): Promise<string[]> {
   const entIds = new Set<string>()
-  for (const m of members) {
-    const entId = m.split(":")[0]
-    if (entId) entIds.add(entId)
-  }
+  let cursor = incremental ? scanCursor : "0"
+  do {
+    const [next, pairs] = await redis.zscan(GLOBAL_QUEUE_KEY, cursor, "COUNT", 512)
+    for (let i = 0; i < pairs.length; i += 2) {
+      const entId = pairs[i]!.split(":")[0]
+      if (entId) entIds.add(entId)
+    }
+    cursor = next
+  } while (!incremental && cursor !== "0")
+  if (incremental) scanCursor = cursor
   return [...entIds]
 }
 
@@ -343,11 +353,13 @@ export async function isTaskInQueue(
   enterpriseId: string,
   taskId: string,
 ): Promise<boolean> {
-  const rank = await (redis.zrank as unknown as (
-    k: string,
-    m: string,
-  ) => Promise<number | null>)(entQueueKey(enterpriseId), `${enterpriseId}:${taskId}`)
-  return rank !== null
+  const member = `${enterpriseId}:${taskId}`
+  const [local, global, meta] = await Promise.all([
+    redis.zrank(entQueueKey(enterpriseId), member),
+    redis.zrank(GLOBAL_QUEUE_KEY, member),
+    redis.hget(entTaskKey(enterpriseId, taskId), "taskId"),
+  ])
+  return local !== null && global !== null && meta === taskId
 }
 
 /** 任务元数据 Hash 的终态保留期（终态后仅剩排查价值，到期自动清理防内存泄漏） */

@@ -176,7 +176,7 @@ pnpm start            # 生产启动
 pnpm typecheck        # 类型检查
 pnpm lint             # ESLint
 pnpm test             # 单元测试
-pnpm db:generate      # 生成迁移
+# 当前快照未追齐，手写增量 SQL 并同步登记 drizzle/meta/_journal.json
 pnpm db:migrate       # 执行迁移
 pnpm db:studio        # Drizzle Studio（数据库 GUI）
 pnpm db:seed          # 种子数据
@@ -188,6 +188,19 @@ pnpm db:seed          # 种子数据
 - **角色**：超管（全局）→ 企业主/管理员（本企业）→ 成员（仅自己数据）
 - **积分**：企业级共享积分池，全员共享扣减
 - **模块开关**：超管为企业配置 `enabled_modules`，成员只能访问已开通模块
+
+## 隔离测试
+
+在独立的本机 PostgreSQL 上创建名称含 `_test` 的测试库，使用独立 Redis 的非零库号。
+在测试进程或未跟踪的 `.env.test` 中配置 `TEST_DATABASE_URL`、`TEST_REDIS_URL` 和测试专用的
+`AUTH_SECRET`、`ENCRYPTION_KEY`、`CRON_SECRET`。迁移前显式将 `DATABASE_URL` 和 `REDIS_URL`
+设为对应的测试地址，确认后运行 `pnpm db:migrate`，再执行 `pnpm test`。测试不回退到日常环境，
+上传文件按测试文件使用临时目录，未声明的网络连接会使测试失败。
+
+## 发布核对和对账
+
+参见 [P1、P2 修复与验收记录](docs/p1-p2-acceptance-2026-12-14.md)，其中列出了 0129 至 0132 迁移、
+Worker 心跳检查、旧素材过渡要求和供应商逐笔核账步骤。
 
 ## 许可
 

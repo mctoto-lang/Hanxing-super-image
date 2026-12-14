@@ -1,6 +1,7 @@
 import { ChevronDown, CircleAlert } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
+import { receiptRequestScope } from "@/lib/open-platform/mcp-business"
 import { grantCellKey, type DraftGrant } from "./grant-draft"
 
 export function GrantChangeBar({ entries, pending, issue, notice, onSave, onDiscard }: {
@@ -44,6 +45,10 @@ export function GrantChangeBar({ entries, pending, issue, notice, onSave, onDisc
         </Button>
       </div>
     </div>
+    {entries.some(({ change }) => change.kind === "stock" && change.scope === receiptRequestScope && !change.granted) &&
+      <p role="status" className="mt-2 text-xs text-amber-800 dark:text-amber-300">
+        收回申请生产收货权限后，该连接的待确认申请将失效。再次授权不会恢复旧申请。
+      </p>}
     {issue && <p role="alert" className="mt-3 flex items-start gap-2 rounded-md bg-destructive/10 p-3 text-sm text-destructive"><CircleAlert className="mt-0.5 size-4 shrink-0" />{issue}</p>}
   </footer>
 }

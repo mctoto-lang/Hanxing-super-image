@@ -24,7 +24,7 @@ export function BatchView({
   variant = "panel",
 }: {
   tasks: ProductBatchTaskRow[]
-  onRetry: (taskId: string) => void
+  onRetry: (taskId: string, version: number) => void
   retryingId?: string | null
   variant?: "panel" | "dialog"
 }) {
@@ -117,14 +117,15 @@ export function BatchView({
                 size="sm"
                 className="h-7 text-xs"
                 disabled={retryingId === t.id}
-                onClick={() => onRetry(t.id)}
+                onClick={() => onRetry(t.id, t.retryCount)}
               >
                 <RotateCcw className="mr-1 size-3" />
                 {retryingId === t.id ? "重试中…" : "重试"}
               </Button>
             </div>
           ) : (
-            <ImageGeneration showMeta={false} className="[&_.igCanvas]:rounded-lg" />
+            t.errorMessage ? <p role="status" className="p-3 text-xs text-muted-foreground">{t.errorMessage}</p> :
+              <ImageGeneration showMeta={false} className="[&_.igCanvas]:rounded-lg" />
           )}
         </div>
         <p className="truncate text-center text-xs text-muted-foreground">

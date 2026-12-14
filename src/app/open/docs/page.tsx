@@ -8,7 +8,8 @@ import { HttpMethodLabel, ToolDirectory } from "@/components/open-platform/tool-
 import { actionNames, connectionLimit, isOpenAction, openActions, platformPaths, stdioClientConfig, type OpenAction } from "@/lib/open-platform/catalog"
 import { generationTools, generationToolNames, isGenerationTool, type GenerationTool } from "@/lib/open-platform/generation-catalog"
 import { directoryHref, readDirectoryFilters, type DirectoryEntry } from "@/lib/open-platform/docs-directory"
-import { documentedFields, errorDescriptions, exampleInputs, exampleResponse, openApiVersion } from "@/lib/open-platform/documentation"
+import { businessTools, businessNames, isBusinessTool, type BusinessTool } from "@/lib/open-platform/mcp-business"
+import { businessGuide, documentedFields, errorDescriptions, exampleInputs, exampleResponse, openApiVersion } from "@/lib/open-platform/documentation"
 import { isTemuWriteAction } from "@/lib/open-platform/temu-write-catalog"
 
 export const metadata = { title: "开发文档 — StarChart 瀚星星图", description: "企业开放平台的 MCP 工具、HTTP 接口、权限与调用回执" }
@@ -21,6 +22,10 @@ const entries: DirectoryEntry[] = [...featured, ...actionNames.filter(name => !f
   const { title, group, method, path, description } = openActions[name]
   return { name, title, group, method, path: platformPaths.rest + path, description }
 })
+for (const name of businessNames) {
+  const { title, description, group } = businessTools[name]
+  entries.push({ name, title, description, group, method: "MCP", path: platformPaths.mcp })
+}
 for (const name of generationToolNames) {
   const { title, description } = generationTools[name]
   entries.push({ name, title, description, group: "成员生成", method: "MCP", path: platformPaths.mcp })
@@ -56,11 +61,13 @@ function fieldType(schema: z.core.JSONSchema.JSONSchema) {
   return "见 OpenAPI"
 }
 
-function ActionArticle({ name, backHref }: { name: OpenAction | GenerationTool; backHref: string }) {
+function ActionArticle({ name, backHref }: { name: OpenAction | GenerationTool | BusinessTool; backHref: string }) {
   const media = isGenerationTool(name)
-  const action = media ? { ...generationTools[name], group: "成员生成", method: "MCP" as const, path: platformPaths.mcp,
+  const business = isBusinessTool(name)
+  const guide = business ? businessGuide(name) : null
+  const action = business ? { ...businessTools[name], method: "MCP" as const, path: platformPaths.mcp } : media ? { ...generationTools[name], group: "成员生成", method: "MCP" as const, path: platformPaths.mcp,
     permission: name === "generation_submit_image" ? "generation.image" : name === "generation_submit_video" ? "generation.video" : "图片或视频生成权限" } : openActions[name]
-  const input = z.toJSONSchema(action.input)
+  const input = z.toJSONSchema(action.input, { io: "input" })
   const fields = Object.entries(input.properties ?? {})
   const resultFields = documentedFields(z.toJSONSchema(action.output))
 
@@ -74,18 +81,19 @@ function ActionArticle({ name, backHref }: { name: OpenAction | GenerationTool; 
     <div className="space-y-2">
       <h2 className="text-3xl font-semibold tracking-tight">{action.title}</h2>
       <p className="text-sm leading-7 text-muted-foreground">{action.description}</p>
+      {guide && <p className="text-sm leading-7 text-muted-foreground">仅 MCP · {guide.confirmation}。{guide.retry}</p>}
       {isTemuWriteAction(name) && <p className="text-sm leading-7 text-muted-foreground">
         登记后使用原操作号<Link href={platformPaths.docs + "?tool=operations_get_receipt"} className="mx-1 font-medium text-foreground underline underline-offset-4">查询操作回执</Link>。待核实状态请先核对官方结果。
       </p>}
     </div>
     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg bg-muted/50 px-3 py-2.5">
       <HttpMethodLabel method={action.method} />
-      <code className="text-sm [overflow-wrap:anywhere]">{media ? "" : platformPaths.rest}{action.path}</code>
+      <code className="text-sm [overflow-wrap:anywhere]">{action.method === "MCP" ? "" : platformPaths.rest}{action.path}</code>
     </div>
     <div className="grid min-w-0 gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(18rem,1fr)] lg:gap-9">
       <article className="min-w-0 space-y-4">
         <dl className="divide-y border-y text-sm">
-          {[["MCP 工具", name], ["所需权限", name === "temu_reconcile_shipment_inventory" ? "inventory.outbound + " + action.permission : action.permission ?? "有效企业密钥"]].map(([label, value]) =>
+          {[["MCP 工具", name], ["所需权限", name === "temu_reconcile_shipment_inventory" ? "inventory.outbound + " + action.permission : guide?.permission ?? action.permission ?? "有效企业密钥"]].map(([label, value]) =>
             <div key={label} className="grid grid-cols-[5rem_minmax(0,1fr)] gap-2 py-3">
               <dt className="text-muted-foreground">{label}</dt>
               <dd className="font-mono text-xs leading-5 [overflow-wrap:anywhere]">{value}</dd>
@@ -114,7 +122,11 @@ function ActionArticle({ name, backHref }: { name: OpenAction | GenerationTool; 
             </div>)}</dl>
         </details>
       </article>
-      <CodeSamples key={name} samples={media ? [{ label: "参数", filename: name, code: JSON.stringify(z.toJSONSchema(action.input, { io: "input" }), null, 2) }] : actionSamples(name)} />
+      <CodeSamples key={name} samples={guide ? [
+        { label: "MCP", filename: "tools/call · params", code: JSON.stringify(guide.params, null, 2) },
+        { label: "结果", filename: "structuredContent", code: JSON.stringify(guide.response, null, 2) },
+        { label: "参数结构", filename: name, code: JSON.stringify(input, null, 2) },
+      ] : isOpenAction(name) ? actionSamples(name) : [{ label: "参数", filename: name, code: JSON.stringify(input, null, 2) }]} />
     </div>
   </section>
 }
@@ -127,7 +139,7 @@ export default async function OpenDocs({ searchParams }: { searchParams: Promise
   }
   const filters = readDirectoryFilters(params)
   const tool = params.get("tool")
-  const selected = tool && (isOpenAction(tool) || isGenerationTool(tool)) ? tool : null
+  const selected = tool && (isOpenAction(tool) || isGenerationTool(tool) || isBusinessTool(tool)) ? tool : null
   const showGuide = tool === "start"
   const showErrors = tool === "errors"
   const directory = directoryHref(platformPaths.docs, filters)
@@ -177,7 +189,7 @@ export default async function OpenDocs({ searchParams }: { searchParams: Promise
             <article className="min-w-0 space-y-4">
               <h2 className="text-2xl font-semibold tracking-tight">快速接入</h2>
               <ol className="list-decimal space-y-3 pl-5 text-sm leading-7">
-                <li>请企业管理员在「开放平台 → MCP 工具」创建连接，选择主仓或 TEMU 自研应用的动作权限。具备该连接全部业务权限的管理员可在「连接与密钥」查看、更新和重新启用密钥。</li>
+                <li>请企业管理员在「开放平台 → MCP 工具」创建连接，选择主仓或 TEMU 自研应用的动作权限。具备该连接全部业务权限的管理员可在「接入配置」查看、更新和重新启用密钥。</li>
                 <li>支持远程 MCP 的客户端配置本站的 <code>{platformPaths.mcp}</code> 地址和 Bearer 密钥。使用 stdio 时，下载连接器，交给 Node.js 22.18 或更高版本运行。</li>
                 <li>生成连接固定绑定企业成员。按「发现模型 → 上传或导入参考图 → 报价 → 提交 → 查任务」调用，图片进入该成员的资产管理，成片进入我的作品。</li>
                 <li>用 <code>tools/list</code> 发现可用工具，再用 <code>access_get_scope</code> 核对授权。管理员可凭 <code>requestId</code> 查到调用记录。</li>

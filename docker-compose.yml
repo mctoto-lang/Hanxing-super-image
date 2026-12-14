@@ -32,6 +32,7 @@ services:
         # 镜像源默认国内（DaoCloud / npmmirror），海外部署在 .env 覆盖为官方源
         NODE_IMAGE: ${NODE_IMAGE:-docker.m.daocloud.io/library/node:22-alpine}
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+        APK_MIRROR: ${APK_MIRROR:-mirrors.aliyun.com}
     container_name: hanxing-app
     restart: unless-stopped
     ports:
@@ -62,7 +63,9 @@ services:
       WORKER_TASK_CONCURRENCY: ${WORKER_TASK_CONCURRENCY:-8}
       # app 进程内 after() 后台任务（样机素材中转等）也走存储层下载信号量
       TRANSFER_CONCURRENCY: ${TRANSFER_CONCURRENCY:-16}
-      # /uploads 收紧宽限期（未配置 = 一直宽限，仅日志计数；设为已过去日期立即强制）
+      # 默认关闭，仅允许已登记且切换前存在的本地素材过渡，最长 30 天
+      UPLOADS_UNSIGNED_GRACE_START: ${UPLOADS_UNSIGNED_GRACE_START:-}
+      UPLOADS_UNSIGNED_GRACE_PATHS: ${UPLOADS_UNSIGNED_GRACE_PATHS:-}
       UPLOADS_UNSIGNED_GRACE_END: ${UPLOADS_UNSIGNED_GRACE_END:-}
     volumes:
       - uploads:/app/uploads
@@ -78,6 +81,7 @@ services:
       args:
         NODE_IMAGE: ${NODE_IMAGE:-docker.m.daocloud.io/library/node:22-alpine}
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+        APK_MIRROR: ${APK_MIRROR:-mirrors.aliyun.com}
     container_name: hanxing-migrate
     restart: "no"
     command: ["npx", "drizzle-kit", "migrate"]
@@ -114,8 +118,16 @@ services:
       args:
         NODE_IMAGE: ${NODE_IMAGE:-docker.m.daocloud.io/library/node:22-alpine}
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+        APK_MIRROR: ${APK_MIRROR:-mirrors.aliyun.com}
     restart: unless-stopped
-    command: ["npx", "tsx", "scripts/worker.ts"]
+    command: ["node", "--import", "tsx", "scripts/worker.ts"]
+    stop_grace_period: 100s
+    healthcheck:
+      test: ["CMD", "node", "--import", "tsx", "scripts/worker-health.ts"]
+      interval: 20s
+      timeout: 10s
+      start_period: 45s
+      retries: 3
     deploy:
       replicas: ${WORKER_REPLICAS:-2}
     environment:

@@ -29,30 +29,34 @@ function productOption(product: PickedProduct) {
   }
 }
 
-async function searchProducts(query: string) {
-  const result = await searchProductsAction({ q: query, limit: 30 })
+async function searchProducts(query: string, activeProductionOnly = false) {
+  const result = await searchProductsAction({ q: query, limit: 30, activeProductionOnly })
   return result.ok ? result.rows.map(productOption) : []
 }
+
+const searchActiveProducts = (query: string) => searchProducts(query, true)
 
 export function ProductPicker({
   value,
   onChange,
+  activeProductionOnly,
   placeholder = "搜索货号 / 款名",
   className,
 }: {
   value: PickedProduct | null
   onChange: (p: PickedProduct | null) => void
+  activeProductionOnly?: boolean
   placeholder?: string
   className?: string
 }) {
   return (
     <SearchPicker
       selected={value ? productOption(value) : null}
-      options={searchProducts}
+      options={activeProductionOnly ? searchActiveProducts : searchProducts}
       onSelect={option => onChange(option.product)}
       placeholder={placeholder}
       searchPlaceholder="输入货号或款名搜索"
-      emptyText="未找到匹配货号"
+      emptyText={activeProductionOnly ? "未找到匹配的在产货号" : "未找到匹配货号"}
       className={className}
     />
   )

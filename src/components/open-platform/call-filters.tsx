@@ -40,8 +40,8 @@ function CallFilterSelect({ name, label, value, items, error, onChange }: {
   </Select>
 }
 
-export function CallFilters({ basePath, values, errors: appliedErrors, connections, stores, actions }: {
-  basePath: string; values: CallFilterValues; errors: CallFilterValues; connections: NamedOption[]; stores: NamedOption[]; actions: string[]
+export function CallFilters({ basePath, origin, values, errors: appliedErrors, connections, stores, actions }: {
+  basePath: string; origin: Record<string, string>; values: CallFilterValues; errors: CallFilterValues; connections: NamedOption[]; stores: NamedOption[]; actions: string[]
 }) {
   const [draft, setDraft] = useState(values)
   const [expanded, setExpanded] = useState(() => advancedFields.some(field => Boolean(values[field])))
@@ -70,6 +70,7 @@ export function CallFilters({ basePath, values, errors: appliedErrors, connectio
   const optionList = (all: string, options: NamedOption[]) => [{ value: "", label: all }, ...options.map(({ id, name }) => ({ value: id, label: name }))]
   return <Form action={basePath} scroll={false} aria-label="调用记录筛选" className="min-w-0 space-y-4 rounded-xl border bg-card p-3 sm:p-4">
     <input type="hidden" name="tab" value="calls" />
+    {Object.entries(origin).map(([name, value]) => <input key={name} type="hidden" name={name} value={value} />)}
     <div className="grid min-w-0 items-start gap-x-3 gap-y-3 sm:grid-cols-2 xl:grid-cols-[minmax(8rem,1fr)_minmax(8rem,1fr)_minmax(10rem,1.2fr)_auto]">
       {selectField("connectionId", "连接", optionList("全部连接", connections))}
       {selectField("result", "结果", results)}
@@ -87,7 +88,7 @@ export function CallFilters({ basePath, values, errors: appliedErrors, connectio
           更多筛选{advancedCount > 0 && <span className="text-xs tabular-nums">{advancedCount}</span>}
           <ChevronDown className={cn("size-3.5", expanded && "rotate-180")} />
         </Button>
-        {hasApplied ? <Link href={basePath + "?tab=calls"} scroll={false} className={buttonVariants({ variant: "ghost", size: "sm", className: "text-muted-foreground" })}>清除筛选</Link>
+        {hasApplied ? <Link href={basePath + "?" + new URLSearchParams({ tab: "calls", ...origin, ...(values.connectionId && !appliedErrors.connectionId ? { connectionId: values.connectionId } : {}) })} scroll={false} className={buttonVariants({ variant: "ghost", size: "sm", className: "text-muted-foreground" })}>清除筛选</Link>
           : <Button type="button" variant="ghost" size="sm" disabled={!Object.values(draft).some(Boolean)} onClick={() => setDraft({})}>清除筛选</Button>}
       </div>
     </div>

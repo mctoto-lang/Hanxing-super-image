@@ -300,11 +300,13 @@ export async function pauseMonitor(id: string, reason: string): Promise<void> {
 export async function runSelectionMonitorLoop(
   isRunning: () => boolean,
   intervalMs = MONITOR_POLL_INTERVAL_MS,
+  sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms)),
+  onPoll?: (name: string) => void,
 ): Promise<void> {
-  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
   while (isRunning()) {
     try {
       const { ran, paused } = await runDueMonitorsOnce()
+      onPoll?.("selection-monitor")
       if (ran > 0 || paused > 0) {
         console.log(`[worker:selection-monitor] 本轮: 重抓 ${ran}，自动暂停 ${paused}`)
       }

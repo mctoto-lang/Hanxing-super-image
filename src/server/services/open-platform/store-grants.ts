@@ -1,4 +1,5 @@
-import { and, asc, eq, exists, inArray, isNull, or } from "drizzle-orm"
+import { and, asc, eq, exists, inArray, isNull, ne, or } from "drizzle-orm"
+import { changeLogistics } from "@/lib/open-platform/shipment-logistics"
 import { db } from "@/db/client"
 import { openStoreGrants, openTemuAppGrants } from "@/db/schema/open-platform"
 import { temuApps, temuStores } from "@/db/schema/temu"
@@ -16,6 +17,7 @@ export function temuStoreGrantRows(enterpriseId: string, connectionId: string, a
   const legacy = reader.select({ id: temuStores.id, name: temuStores.name, action: openStoreGrants.action }).from(openStoreGrants)
     .innerJoin(temuStores, and(eq(temuStores.id, openStoreGrants.storeId), eq(temuStores.enterpriseId, openStoreGrants.enterpriseId)))
     .where(and(storeScope, eq(openStoreGrants.enterpriseId, enterpriseId), eq(openStoreGrants.connectionId, connectionId),
+      or(ne(openStoreGrants.action, changeLogistics), eq(temuStores.isDemo, false)),
       inArray(openStoreGrants.action, actions)))
   const inherited = reader.select({ id: temuStores.id, name: temuStores.name, action: openTemuAppGrants.action }).from(openTemuAppGrants)
     .innerJoin(temuApps, and(eq(temuApps.id, openTemuAppGrants.appId), eq(temuApps.enterpriseId, openTemuAppGrants.enterpriseId)))

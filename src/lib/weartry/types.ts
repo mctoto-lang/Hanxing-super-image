@@ -28,6 +28,7 @@ export interface WeartryModelRow {
 
 /** 单个生成任务（批次内，前端展示；复用商品页 BatchView，保留其兼容字段） */
 export interface WeartryBatchTaskRow {
+  retryCount: number
   id: string
   status: "queued" | "processing" | "completed" | "failed"
   directionKey: string | null

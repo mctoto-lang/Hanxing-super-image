@@ -24,7 +24,7 @@ import { storedImageMetadata, type SavedImage } from "./image-dim"
  * 缩略图：uploads/<enterpriseId>/thumb/<yyyy>/<mm>/<uuid>.<ext>
  */
 
-const UPLOAD_ROOT = path.resolve(process.cwd(), "uploads")
+import { UPLOAD_ROOT } from "./upload-root"
 
 function datePath(): string {
   const now = new Date()
@@ -54,7 +54,8 @@ export async function saveFromBuffer(
   const absDir = path.join(UPLOAD_ROOT, relDir)
   await fs.mkdir(absDir, { recursive: true })
   const filename = `${outputId ?? randomUUID()}.${metadata.ext}`
-  const absPath = path.join(absDir, filename)
+  // 运行时共享卷中的用户文件，不属于 Next standalone 构建依赖。
+  const absPath = path.join(/* turbopackIgnore: true */ absDir, filename)
   await fs.writeFile(absPath, buffer)
   // 返回可访问的相对 URL（由 /uploads 静态托管或代理）+ 顺带探测尺寸
   const rel = `${relDir}/${filename}`
@@ -209,7 +210,7 @@ export async function saveFromUrl(
     if (outputId) {
       const file = getLocalPath(targetUrl.pathname)
       if (!file || targetUrl.pathname.endsWith(".bin")) throw new Error("生成图源文件不可用")
-      return saveFromBuffer(await fs.readFile(file), enterpriseId, ext, kind, outputId)
+      return saveFromBuffer(await fs.readFile(/* turbopackIgnore: true */ file), enterpriseId, ext, kind, outputId)
     }
     return { url: sourceUrl, width: null, height: null }
   }

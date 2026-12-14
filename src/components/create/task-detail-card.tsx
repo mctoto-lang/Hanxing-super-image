@@ -619,6 +619,7 @@ export function TaskDetailCard({
       ) : null}
 
       {/* 失败错误信息 / 部分失败提示（completed 但有失败张：已按张退款） */}
+      {pending && task.errorMessage && <p role="status" className="text-sm text-muted-foreground">{task.errorMessage}</p>}
       {task.status === "failed" && task.errorMessage ? (
         <TaskErrorBanner message={task.errorMessage} variant="failed" />
       ) : task.status === "completed" && task.errorMessage ? (

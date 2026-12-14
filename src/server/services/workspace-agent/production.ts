@@ -44,8 +44,8 @@ import {
 } from "@/db/schema"
 import type { UserContext } from "@/lib/auth/session"
 import { checkModelAccess } from "@/lib/auth/permissions"
-import { enqueue } from "@/lib/queue/task-queue"
-import { deductUserCredits, refundUserCredits } from "@/server/services/credits-service"
+import { publishImages } from "@/lib/queue/open-image-dispatch"
+import { deductUserCredits } from "@/server/services/credits-service"
 import { signUploadToken } from "@/lib/storage/upload-token"
 import type { ChatContentPart } from "@/lib/ai/chat/chat-model-config"
 import { LlmValidationError } from "@/server/services/agent/llm-errors"
@@ -233,7 +233,7 @@ export async function startAgentCardGeneration(
       })
       await tx
         .update(generationTasks)
-        .set({ creditsCharged: cost })
+        .set({ creditsCharged: cost, openNextAttemptAt: new Date() })
         .where(eq(generationTasks.id, genTask!.id))
 
       const [round] = await tx
@@ -298,69 +298,7 @@ export async function startAgentCardGeneration(
     }
   }
 
-  // 入队（事务外）。失败退款并收尾，防止「已扣费但任务永不处理」。
-  try {
-    await enqueue({
-      taskId: ids.generationTaskId,
-      enterpriseId,
-      modelId: model.id,
-      prompt,
-      imageSize: size,
-      imageCount: 1,
-      referenceImages: [],
-      priority: 0,
-      costPerImage: cost,
-      apiTimeout: model.apiTimeout,
-      taskTimeout: model.taskTimeout,
-      maxRetries: model.maxRetries,
-    })
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err)
-    await refundUserCredits({
-      enterpriseId,
-      amount: cost,
-      userId,
-      taskId: ids.generationTaskId,
-      remark: "工作台 Agent 生图入队失败退还 x1",
-    }).catch((refundErr) => {
-      console.error(
-        `[workspace-agent] 生图入队失败且退款失败（需人工对账）:`,
-        refundErr instanceof Error ? refundErr.message : refundErr,
-      )
-    })
-    await Promise.all([
-      db
-        .update(generationTasks)
-        .set({ status: "failed", errorMessage: "任务入队失败，积分已退还", completedAt: new Date() })
-        .where(eq(generationTasks.id, ids.generationTaskId)),
-      db
-        .update(cardImages)
-        .set({ status: "failed", errorMessage: "任务入队失败，积分已退还", updatedAt: new Date() })
-        .where(eq(cardImages.id, ids.cardImageId)),
-      db
-        .update(workspaceAgentCards)
-        .set({ status: "failed", errorMessage: "任务入队失败，积分已退还", updatedAt: new Date() })
-        .where(eq(workspaceAgentCards.id, card.id)),
-      db
-        .update(workspaceAgentWorkflows)
-        .set({
-          imageCostCredits: sql`greatest(0, ${workspaceAgentWorkflows.imageCostCredits} - ${cost})`,
-          updatedAt: new Date(),
-        })
-        .where(eq(workspaceAgentWorkflows.id, workflow.id)),
-      db
-        .update(workspaceAgentUsage)
-        .set({ status: "failure", errorMessage: `任务入队失败：${reason.slice(0, 400)}` })
-        .where(
-          and(
-            eq(workspaceAgentUsage.generationTaskId, ids.generationTaskId),
-            eq(workspaceAgentUsage.kind, "image"),
-          ),
-        ),
-    ])
-    console.error(`[workspace-agent] 生图任务 ${ids.generationTaskId} 入队失败，已退款:`, reason)
-    return { ok: false, error: "任务入队失败，积分已退还，请稍后重试" }
-  }
+  await publishImages([ids.generationTaskId])
 
   await logWaEvent({
     workflowId: workflow.id,
@@ -498,7 +436,7 @@ export async function generateAgentCardImageForAction(opts: {
  * 方向示例图入队：冻结生图模型 + 卡面尺寸（frozenConfig.sizes.card）。
  * 单事务建 workspace_agent_preview（pending）+ generation_task（source =
  * "agent"）+ 个人配额扣费 + usage 记账（nodeKey = style_director），
- * 事务外入标准生图队列；入队失败退款并标 preview failed（镜像卡片生图补偿）。
+ * 与工作台图片共用事务内投递记录。
  */
 export async function startDirectionPreviewGeneration(input: {
   workflow: WorkspaceAgentWorkflowRow
@@ -587,7 +525,7 @@ export async function startDirectionPreviewGeneration(input: {
       })
       await tx
         .update(generationTasks)
-        .set({ creditsCharged: cost })
+        .set({ creditsCharged: cost, openNextAttemptAt: new Date() })
         .where(eq(generationTasks.id, genTask!.id))
 
       await tx
@@ -617,63 +555,7 @@ export async function startDirectionPreviewGeneration(input: {
     return { ok: false, error: err instanceof Error ? err.message : "示例图积分扣减失败" }
   }
 
-  try {
-    await enqueue({
-      taskId: ids.generationTaskId,
-      enterpriseId,
-      modelId: model.id,
-      prompt,
-      imageSize: size,
-      imageCount: 1,
-      referenceImages: [],
-      priority: 0,
-      costPerImage: cost,
-      apiTimeout: model.apiTimeout,
-      taskTimeout: model.taskTimeout,
-      maxRetries: model.maxRetries,
-    })
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err)
-    await refundUserCredits({
-      enterpriseId,
-      amount: cost,
-      userId,
-      taskId: ids.generationTaskId,
-      remark: "工作台 Agent 方向示例图入队失败退还 x1",
-    }).catch((refundErr) => {
-      console.error(
-        `[workspace-agent] 示例图入队失败且退款失败（需人工对账）:`,
-        refundErr instanceof Error ? refundErr.message : refundErr,
-      )
-    })
-    await Promise.all([
-      db
-        .update(generationTasks)
-        .set({ status: "failed", errorMessage: "任务入队失败，积分已退还", completedAt: new Date() })
-        .where(eq(generationTasks.id, ids.generationTaskId)),
-      db
-        .update(workspaceAgentPreviews)
-        .set({ status: "failed", errorMessage: "任务入队失败，积分已退还", updatedAt: new Date() })
-        .where(eq(workspaceAgentPreviews.id, ids.previewId)),
-      db
-        .update(workspaceAgentWorkflows)
-        .set({
-          imageCostCredits: sql`greatest(0, ${workspaceAgentWorkflows.imageCostCredits} - ${cost})`,
-          updatedAt: new Date(),
-        })
-        .where(eq(workspaceAgentWorkflows.id, workflow.id)),
-      db
-        .update(workspaceAgentUsage)
-        .set({ status: "failure", errorMessage: `任务入队失败：${reason.slice(0, 400)}` })
-        .where(
-          and(
-            eq(workspaceAgentUsage.generationTaskId, ids.generationTaskId),
-            eq(workspaceAgentUsage.kind, "image"),
-          ),
-        ),
-    ])
-    return { ok: false, error: "示例图任务入队失败，积分已退还" }
-  }
+  await publishImages([ids.generationTaskId])
 
   return { ok: true, ...ids }
 }

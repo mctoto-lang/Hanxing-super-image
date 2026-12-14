@@ -76,6 +76,7 @@ export type InventoryOverviewQueryInput = z.infer<typeof inventoryOverviewQueryS
 
 /** 货号搜索（Command 选择器） */
 export const inventoryProductSearchSchema = z.object({
+  activeProductionOnly: z.boolean().optional(),
   q: z.string().trim().max(64).default(""),
   limit: z.number().int().min(1).max(50).default(20),
 })

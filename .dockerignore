@@ -25,3 +25,15 @@ debug.log
 .pnpm-store
 # 注意：不能排除 drizzle/meta——migrate 服务按 journal+snapshot 应用迁移，
 # 缺 snapshot 会让 drizzle-kit 状态分叉（builder 内也严禁再 db:generate）
+
+.claude
+.codex
+artifacts
+.env.test
+# 本地一次性探针含业务样本，不进入镜像
+scripts/temu-capability-probe*.ts
+scripts/temu-publish-probe*.ts
+scripts/temu-purchase-probe.ts
+scripts/temu-qc-probe.ts
+.superpowers
+.github

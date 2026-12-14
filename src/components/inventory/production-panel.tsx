@@ -1,5 +1,6 @@
 "use client"
 
+import { ReceiptInbox } from "./production/receipt-inbox"
 import { TruncateTooltip } from "@/components/ui/truncate-tooltip"
 import * as React from "react"
 import { DashRing } from "@/components/ui/dash-ring"
@@ -73,7 +74,7 @@ const STATUS_OPTIONS = Object.entries(PRODUCTION_STATUS_LABELS).map(([value, lab
   label,
 }))
 
-export function ProductionPanel() {
+export function ProductionPanel({ showReviews, openReviews }: { showReviews?: boolean; openReviews?: boolean }) {
   // ---- 列表与统计 ----
   const [group, setGroup] = React.useState<"open" | "archive">("open")
   const [rows, setRows] = React.useState<ProductionOrderRow[]>([])
@@ -514,6 +515,7 @@ export function ProductionPanel() {
                 </button>
               ))}
             </div>
+            {showReviews && <ReceiptInbox onPosted={load} initiallyOpen={openReviews} />}
             <Button variant="outline" size="sm" className="h-8" onClick={() => setFactoryOpen(true)}>
               <Building2 className="size-3.5" /> 工厂档案
             </Button>

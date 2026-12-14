@@ -3,17 +3,19 @@ import type { OpenAction } from "./catalog"
 export const directoryModules = [
   { id: "all", label: "全部模块" },
   { id: "stock", label: "主仓库存" },
+  { id: "production", label: "生产管理" },
   { id: "generation", label: "图片与视频生成" },
   { id: "temu", label: "TEMU" },
   { id: "access", label: "授权与回执" },
 ] as const
 
+import type { BusinessTool } from "./mcp-business"
 import type { GenerationTool } from "./generation-catalog"
 
 type DirectoryModule = typeof directoryModules[number]["id"]
 
 export type DirectoryEntry = {
-  name: OpenAction | GenerationTool
+  name: OpenAction | GenerationTool | BusinessTool
   title: string
   group: string
   method: "GET" | "POST" | "MCP"
@@ -41,7 +43,9 @@ export function directoryHref(base: string, filters: DirectoryFilters, tool?: st
 export function searchDirectory(entries: DirectoryEntry[], { q, module: category }: DirectoryFilters) {
   const terms = q.trim().toLowerCase().split(/\s+/).filter(Boolean)
   return entries.filter(entry => {
-    const group = entry.method === "MCP" ? "generation" : entry.group.startsWith("TEMU") ? "temu" : entry.group === "主仓库存" ? "stock" : "access"
+    const group = entry.name.startsWith("generation_") ? "generation"
+      : entry.group === "生产管理" || entry.name.includes("_production_") ? "production"
+      : entry.group.startsWith("TEMU") ? "temu" : entry.group === "主仓库存" ? "stock" : "access"
     if (category !== "all" && category !== group) return false
     const text = [entry.title, entry.name, entry.path, entry.group, entry.method, entry.description].join(" ").toLowerCase()
     return terms.every(term => text.includes(term))

@@ -88,7 +88,7 @@ export function HistoryPanel({
   filterActive,
 }: {
   batches: ProductBatchRow[]
-  onRetry: (taskId: string) => void
+  onRetry: (taskId: string, version: number) => void
   retryingId?: string | null
   loading?: boolean
   /** 顶栏筛选（类型/日期范围）是否生效中，用于区分空态文案 */

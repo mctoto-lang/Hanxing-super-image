@@ -46,6 +46,7 @@ export function DeleteOrderDialog({
             {hasRecords
               ? `该单已有直发 ${order!.directQty} 件、入库 ${order!.shippedQty} 件，删除将自动生成反向冲正流水（冲正后库存可能为负，需盘点修正）。`
               : "该单无任何直发/入库记录，将直接删除。"}
+            本单待确认的收货申请将自动失效，已处理记录保留。
           </DialogDescription>
         </DialogHeader>
         <div className="grid gap-1.5">

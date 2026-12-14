@@ -14,6 +14,7 @@ import {
 import { toast } from "sonner"
 import { endOfDay, startOfDay } from "date-fns"
 import type { DateRange } from "react-day-picker"
+import { usePolling } from "@/hooks/use-polling"
 import { Button } from "@/components/ui/button"
 import { MorphingInfinity } from "@/components/ui/morphing-infinity"
 import {
@@ -96,6 +97,7 @@ export function WeartryClient({
     Awaited<ReturnType<typeof getWeartryBatchStatusAction>>
   >([])
   const [retryingId, setRetryingId] = useState<string | null>(null)
+  const [retryRound, setRetryRound] = useState(0)
 
   // ── 历史 ──
   const [batches, setBatches] = useState<Awaited<ReturnType<typeof listWeartryBatchesAction>>>([])
@@ -158,7 +160,12 @@ export function WeartryClient({
     }
   }
 
-  // ── 批次轮询（5s；页面隐藏暂停；全部终态停止）──
+  usePolling(tab === "history" && batches.some(b => b.status === "processing"), 5000, async () => {
+    try { setBatches(await listWeartryBatchesAction()) }
+    catch { /* 保留当前列表，下一轮重试 */ }
+  })
+
+  // 终态时已停止的轮询，在当前批次补图后重新启动。
   useEffect(() => {
     if (!activeBatchTag) return
     let stop = false
@@ -187,28 +194,29 @@ export function WeartryClient({
         return false
       }
     }
-    const timer = setInterval(async () => {
-      const done = await tick()
-      if (done) clearInterval(timer)
-    }, 5000)
-    void tick()
+    let timer: ReturnType<typeof setTimeout>
+    const poll = async () => {
+      if (!await tick() && !stop) timer = setTimeout(poll, 5000)
+    }
+    void poll()
     return () => {
       stop = true
-      clearInterval(timer)
+      clearTimeout(timer)
     }
-  }, [activeBatchTag, router])
+  }, [activeBatchTag, router, retryRound])
 
-  const retryTask = async (taskId: string) => {
+  const retryTask = async (taskId: string, version: number) => {
     setRetryingId(taskId)
     try {
-      const res = await retryWeartryTaskAction(taskId)
+      const res = await retryWeartryTaskAction(taskId, version)
       if (!res.ok) {
         toast.error(res.error ?? "重试失败")
         return
       }
       toast.success("已重新入队")
-      if (activeBatchTag) {
-        setBatchTasks(await getWeartryBatchStatusAction(activeBatchTag))
+      if (batchTasks.some(task => task.id === taskId)) setRetryRound(round => round + 1)
+      if (tab === "history") {
+        await refreshHistory().catch(() => toast.warning("任务已提交，请刷新历史查看结果"))
       }
     } finally {
       setRetryingId(null)
@@ -298,7 +306,7 @@ export function WeartryClient({
         <div className="min-h-0 flex-1 overflow-y-auto scrollbar-hide">
           <WeartryHistoryPanel
             batches={filteredBatches}
-            onRetry={(id) => void retryTask(id)}
+            onRetry={(id, version) => void retryTask(id, version)}
             retryingId={retryingId}
             loading={historyLoading}
             filterActive={historyFilterActive}
@@ -327,7 +335,7 @@ export function WeartryClient({
             {activeBatchTag ? (
               <BatchView
                 tasks={batchTasks}
-                onRetry={(id) => void retryTask(id)}
+                onRetry={(id, version) => void retryTask(id, version)}
                 retryingId={retryingId}
               />
             ) : (

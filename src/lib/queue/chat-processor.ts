@@ -1,7 +1,7 @@
 import { and, eq, or, isNull, lte } from "drizzle-orm"
 import { db } from "@/db/client"
 import { chatTasks } from "@/db/schema"
-import { processChatTask } from "@/server/services/workspace-ai"
+import { processChatTask, recoverExpiredChatTasks } from "@/server/services/workspace-ai"
 import type { ProcessResult } from "@/lib/queue/processor"
 
 /**
@@ -22,7 +22,8 @@ import type { ProcessResult } from "@/lib/queue/processor"
 const BATCH_SIZE_PER_ENTERPRISE = 20
 
 /** 执行一轮对话队列消费。 */
-export async function processChatQueueOnce(): Promise<ProcessResult[]> {
+export async function processChatQueueOnce(running: () => boolean = () => true): Promise<ProcessResult[]> {
+  await recoverExpiredChatTasks()
   const now = new Date()
   // 「可处理」= nextRetryAt 为空 或 已到期（指数退避过滤）。
   // 用工厂函数每次生成新表达式，避免 Drizzle builder 在多次复用时被污染。
@@ -37,6 +38,7 @@ export async function processChatQueueOnce(): Promise<ProcessResult[]> {
   const results: ProcessResult[] = []
 
   for (const { enterpriseId } of enterpriseRows) {
+    if (!running()) break
     let processed = 0
     let failed = 0
 
@@ -54,6 +56,7 @@ export async function processChatQueueOnce(): Promise<ProcessResult[]> {
       .limit(BATCH_SIZE_PER_ENTERPRISE)
 
     for (const { id: chatTaskId } of queuedTasks) {
+      if (!running()) break
       try {
         await processChatTask({ chatTaskId, enterpriseId })
         processed++

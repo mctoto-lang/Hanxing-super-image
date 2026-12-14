@@ -7,9 +7,20 @@ import { enterprises, inventoryDirectShips, inventoryFactories, inventoryMovemen
   systemSettings, users, type ModuleName, temuApps, temuProducts, temuSalesOverviews, temuShipOrders, temuSkuMaps, temuStores } from "@/db/schema"
 import { POST as mcpPost } from "@/app/api/open/mcp/route"
 import { GET, POST } from "@/app/api/open/v1/[...path]/route"
-import { getInventoryAnalysisAction } from "@/server/actions/inventory-analysis"
-import { getInventoryOverviewAction } from "@/server/actions/inventory"
-import { getProductionOrderDetailAction, listProductionOrdersAction } from "@/server/actions/inventory-production"
+import { getReplenishmentAdviceAction, getInventoryAnalysisAction } from "@/server/actions/inventory-analysis"
+import { getInventoryOverviewAction, searchProductsAction } from "@/server/actions/inventory"
+import { permissionGroups, openOperations, receiptRequests } from "@/db/schema"
+import { listProductionReviews, decideProductionReview } from "@/server/actions/production-review"
+import { reviewProductionReceipt } from "@/server/services/open-platform/production-review"
+import { permissionSummary } from "@/server/services/open-platform/permission-summary"
+import { changeLogistics, previewLogistics } from "@/lib/open-platform/shipment-logistics"
+import { processOpenTemuQueueOnce } from "@/server/services/open-platform/temu-write-worker"
+import { temuLogisticsConfig } from "@/db/schema/temu"
+import { setOpenConnectionScopes, revokeOpenConnection, deleteOpenConnection, setReceiptApprovers, setOpenConnectionEnabled, updateOpenGrantMatrix, listOpenCalls } from "@/server/actions/open-platform"
+import { mcpTemuTools, mcpInventoryTools, adviceScope, receiptRequestScope } from "@/lib/open-platform/mcp-business"
+import { businessExamples } from "@/lib/open-platform/documentation"
+import { addDirectShipAction, createProductionOrderAction, updateProductionOrderAction, deleteProductionOrderAction,
+  receiveProductionAction, getProductionOrderDetailAction, listProductionOrdersAction } from "@/server/actions/inventory-production"
 import { productionReadScope } from "@/lib/open-platform/inventory-catalog"
 import { reconcileAction } from "@/lib/open-platform/shipment-reconciliation"
 import { reconcileShipmentStock } from "@/server/services/open-platform/shipment-reconciliation"
@@ -435,5 +446,554 @@ describe("库存与履约的开放平台验收", () => {
     expect(batches.items).toMatchObject([{orderId:order!.id, status:"factory_shipped", factoryName:"样品厂", remainQty:40,expectedDate:"2026-03-12"}])
     expect(available.recentMovements).toHaveLength(0)
     expect((await rest(key,"inventory/movements?productCode="+code)).data.total).toBe(0)
+  })
+})
+
+const requestName = "inventory_request_production_receipt"
+
+async function call(key: string, name: string, args: object = {}) {
+  const result = await mcp(key, name, args)
+  expect(result, JSON.stringify(result?.content)).toHaveProperty("structuredContent.data")
+  return result.structuredContent.data
+}
+
+async function ledger(productId: string) {
+  return db.select().from(inventoryMovements).where(eq(inventoryMovements.productId, productId))
+}
+
+describe("MCP 生产管理与站内确认", () => {
+  it("停产后网页和 MCP 均禁止新建，原单可编辑履约，恢复生产后可重新下单", async () => {
+    const productCode = "STOPPED-ORDER"
+    const productId = await stock(productCode, 3)
+    const other = await stock("OTHER-ORDER", 1)
+    const { key } = await connection(["inventory.production.create", "inventory.production.materials"])
+    const fields = { factoryId, quantity: 12, productionDate: "2026-12-01" }
+    const web = { ...fields, productId }
+    const create = "inventory_create_production_order"
+    const request = { ...fields, productCode, operationId: randomUUID() }
+    const old = await call(key, create, request)
+    const editable = await createProductionOrderAction({ ...fields, productId: other })
+    if (!editable.ok) throw Error(editable.error)
+    await db.update(inventoryProducts).set({ productionState: "stopped" }).where(eq(inventoryProducts.id, productId))
+    expect(await searchProductsAction({ q: productCode, activeProductionOnly: true })).toMatchObject({ ok: true, rows: [] })
+    expect(await searchProductsAction({ q: productCode })).toMatchObject({ rows: [{ id: productId }] })
+    expect(await createProductionOrderAction(web)).toMatchObject({ ok: false, error: expect.stringContaining("停产") })
+    expect((await updateProductionOrderAction(editable.order.id, web)).ok).toBe(false)
+    expect((await mcp(key, create, { ...request, operationId: randomUUID() })).content[0].text).toContain("停产")
+    expect(await call(key, create, request)).toEqual(old)
+    expect((await updateProductionOrderAction(old.orderId, { ...web, note: "原单继续生产" })).ok).toBe(true)
+    await call(key, "inventory_send_production_materials", { orderId: old.orderId, operationId: randomUUID() })
+    expect((await receiveProductionAction({ orderId: old.orderId, qty: 12 })).ok).toBe(true)
+    await db.update(inventoryProducts).set({ productionState: "active" }).where(eq(inventoryProducts.id, productId))
+    expect((await createProductionOrderAction(web)).ok).toBe(true)
+    expect((await call(key, create, { ...request, operationId: randomUUID() })).orderId).not.toBe(old.orderId)
+  })
+
+  it("首次接单、独立授权、刷新后并发确认、回执和 REST 隔离", { timeout: 20000 }, async () => {
+    const productId = await stock("00081", 20)
+    const { key, id } = await connection(["inventory.inbound", ...Object.values(mcpInventoryTools).map(t => t.permission)])
+    const [saved] = await db.select().from(openConnections).where(eq(openConnections.id, id))
+    const summary = await permissionSummary(saved!, enterpriseId, ["inventory","open_platform"])
+    const visible = (await mcp(key)).tools.map((t: { name: string }) => t.name)
+    expect(visible).toEqual(summary.visible)
+    expect(visible).not.toContain("inventory_get_replenishment_advice")
+    expect(visible).toContain(requestName)
+    const other = await connection([receiptRequestScope])
+    expect((await rest(other.key, "access")).data).toMatchObject({ permissions: [], warehouse: null, stores: [] })
+    expect((await rest(key, "access")).data.permissions).not.toContain(receiptRequestScope)
+    expect((await mcp(other.key, "inventory_inbound")).isError).toBe(true)
+    expect((await mcp(writer, requestName)).isError).toBe(true)
+    const [disabled] = await db.insert(inventoryFactories).values({ enterpriseId, name: "停用厂", code: "X", enabled: false }).returning()
+    const [outside] = await db.select().from(inventoryFactories).where(eq(inventoryFactories.enterpriseId, tenants[1]!))
+    expect((await call(key, "inventory_list_factories")).items).toEqual([{ code: "F1", factoryId, name: "样品厂" }])
+    const create = { operationId: randomUUID(), productCode: "00081", factoryId, productionDate: "2026-12-01", quantity: 100 }
+    for (const change of [{ factoryId: disabled!.id }, { factoryId: outside!.id }, { quantity: 0 }, { quantity: 1.1 }, { productCode: "81" }]) {
+      expect((await mcp(key, "inventory_create_production_order", { ...create, ...change, operationId: randomUUID() })).isError).toBe(true)
+    }
+    const created = await call(key, "inventory_create_production_order", create)
+    expect(created.status).toBe("materials_pending")
+    expect(await call(key, "inventory_create_production_order", create)).toEqual(created)
+    const orderId = created.orderId
+    const ship = { operationId: randomUUID(), orderId, shipDate: "2026-12-05", boxQty: 4 }
+    expect((await mcp(key, "inventory_register_factory_shipment", ship)).isError).toBe(true)
+    expect(await call(key, "inventory_send_production_materials", { orderId, operationId: randomUUID(), auxManual: true })).toMatchObject({ status: "producing" })
+    expect(await call(key, "inventory_register_factory_shipment", { ...ship, operationId: randomUUID() })).toMatchObject({ status: "factory_shipped", boxQty: 4 })
+    const request = { orderId, operationId: randomUUID(), qty: 40, reason: "首批到货" }
+    expect((await mcp(key, requestName, { ...request, operationId: randomUUID() })).content[0].text).toContain("no_approver")
+    expect(await setReceiptApprovers(id, [{ kind: "member", subjectId: session.id }])).toMatchObject({ ok: true })
+    const pending = await call(key, requestName, request)
+    const { applicationId } = pending
+    expect(pending.phase).toBe("awaiting_site_review")
+    expect(await call(key, requestName, request)).toEqual(pending)
+    expect((await mcp(key, requestName, { ...request, qty: 41 })).content[0].text).toContain("operation_conflict")
+    expect(await ledger(productId)).toHaveLength(0)
+    const lookup = { operationId: request.operationId }
+    expect(await call(key, "operations_get_receipt", lookup)).toMatchObject({ state: "pending", receipt: pending })
+    expect((await mcp(other.key, "operations_get_receipt", lookup)).isError).toBe(true)
+    expect((await rest(key, "operations/receipt?operationId=" + request.operationId)).status).toBe(404)
+    const review = await decideProductionReview({ applicationId, decision: "inspect" })
+    if (review.kind !== "review") throw Error(JSON.stringify(review))
+    expect(review.snapshot).toMatchObject({ stock: 20, remaining: 100 })
+    expect(await receiveProductionAction({ orderId, qty: 30 })).toEqual({ ok: true })
+    const refresh = await decideProductionReview({ applicationId, decision: "accept", expected: review.snapshot })
+    if (refresh.kind !== "review") throw Error(JSON.stringify(refresh))
+    expect(refresh).toMatchObject({ refreshed: true, blocked: null, snapshot: { stock: 50, remaining: 70 } })
+    const decision = { applicationId, decision: "accept" as const, expected: refresh.snapshot }
+    await expect(db.transaction(async tx => {
+      expect((await reviewProductionReceipt(tx, enterpriseId, session.id, decision)).kind).toBe("received")
+      throw Error("模拟写入失败")
+    })).rejects.toThrow("模拟写入失败")
+    expect(await ledger(productId)).toHaveLength(1)
+    expect((await call(key, "operations_get_receipt", lookup)).state).toBe("pending")
+    const [member] = await db.insert(users).values({ enterpriseId, username: randomUUID(), passwordHash: "test" }).returning()
+    try {
+      expect(await setReceiptApprovers(id, [session.id, member!.id].map(subjectId => ({ kind: "member", subjectId })))).toMatchObject({ ok: true })
+      const results = await Promise.allSettled([session.id, member!.id].map(who =>
+        db.transaction(tx => reviewProductionReceipt(tx, enterpriseId, who, decision))))
+      expect(results.filter(r => r.status === "fulfilled")).toHaveLength(1)
+      expect((await decideProductionReview(decision)).kind).toBe("error")
+    } finally { await db.delete(users).where(eq(users.id, member!.id)) }
+    const movements = await ledger(productId)
+    expect(movements).toHaveLength(2)
+    const posted = movements.find(m => m.qtyChange === 40)!
+    expect(posted).toMatchObject({ qtyBefore: 50, qtyAfter: 90, type: "production_in" })
+    expect((await db.select().from(inventoryProductionOrders).where(eq(inventoryProductionOrders.id, orderId)))[0]).toMatchObject({ shippedQty: 70, createdBy: null })
+    const done = await call(key, "operations_get_receipt", lookup)
+    expect(done).toMatchObject({ state: "succeeded", receipt: { applicationId, phase: "received", movementId: posted.id } })
+    expect(done.receipt).not.toHaveProperty("stock")
+    expect(await call(key, requestName, request)).toEqual(done.receipt)
+    const logs = (await listOpenCalls(lookup)).rows
+    expect(logs.find(l => l.transport === "rest")?.operationReceipt).toBeNull()
+    expect(logs.find(l => l.action === requestName)?.operationReceipt).toMatchObject({ phase: "received" })
+  })
+
+  it("手工入库与确认共用同一待收量，直发占用余量，删单冲正后保留审批记录", async () => {
+    const productId = await stock("RACE-IN", 20)
+    const [order] = await db.insert(inventoryProductionOrders).values({ enterpriseId, productId, factoryId, quantity: 100,
+      productionDate: "2026-12-01", status: "producing" }).returning()
+    const { id, key } = await connection([receiptRequestScope])
+    const orderId = order!.id
+    expect((await setReceiptApprovers(id, [{ kind: "member", subjectId: session.id }])).ok).toBe(true)
+    const request = () => call(key, requestName, { orderId, operationId: randomUUID(), qty: 40, reason: "分批到货" })
+    const first = await request()
+    const second = await request()
+    expect(first.applicationId).not.toBe(second.applicationId)
+    expect((await addDirectShipAction({ orderId, shipDate: "2026-12-02", destType: "temu", qty: 20 })).ok).toBe(true)
+    const inspect = async (applicationId: string) => {
+      const review = await decideProductionReview({ applicationId, decision: "inspect" })
+      if (review.kind !== "review") throw Error("没有可核对的申请")
+      return { applicationId, expected: review.snapshot, decision: "accept" }
+    }
+    const a = await inspect(first.applicationId)
+    expect(a.expected.remaining).toBe(80)
+    expect((await decideProductionReview(a)).kind).toBe("received")
+    const b = await inspect(second.applicationId)
+    expect(b.expected.remaining).toBe(40)
+    const [manual, approval] = await Promise.all([receiveProductionAction({ orderId, qty: 40 }), decideProductionReview(b)])
+    expect(Number(manual.ok) + Number(approval.kind === "received")).toBe(1)
+    expect((await db.select().from(inventoryProductionOrders).where(eq(inventoryProductionOrders.id, orderId)))[0])
+      .toMatchObject({ status: "received", directQty: 20, shippedQty: 80 })
+    expect((await ledger(productId)).filter(m => m.type === "production_in")).toHaveLength(2)
+    expect(await deleteProductionOrderAction({ orderId, reason: "冲正测试" })).toMatchObject({ ok: true, reversed: 2 })
+    const [balance] = await db.select().from(inventoryStocks).where(eq(inventoryStocks.productId, productId))
+    expect(balance?.qty).toBe(20)
+    expect((await db.select().from(receiptRequests).where(eq(receiptRequests.id, first.applicationId)))[0])
+      .toMatchObject({ status: "received", reviewedBy: session.id })
+    expect((await decideProductionReview(b)).kind).toBe("error")
+    expect(await call(key, "operations_get_receipt", { operationId: second.operationId })).toMatchObject({
+      receipt: { phase: manual.ok ? "invalidated" : "received" },
+    })
+  })
+
+  it("删单与审批并发时冲正已入库数量，同单其余连接的待办失效，重放仍返回历史回执", async () => {
+    const productId = await stock("DELETE-RACE", 20)
+    const [order] = await db.insert(inventoryProductionOrders).values({ enterpriseId, productId, factoryId, quantity: 100,
+      productionDate: "2026-12-01", status: "producing" }).returning()
+    const orderId = order!.id
+    const a = await connection([receiptRequestScope]), b = await connection([receiptRequestScope])
+    for (const c of [a,b]) await setReceiptApprovers(c.id, [{ kind: "member", subjectId: session.id }])
+    const request = { orderId, operationId: randomUUID(), qty: 10, reason: "核对待收" }
+    const { applicationId } = await call(a.key, requestName, request)
+    const waiting = await call(b.key, requestName, request)
+    const inspected = await decideProductionReview({ applicationId, decision: "inspect" })
+    if (inspected.kind !== "review") throw Error("未取得待办")
+    const [removed, decision] = await Promise.all([
+      deleteProductionOrderAction({ orderId, reason: "错单" }),
+      decideProductionReview({ applicationId, decision: "accept", expected: inspected.snapshot }),
+    ])
+    expect(removed).toMatchObject({ ok: true, reversed: decision.kind === "received" ? 1 : 0 })
+    expect(await call(a.key, requestName, request)).toMatchObject({ phase: decision.kind === "received" ? "received" : "invalidated" })
+    expect(await call(b.key, requestName, request)).toMatchObject({ applicationId: waiting.applicationId, phase: "invalidated" })
+    expect(await call(b.key, "operations_get_receipt", { operationId: request.operationId })).toMatchObject({
+      state: "rejected", receipt: { phase: "invalidated" }, error: { code: "receipt_invalidated", message: "生产单已删除" },
+    })
+    expect((await listProductionReviews()).items.some(r => r.orderId === orderId)).toBe(false)
+    expect((await db.select().from(inventoryStocks).where(eq(inventoryStocks.productId, productId)))[0]?.qty).toBe(20)
+  })
+
+  it("旧表单保留新增授权，撤销或删除连接使未完成申请失效", async () => {
+    const productId = await stock("REVOKE-IN", 5)
+    const [order] = await db.insert(inventoryProductionOrders).values({ enterpriseId, productId, factoryId, quantity: 10,
+      productionDate: "2026-12-01", status: "producing" }).returning()
+    for (const disable of [revokeOpenConnection, deleteOpenConnection]) {
+      const { id, key } = await connection([receiptRequestScope], [{ storeId: storeA, action: "temu_list_stockable_products" }])
+      expect((await setOpenConnectionScopes(id, [], [])).ok).toBe(true)
+      expect((await call(key, "access_get_scope")).stores[0].actions).toContain("temu_list_stockable_products")
+      expect((await setReceiptApprovers(id, [{ kind: "member", subjectId: session.id }])).ok).toBe(true)
+      const { applicationId } = await call(key, requestName, { orderId: order!.id, operationId: randomUUID(), qty: 5, reason: "待办" })
+      expect((await disable(id)).ok).toBe(true)
+      expect((await decideProductionReview({ applicationId, decision: "inspect" })).kind).toBe("error")
+      expect((await db.select().from(receiptRequests).where(eq(receiptRequests.id, applicationId)))[0]?.status).toBe("invalidated")
+    }
+    expect(await ledger(productId)).toHaveLength(0)
+  })
+
+  it("权限组与指定成员按连接实时生效，停用暂停，待收不足阻止过账，撤权后重授不恢复", async () => {
+    const productId = await stock("GROUP-IN", 20)
+    const [order] = await db.insert(inventoryProductionOrders).values({ enterpriseId, productId, factoryId, quantity: 100,
+      productionDate: "2026-12-01", status: "producing" }).returning()
+    const [group] = await db.insert(permissionGroups).values({ enterpriseId, name: "仓储", allowedPages: ["inventory"] }).returning()
+    const [staff] = await db.insert(users).values({ enterpriseId, groupId: group!.id, username: randomUUID(), passwordHash: "test" }).returning()
+    const admin = session.id
+    const a = await connection([receiptRequestScope]), b = await connection([receiptRequestScope])
+    const input = { orderId: order!.id, operationId: randomUUID(), qty: 40, reason: "分批入库" }
+    try {
+      expect((await setReceiptApprovers(a.id, [{ kind: "group", subjectId: group!.id }])).ok).toBe(true)
+      expect((await setReceiptApprovers(b.id, [{ kind: "member", subjectId: admin }])).ok).toBe(true)
+      const { applicationId } = await call(a.key, requestName, input)
+      const second = await call(b.key, requestName, input)
+      const inspect = { applicationId, decision: "inspect" }
+      expect((await decideProductionReview(inspect)).kind).toBe("error")
+      const pending = async () => (await listProductionReviews()).items.filter(r => r.orderId === order!.id).map(r => r.id)
+      expect(await pending()).toEqual([second.applicationId])
+      // 同一时间创建的 31 条待办按 UUID 稳定翻页，连接 A 的待办对当前账号不可见。
+      const [base] = await db.select().from(receiptRequests).where(eq(receiptRequests.id, second.applicationId))
+      const [op] = await db.select().from(openOperations).where(and(eq(openOperations.connectionId, b.id),
+        eq(openOperations.operationId, input.operationId)))
+      const ids = Array.from({ length: 30 }, () => randomUUID())
+      await db.insert(openOperations).values(ids.map(operationId => ({ ...op!, id: randomUUID(), operationId })))
+      await db.insert(receiptRequests).values(ids.map(operationId => ({ ...base!, id: randomUUID(), operationId })))
+      const firstPage = await listProductionReviews()
+      expect(firstPage.total).toBe(31)
+      expect(firstPage.items).toHaveLength(30)
+      const lastPage = await listProductionReviews(firstPage.next!)
+      expect(lastPage.items).toHaveLength(1)
+      expect(lastPage.next).toBeNull()
+      expect(new Set([...firstPage.items, ...lastPage.items].map(row => row.id)).size).toBe(31)
+      await db.delete(openOperations).where(and(eq(openOperations.connectionId, b.id), inArray(openOperations.operationId, ids)))
+      expect((await setOpenConnectionEnabled(a.id, false)).ok).toBe(true)
+      session.id = staff!.id
+      expect(await pending()).toEqual([])
+      expect((await decideProductionReview(inspect)).kind).toBe("error")
+      session.id = admin
+      expect((await setOpenConnectionEnabled(a.id, true)).ok).toBe(true)
+      session.id = staff!.id
+      expect(await pending()).toEqual([applicationId])
+      expect((await decideProductionReview({ ...inspect, applicationId: second.applicationId })).kind).toBe("error")
+      await db.update(users).set({ groupId: null }).where(eq(users.id, staff!.id))
+      expect((await decideProductionReview(inspect)).kind).toBe("error")
+      await db.update(users).set({ groupId: group!.id }).where(eq(users.id, staff!.id))
+      await db.update(permissionGroups).set({ allowedPages: ["settings"] }).where(eq(permissionGroups.id, group!.id))
+      expect((await decideProductionReview(inspect)).kind).toBe("error")
+      await db.update(permissionGroups).set({ allowedPages: ["inventory"] }).where(eq(permissionGroups.id, group!.id))
+      expect(await receiveProductionAction({ orderId: order!.id, qty: 80 })).toMatchObject({ ok: true })
+      expect(await decideProductionReview({ ...inspect, decision: "accept" })).toMatchObject({ kind: "review", blocked: expect.stringContaining("不足") })
+      expect(await decideProductionReview({ ...inspect, decision: "refuse", reason: "余量不足" })).toEqual({ kind: "refused" })
+      expect(await call(a.key, requestName, input)).toMatchObject({ phase: "refused" })
+      session.id = admin
+      const edit = (granted: boolean) => updateOpenGrantMatrix([{ connectionId: b.id, kind: "stock", scope: receiptRequestScope, granted }])
+      expect(await edit(false)).toMatchObject({ ok: true })
+      expect((await mcp(b.key, requestName, input)).isError).toBe(true)
+      expect(await edit(true)).toMatchObject({ ok: true })
+      expect(await call(b.key, requestName, input)).toMatchObject({ phase: "invalidated" })
+      expect((await db.select().from(receiptRequests).where(eq(receiptRequests.id, second.applicationId)))[0]?.status).toBe("invalidated")
+      expect(await ledger(productId)).toHaveLength(1)
+    } finally {
+      session.id = admin
+      await db.delete(users).where(eq(users.id, staff!.id))
+    }
+  })
+})
+
+describe("MCP 履约工具", () => {
+  it("库存与补货权限缺一不可，企业多店加权日销、起订装箱和上限与站内一致", async () => {
+    const productCode = "000ADVICE"
+    const productId = await stock(productCode, 20)
+    await db.update(inventoryProducts).set({ leadTimeDays: 5, moq: 80, cartonQty: 24, stockUpper: 140 }).where(eq(inventoryProducts.id, productId))
+    await db.insert(inventoryProductionOrders).values({ enterpriseId, productId, factoryId, quantity: 10, productionDate: "2026-12-01" })
+    const today = toBjDay(new Date())
+    await db.insert(temuSalesOverviews).values([storeA, storeB].map(storeId => ({ storeId, productSn: productCode, skcId: "12391",
+      todaySalesVolume: 5, warehouseAvailableStock: 12, waitDeliveryStock: 2, capturedDay: today, capturedAt: new Date(), contentHash: randomUUID() })))
+    const name = "inventory_get_replenishment_advice"
+    for (const key of [reader, (await connection([adviceScope])).key]) {
+      expect((await mcp(key, name)).isError).toBe(true)
+    }
+    const { key } = await connection(["inventory.read", adviceScope], [{ storeId: storeA, action: "temu_list_products" }])
+    expect((await mcp(key, name, { bufferDays: 61 })).isError).toBe(true)
+    expect((await mcp(key, name, { storeId: storeA })).isError).toBe(true)
+    const web = await getReplenishmentAdviceAction()
+    const result = await call(key, name, { productCode })
+    expect(result).toMatchObject({ bufferDays: 7, items: [{ productCode, dailySales: 10, totalQty: 20, producingQty: 10,
+      temuStock: 20, targetQty: 120, suggestQty: 90 }] })
+    expect(web.ok && web.rows.find(r => r.productCode === productCode)).toMatchObject(result.items[0])
+    expect(JSON.stringify(result)).not.toContain(storeB)
+    await db.update(inventoryProducts).set({ productionState: "stopped" }).where(eq(inventoryProducts.id, productId))
+    expect((await call(key, name, { productCode })).items).toEqual([])
+  })
+
+  it("按指定店铺读取 200 条以外的申报快照，实时发货预检不创建操作和流水", { timeout: 30000 }, async () => {
+    const actions = Object.keys(mcpTemuTools) as (keyof typeof mcpTemuTools)[]
+    const { key, id } = await connection([], actions.map(action => ({ storeId: storeA, action })))
+    const scoped = await call(key, "access_get_scope")
+    expect(scoped.stores).toHaveLength(1)
+    expect(scoped.stores[0].actions.sort()).toEqual(actions.sort())
+    expect((await rest(key, "access")).data).toMatchObject({ stores: [], permissions: [], warehouse: null })
+    const requests: { type: string; access_token: string }[] = []
+    let ceiling: number | null = 6
+    let removed = false, fail = false, capped = false
+    const subPurchaseOrderSn = businessExamples.temu_precheck_ship_order.input.order.subPurchaseOrderSn
+    const methods = ["bg.shiporder.staging.get", "bg.shiporder.receiveaddressv2.get", "bg.mall.address.get"]
+    vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
+      const body = JSON.parse(String(init.body))
+      requests.push(body)
+      if (fail && body.type === methods[0]) return Response.json({ success: false, errorCode: 4000000, errorMsg: "测试读取失败" })
+      const result = body.type === methods[0] ? { list: capped ? Array.from({ length: 50 }, (_, i) => ({
+        subPurchaseOrderBasicVO: { subPurchaseOrderSn: "S" + body.pageNo + "-" + i },
+      })) : removed ? [] : [{
+        subPurchaseOrderBasicVO: { subPurchaseOrderSn, skcExtCode: "PRECHECK", receiveAddressInfo: { detailAddress: "禁止外显" } },
+        orderDetailVOList: [{ productSkuId: 100101, skuDeliveryQuantityMaxLimit: ceiling, productSkuPurchaseQuantity: 6 }],
+      }] } : body.type === methods[1] ? { subPurchaseReceiveAddressGroups: [201, 202].map(subWarehouseId => ({
+        subWarehouseId, subWarehouseName: "测试仓", subPurchaseOrderSnList: [subPurchaseOrderSn],
+        receiveAddressInfo: { phone: "禁止外显", receiverName: "禁止外显" },
+      })) } : [{ id: 101, addressDetail: "禁止外显", isDefault: true }]
+      return Response.json({ success: true, result })
+    })
+    const sn = { storeId: storeA, subPurchaseOrderSn }
+    const check = { ...businessExamples.temu_precheck_ship_order.input, storeId: storeA }
+    for (const action of actions) {
+      expect((await mcp(key, action, { ...businessExamples[action].input, storeId: storeB })).isError).toBe(true)
+    }
+    await db.insert(temuProducts).values(Array.from({ length: 201 }, (_, i) => ({ storeId: storeA, productId: String(91000 + i),
+      productSkcId: String(91000 + i), productSn: "PRECHECK" + i, skcStatus: 1 })))
+    // 下架标记和在售状态冲突时，不能把该链接作为可申报商品返回。
+    await db.insert(temuProducts).values({ storeId: storeA, productId: "91201", productSkcId: "91201",
+      productSn: "PRECHECK201", skcStatus: 11, removeStatus: 1 })
+    await db.insert(temuSalesOverviews).values({ storeId: storeA, productSn: "PRECHECK200", skcId: "91200",
+      priceDetail: [{ canPurchase: true, productSkuId: 100101 }], capturedDay: toBjDay(new Date()), capturedAt: new Date(), contentHash: randomUUID() })
+    const list = (params: object) => call(key, "temu_list_stockable_products", { storeId: storeA, search: "PRECHECK", limit: 100, ...params })
+    expect((await list({})).items[0]).toMatchObject({ skus: [], capturedAt: null })
+    expect(await list({ page: 3 })).toMatchObject({ nextPage: null, items: [{ productCode: "PRECHECK200" }] })
+    expect(await list({ onlyCanPurchase: true })).toMatchObject({ items: [{ skus: [{ skuId: "100101", canPurchase: true }] }] })
+    expect(requests).toHaveLength(0)
+    const staging = await call(key, "temu_list_ship_staging", sn)
+    expect(staging).toMatchObject({ complete: true, items: [{ subPurchaseOrderSn, skus: [{ skuDeliveryQuantityMaxLimit: 6 }] }] })
+    const warehouses = await call(key, "temu_list_receiving_warehouses", sn)
+    expect(warehouses.items).toHaveLength(2)
+    const precheck = (overrides: object = {}) => call(key, "temu_precheck_ship_order", { ...check, ...overrides })
+    expect(await precheck()).toMatchObject({ status: "passed", issues: [] })
+    expect(await precheck({ subWarehouseId: undefined })).toMatchObject({ status: "blocked", issues: [{ field: "subWarehouseId" }] })
+    expect((await precheck({ subWarehouseId: 555 })).status).toBe("blocked")
+    expect((await precheck({ deliveryAddressId: 555 })).status).toBe("blocked")
+    expect((await precheck({ order: { ...check.order, packageInfos: [{ packageDetailSaveInfos: [{ productSkuId: 100101, skuNum: 5 }] }] } })).status).toBe("blocked")
+    ceiling = 5
+    expect((await precheck()).status).toBe("blocked")
+    ceiling = null
+    expect((await precheck()).status).toBe("unknown")
+    removed = true
+    expect((await precheck()).status).toBe("blocked")
+    capped = true
+    expect(await call(key, "temu_list_ship_staging", { storeId: storeA, limit: 100, page: 2 }))
+      .toMatchObject({ complete: false, nextPage: null })
+    capped = false
+    fail = true
+    expect((await precheck()).status).toBe("unknown")
+    expect(JSON.stringify([staging, warehouses])).not.toContain("禁止外显")
+    expect(requests.every(r => r.access_token === tokenA && methods.includes(r.type))).toBe(true)
+    expect(await db.select().from(openOperations).where(eq(openOperations.connectionId, id))).toHaveLength(0)
+  })
+
+  it("物流改约仅同店双授权有效，撤回任一项后工具发现、回执和队列同步收紧", async () => {
+    const { key, id } = await connection([], [
+      { storeId: storeA, action: changeLogistics }, { storeId: storeB, action: "temu_list_shipments" },
+    ])
+    const names = async () => (await mcp(key)).tools.map((t: { name: string }) => t.name)
+    expect(await names()).toEqual(["access_get_scope", "temu_list_shipments"])
+    const q = { storeId: storeA, expressDeliverySn: "TEST-TRACK" }
+    expect((await mcp(key, previewLogistics, q)).isError).toBe(true)
+    const grant = { connectionId: id, kind: "temu", storeId: storeA, action: "temu_list_shipments" }
+    expect(await updateOpenGrantMatrix([{ ...grant, granted: true }])).toEqual({ ok: true })
+    expect(await names()).toEqual(expect.arrayContaining([previewLogistics, changeLogistics, "operations_get_receipt"]))
+    expect((await rest(key, "access")).data.permissions).toEqual(["temu.shipments.read"])
+    expect((await mcp(key, previewLogistics, { ...q, storeId: storeB })).isError).toBe(true)
+    const operationId = randomUUID()
+    await db.insert(openOperations).values({ operationId, enterpriseId, connectionId: id, storeId: storeA, action: changeLogistics,
+      parameterHash: "fixture", state: "pending", payload: { operationId, storeId: storeA, previewId: randomUUID(), confirmed: true } })
+    expect((await mcp(key, "operations_get_receipt", { operationId })).structuredContent.data.state).toBe("pending")
+    await updateOpenGrantMatrix([{ ...grant, granted: false }])
+    expect(await names()).not.toContain(previewLogistics)
+    expect(await names()).not.toContain(changeLogistics)
+    expect((await mcp(key, "operations_get_receipt", { operationId })).isError).toBe(true)
+    const network = vi.fn()
+    vi.stubGlobal("fetch", network)
+    await processOpenTemuQueueOnce(enterpriseId)
+    const [record] = await db.select().from(openOperations).where(eq(openOperations.operationId, operationId))
+    expect(record).toMatchObject({ state: "rejected", error: { code: "store_permission_denied" } })
+    expect(network).not.toHaveBeenCalled()
+  })
+
+  it("跨页整批改约、偏好、估算、费用确认、镜像防重与超时回查，不重发或动库存", { timeout: 90000 }, async () => {
+    const grants = [storeA, storeB].flatMap(storeId => ([changeLogistics, "temu_list_shipments"] as const).map(action => ({ storeId, action })))
+    const { key, id } = await connection([], grants)
+    const mirror = await connection([], grants)
+    const productId = await stock("LOGISTICS-TEST", 18)
+    const company = (i: number) => ({ expressCompanyId: i, expressCompanyName: "快递 " + i })
+    await db.insert(temuLogisticsConfig).values({ enterpriseId, priority: [company(3)], blacklist: [company(4)] })
+    const date = toBjDay(new Date(Date.now() + 2 * 86400000))
+    const at = (h: number) => date + "T" + h + ":00:00+08:00"
+    const address = { receiverName: "不外显", phone: "00000000000", provinceName: "省", provinceCode: 1, cityName: "市",
+      cityCode: 2, districtName: "区", districtCode: 3, detailAddress: "禁止外显" }
+    const sns = Array.from({ length: 21 }, (_, i) => "FH-LOG-" + String(i).padStart(2, "0"))
+    for (const storeId of [storeA, storeB]) {
+      for (const sn of sns) await ship(storeId, sn, { skcExtCode: "LOGISTICS-TEST", deliveryAddressId: 12, subWarehouseId: 34,
+        expressDeliverySn: "TRACK", expressBatchSn: "BATCH", expressCompanyId: 1, deliveryMethod: 2, receiveAddressInfo: address })
+    }
+    let ambiguous = true, incomplete = false, rejected = false, timeout = false, changed = false, loseSlot = false
+    let batch = "BATCH"
+    let pickupMethod: number | undefined = 1
+    let fee: number | undefined = 7
+    const writes: Record<string, unknown>[] = []
+    const reads: string[][] = []
+    const options = () => [1, 2, 4, 3].map(id => ({ ...company(id), pickupMethod: 0, predictId: id * 10,
+      minSupplierChargeAmount: fee, maxSupplierChargeAmount: id === 3 ? undefined : 11,
+      channelScheduleTimeList: [{ bjDate: date, bjStartTime: "09:30:00", bjEndTime: id === 1 || loseSlot ? "17:30" : "19:30" }] }))
+    vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
+      const body = JSON.parse(String(init.body))
+      if (![tokenA, tokenB].includes(body.access_token)) throw Error("测试禁止其他店铺")
+      let result: unknown
+      switch (body.type) {
+        case "bg.shiporderv2.get": {
+          const ids: string[] = body.deliveryOrderSnList ?? sns
+          if (body.deliveryOrderSnList) reads.push(ids)
+          else if (body.expressDeliverySnList?.[0] !== "TRACK") throw Error("未按运单精确查询")
+          const list = ids.map(deliveryOrderSn => ({ deliveryOrderSn, status: rejected ? 2 : 1, deliveryMethod: 2, pickupMethod,
+            expressBatchSn: changed ? "BATCH-NEW" : ambiguous && deliveryOrderSn === sns[20] ? "BATCH-OTHER" : batch,
+            expressDeliverySn: changed ? "TRACK-NEW" : "TRACK", expressCompanyId: changed ? 3 : 1, expressCompany: changed ? "快递 3" : "快递 1",
+            expectPickUpGoodsTime: Date.parse(at(changed ? 18 : 16)), skcExtCode: "LOGISTICS-TEST", deliverPackageNum: 1, deliverSkcNum: 3,
+            receiveAddressInfo: address, deliveryAddressId: 12, subWarehouseId: 34 }))
+          result = { list: incomplete && body.pageNo === 2 ? [] : list.slice((body.pageNo - 1) * 20, body.pageNo * 20), total: list.length }
+          break
+        }
+        case "bg.shiporder.packing.match": case "bg.predict.volume.get": result = {}; break
+        case "bg.shiporderv3.logisticsmatch.get":
+          if (body.totalPackageNum !== 21 || body.predictTotalPackageWeight !== 1000 || body.predictVolume !== "0.01") throw Error("缺少整批比价字段")
+          result = { list: options() }
+          break
+        case "bg.shiporder.logistics.change":
+          writes.push(body)
+          if (timeout) throw new DOMException("模拟网络中断", "AbortError")
+          changed = true
+          result = { expressBatchSn: "BATCH-NEW" }
+          break
+        default: throw Error("本测试不得发起其他操作")
+      }
+      return Response.json({ success: true, result, requestId: "MOCK-LOGISTICS" })
+    })
+    const query = { storeId: storeA, expressDeliverySn: "TRACK", pickupAt: at(18) }
+    const preview = async (args: object = {}, token = key) => {
+      const response = await mcp(token, previewLogistics, { ...query, ...args })
+      expect(response.isError, response.content?.[0]?.text).not.toBe(true)
+      return response.structuredContent.data
+    }
+    const submit = (previewId: string, extra: object = {}) => ({ storeId: storeA, previewId, operationId: randomUUID(), confirmed: true, ...extra })
+    const receipt = async (operationId: string) => (await mcp(key, "operations_get_receipt", { operationId })).structuredContent.data
+    expect(await preview()).toMatchObject({ status: "choose_batch", previewId: null, batchCandidates: ["BATCH", "BATCH-OTHER"] })
+    ambiguous = false
+    incomplete = true
+    expect((await mcp(key, previewLogistics, query)).isError).toBe(true)
+    incomplete = false
+    rejected = true
+    expect((await mcp(key, previewLogistics, query)).isError).toBe(true)
+    rejected = false
+    expect((await mcp(key, previewLogistics, query)).isError).toBe(true)
+    pickupMethod = undefined
+    const choices = await preview()
+    expect(choices.status).toBe("choose_option")
+    expect(choices.options.map((o: { expressCompanyId: number }) => o.expressCompanyId)).toEqual([3, 2, 1])
+    expect(choices.batch.deliveryOrderSns).toEqual(sns)
+    expect(choices.batch).toMatchObject({ defaultWeight: true, defaultVolume: true, weightKg: 1, volumeM3: 0.01, packageCount: 21 })
+    expect(JSON.stringify(choices)).not.toContain("禁止外显")
+    const original = await preview({ pickupAt: at(17) })
+    expect(original.selected).toMatchObject({ expressCompanyId: 1, minFee: "7", maxFee: "11", feeIncomplete: false })
+    expect(original.expiresAt).toMatch(/\+08:00$/)
+    const expiresInQueue = submit(original.previewId)
+    expect((await mcp(key, changeLogistics, expiresInQueue)).structuredContent.data.state).toBe("pending")
+    await redis.del("hanxing:open:" + enterpriseId + ":" + id + ":logistics:" + original.previewId)
+    await processOpenTemuQueueOnce(enterpriseId)
+    expect(await receipt(expiresInQueue.operationId)).toMatchObject({ state: "rejected", error: { code: "preview_expired" } })
+    expect(writes).toHaveLength(0)
+    expect((await preview({ pickupAt: undefined, expressCompanyId: 2 })).selected.pickupAt).toBe(at(16))
+    const first = await preview({ expressCompanyId: 3 })
+    expect(first.selected).toMatchObject({ minFee: "7", maxFee: null, feeIncomplete: true })
+    expect((await mcp(key, changeLogistics, submit(first.previewId))).isError).toBe(true)
+    const accepted = { acceptIncompleteFee: true }
+    const p = submit(first.previewId, accepted)
+    expect((await mcp(mirror.key, changeLogistics, p)).isError).toBe(true)
+    expect((await mcp(key, changeLogistics, { ...p, storeId: storeB })).isError).toBe(true)
+    expect((await mcp(key, changeLogistics, p)).structuredContent.data.state).toBe("pending")
+    fee = undefined
+    await processOpenTemuQueueOnce(enterpriseId)
+    expect(await receipt(p.operationId)).toMatchObject({ state: "rejected", error: { code: "logistics_changed" } })
+    const second = await preview({ expressCompanyId: 3 })
+    expect(second.selected).toMatchObject({ minFee: null, maxFee: null, feeIncomplete: true })
+    const slot = submit(second.previewId, accepted)
+    await mcp(key, changeLogistics, slot)
+    loseSlot = true
+    await processOpenTemuQueueOnce(enterpriseId)
+    expect(await receipt(slot.operationId)).toMatchObject({ state: "rejected" })
+    expect(writes).toHaveLength(0)
+    loseSlot = false
+    const third = await preview({ expressCompanyId: 3 })
+    const other = await preview({ storeId: storeB, expressCompanyId: 3 }, mirror.key)
+    const op = submit(third.previewId, accepted)
+    const mirrorOp = submit(other.previewId, { ...accepted, storeId: storeB })
+    const results = await Promise.all([mcp(key, changeLogistics, op), mcp(key, changeLogistics, op)])
+    expect(results.every(r => r.structuredContent?.data.state === "pending")).toBe(true)
+    expect((await mcp(mirror.key, changeLogistics, mirrorOp)).isError).toBe(true)
+    expect((await mcp(key, changeLogistics, { ...op, previewId: first.previewId })).isError).toBe(true)
+    timeout = true
+    await processOpenTemuQueueOnce(enterpriseId)
+    expect(await receipt(op.operationId)).toMatchObject({ state: "uncertain" })
+    expect(writes).toHaveLength(1)
+    expect(writes[0]).toMatchObject({ expressBatchSn: "BATCH", deliveryAddressId: 12, deliverMethod: 2,
+      thirdPartyDeliveryInfo: { expressPackageNum: 21, predictId: 30, pickupMethod: 0, expressCompanyId: 3, expectPickUpGoodsTime: Date.parse(at(18)) } })
+    expect((await mcp(mirror.key, changeLogistics, mirrorOp)).isError).toBe(true)
+    changed = true
+    const done = await receipt(op.operationId)
+    expect(done).toMatchObject({ state: "succeeded", receipt: { expressBatchSn: "BATCH-NEW", previousBatchSn: "BATCH", followUpRequired: false } })
+    expect((await mcp(mirror.key, changeLogistics, mirrorOp)).isError).toBe(true)
+    expect(done.receipt.logisticsSnapshots).toHaveLength(21)
+    expect(done.receipt.logisticsSnapshots[0].expressDeliverySn).toBe("TRACK-NEW")
+    expect(reads.every(a => a.length <= 20)).toBe(true)
+    await redis.del("hanxing:open:" + enterpriseId + ":" + id + ":logistics:" + third.previewId)
+    expect((await mcp(key, changeLogistics, op)).structuredContent.data.state).toBe("succeeded")
+    expect((await mcp(key, changeLogistics, submit(third.previewId, accepted))).isError).toBe(true)
+    expect(writes).toHaveLength(1)
+
+    // A separate batch receives an immediate official acknowledgement and full read-back.
+    batch = "BATCH-NEXT"
+    changed = false
+    timeout = false
+    fee = 9
+    await db.update(temuShipOrders).set({ expressBatchSn: batch })
+      .where(and(eq(temuShipOrders.storeId, storeB), eq(temuShipOrders.expressBatchSn, "BATCH")))
+    const next = await preview({ storeId: storeB, expressCompanyId: 3 })
+    const normal = submit(next.previewId, { ...accepted, storeId: storeB })
+    expect((await mcp(key, changeLogistics, normal)).structuredContent.data.state).toBe("pending")
+    await processOpenTemuQueueOnce(enterpriseId)
+    expect(await receipt(normal.operationId)).toMatchObject({ state: "succeeded",
+      receipt: { phase: "accepted", previousBatchSn: batch, expressBatchSn: "BATCH-NEW", followUpRequired: false } })
+    expect(writes).toHaveLength(2)
+    expect((await db.select().from(inventoryStocks).where(eq(inventoryStocks.productId, productId)))[0]?.qty).toBe(18)
+    expect(await db.select().from(inventoryMovements).where(eq(inventoryMovements.productId, productId))).toHaveLength(0)
   })
 })

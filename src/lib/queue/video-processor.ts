@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { and, asc, eq, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm"
 import { db } from "@/db/client"
-import { enterprises, permissionGroups, videoModels, videoTasks } from "@/db/schema"
+import { providerRequests, enterprises, permissionGroups, videoModels, videoTasks } from "@/db/schema"
 import { decrypt } from "@/lib/crypto"
 import { deliveredTier, settledVideoPrice } from "@/lib/video/billing"
 import { videoWorkflowPrompt } from "@/lib/video/workflows"
@@ -56,7 +56,7 @@ async function claim(enterpriseId?: string) {
         ...(candidate.task.status === "queued" ? { status: "submitting" as const, startedAt: now } : {}),
       })
       .where(eq(videoTasks.id, candidate.task.id))
-    return { ...candidate, token }
+    return { ...candidate, task: { ...candidate.task, startedAt: candidate.task.startedAt ?? now }, token }
   })
 }
 
@@ -71,7 +71,7 @@ async function reschedule(
 ) {
   await db
     .update(videoTasks)
-    .set({ ...patch, leaseUntil: null, leaseToken: null, nextPollAt: new Date(Date.now() + delay) })
+    .set({ ...patch, leaseUntil: null, leaseToken: null, nextPollAt: new Date(Math.min(c.task.startedAt.getTime() + DEADLINE_MS, Date.now() + delay)) })
     .where(and(eq(videoTasks.id, c.task.id), eq(videoTasks.leaseToken, c.token)))
 }
 
@@ -79,6 +79,7 @@ async function closeClaim(
   c: Claim,
   result?: Awaited<ReturnType<typeof storeGeneratedVideo>>,
   error?: string,
+  review = false,
 ) {
   await db.transaction(async (tx) => {
     const [task] = await tx
@@ -87,9 +88,26 @@ async function closeClaim(
       .where(and(eq(videoTasks.id, c.task.id), eq(videoTasks.leaseToken, c.token)))
       .for("update")
     if (!task) return
+    if (result && task.startedAt && Date.now() >= task.startedAt.getTime() + DEADLINE_MS) {
+      result = undefined
+      review = true
+      error = "已超过交付等待时间，预扣积分已退回"
+    }
+    const [recorded] = await tx.update(providerRequests).set({
+      status: review ? "refunded_pending_review" : "settled",
+      refundedCredits: result ? 0 : task.estimatedCredits,
+    }).where(and(eq(providerRequests.kind, "video"), eq(providerRequests.taskId, task.id),
+      eq(providerRequests.status, "submitted"))).returning({ id: providerRequests.id })
+    if (!recorded && review) await tx.insert(providerRequests).values({
+      taskId: task.id, kind: "video", attempt: 0, modelId: task.modelId, enterpriseId: task.enterpriseId,
+      startedAt: task.startedAt ?? task.createdAt, submittedAt: task.submittedAt ?? task.startedAt ?? task.createdAt,
+      upstreamId: task.upstreamId, status: "refunded_pending_review", refundedCredits: task.estimatedCredits,
+    })
     if (!result) return finishVideoTask(tx, task, "failed", 0, { error: error || "视频任务未能交付" })
     const actualResolution = deliveredTier(task.requestedResolution, result.width, result.height)
     const amount = settledVideoPrice(task, actualResolution, result.durationSeconds)
+    if (recorded && amount < task.estimatedCredits) await tx.update(providerRequests)
+      .set({ refundedCredits: task.estimatedCredits - amount }).where(eq(providerRequests.id, recorded.id))
     await finishVideoTask(tx, task, "completed", amount, {
       actualResolution,
       actualSeconds: result.durationSeconds,
@@ -101,12 +119,18 @@ async function closeClaim(
 
 async function callProvider(c: Claim) {
   const task = c.task
-  if (Date.now() - (task.startedAt ?? new Date()).getTime() > DEADLINE_MS) {
-    await closeClaim(c, undefined, "已超过交付等待时间，预扣积分已退回")
+  const deadline = new Date(task.startedAt.getTime() + DEADLINE_MS)
+  const message = uncertainMessage + "预计退款时间（北京）" + deadline.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })
+  if (Date.now() - (task.startedAt ?? new Date()).getTime() >= DEADLINE_MS) {
+    await closeClaim(c, undefined, "已超过交付等待时间，预扣积分已退回", true)
     return
   }
   if (task.status === "submitting" || task.status === "uncertain") {
-    await reschedule(c, { status: "uncertain", error: uncertainMessage }, 60_000)
+    const [receipt] = await db.select({ id: providerRequests.upstreamId }).from(providerRequests)
+      .where(and(eq(providerRequests.kind, "video"), eq(providerRequests.taskId, task.id), eq(providerRequests.status, "submitted")))
+      .limit(1)
+    if (receipt?.id) await reschedule(c, { status: "processing", upstreamId: receipt.id, error: null })
+    else await reschedule(c, { status: "uncertain", error: message }, 60_000)
     return
   }
   if (task.status === "transferring" && task.downloadUrl) {
@@ -155,15 +179,36 @@ async function callProvider(c: Claim) {
     firstFrame: input.firstFrame ? await url(input.firstFrame) : undefined,
     lastFrame: input.lastFrame ? await url(input.lastFrame) : undefined,
   }
+  const submittedAt = new Date()
+  if (submittedAt >= deadline) {
+    await closeClaim(c, undefined, "参考素材准备超时，未发起生成，预扣积分已退回")
+    return
+  }
+  const request = await db.transaction(async tx => {
+    const [owned] = await tx.update(videoTasks).set({ submittedAt })
+      .where(and(eq(videoTasks.id, task.id), eq(videoTasks.leaseToken, c.token))).returning({ id: videoTasks.id })
+    if (!owned) return
+    const [entry] = await tx.insert(providerRequests).values({ kind: "video", taskId: task.id,
+      modelId: task.modelId, enterpriseId: task.enterpriseId, attempt: 0, startedAt: task.startedAt, submittedAt })
+      .returning({ id: providerRequests.id })
+    return entry
+  })
+  if (!request) return
+  if (Date.now() >= deadline.getTime()) {
+    await closeClaim(c, undefined, "已超过交付等待时间，未发起生成，预扣积分已退回")
+    return
+  }
   try {
     const result = await submitVideo(model, payload)
-    const submittedAt = new Date()
     if (result.kind === "ready")
       await reschedule(c, { status: "transferring", downloadUrl: result.url, submittedAt }, 0)
-    else await reschedule(c, { status: "processing", upstreamId: result.id, submittedAt })
+    else {
+      await db.update(providerRequests).set({ upstreamId: result.id }).where(eq(providerRequests.id, request.id))
+      await reschedule(c, { status: "processing", upstreamId: result.id, submittedAt })
+    }
   } catch (e) {
     if (e instanceof VideoProviderError && !e.uncertain) await closeClaim(c, undefined, e.message)
-    else await reschedule(c, { status: "uncertain", error: uncertainMessage }, 60_000)
+    else await reschedule(c, { status: "uncertain", error: message }, 60_000)
   }
 }
 
@@ -171,22 +216,25 @@ async function processClaim(c: Claim) {
   const heartbeat = setInterval(() => {
     void db
       .update(videoTasks)
-      .set({ leaseUntil: new Date(Date.now() + LEASE_MS) })
+      .set({ leaseUntil: new Date(Math.min(c.task.startedAt.getTime() + DEADLINE_MS, Date.now() + LEASE_MS)) })
       .where(and(eq(videoTasks.id, c.task.id), eq(videoTasks.leaseToken, c.token)))
       .catch(() => {})
   }, LEASE_MS / 3)
   try {
     await callProvider(c)
   } catch (e) {
-    // Before any submission errors can only come from model credentials or the input files.
-    if (c.task.status === "queued") await closeClaim(c, undefined, e instanceof Error && e.message.includes("重新上传") ? "参考图已到期或不可用，请重新上传" : "模型配置或参考素材不可用")
+    // 只对已确认没有发送的请求按预检失败处理。
+    const [current] = await db.select({ sent: videoTasks.submittedAt }).from(videoTasks)
+      .where(and(eq(videoTasks.id, c.task.id), eq(videoTasks.leaseToken, c.token)))
+    if (c.task.status === "queued" && current && !current.sent) await closeClaim(c, undefined, e instanceof Error && e.message.includes("重新上传") ? "参考图已到期或不可用，请重新上传" : "模型配置或参考素材不可用")
     else await reschedule(c, {}, 20_000)
   } finally {
     clearInterval(heartbeat)
   }
 }
 
-export async function runVideoQueue(isRunning: () => boolean, interval = 2000, enterpriseId?: string) {
+export async function runVideoQueue(isRunning: () => boolean, interval = 2000, enterpriseId?: string,
+  wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)), onPoll?: (active: number) => void) {
   const active = new Set<Promise<void>>()
   while (isRunning()) {
     try {
@@ -198,10 +246,11 @@ export async function runVideoQueue(isRunning: () => boolean, interval = 2000, e
           .finally(() => active.delete(p))
         active.add(p)
       }
+      onPoll?.(active.size)
     } catch (error) {
       console.error("[video] 队列查询异常", error instanceof Error ? error.name : "Error")
     }
-    await new Promise((r) => setTimeout(r, interval))
+    await wait(interval)
   }
   await Promise.allSettled(active)
 }

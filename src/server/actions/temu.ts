@@ -8,6 +8,7 @@ import { db } from "@/db/client"
 import {
   temuApps,
   temuStores,
+  temuSyncReceipts,
   temuMetricSnapshots,
   temuSalesOverviews,
   temuProducts,
@@ -1885,7 +1886,7 @@ export async function setTemuStoreTokenAction(input: {
  */
 export async function syncTemuStoreAction(
   input: { id: string },
-): Promise<{ ok: boolean; skipped?: string; queued?: boolean }> {
+): Promise<{ ok: boolean; skipped?: string; queued?: boolean; requestId?: string; appended?: boolean }> {
   const ctx = await requireStoreAdmin()
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
   const id = String(input.id || "")
@@ -1900,23 +1901,29 @@ export async function syncTemuStoreAction(
   // 应用关联/token 解密预检（纯 DB+解密无网络调用）：不可恢复的问题排队前立刻反馈
   const built = await getTemuCallContext(store)
   if ("error" in built) return { ok: false, skipped: built.error }
-  await db
-    .update(temuStores)
-    .set({ syncRequestedAt: new Date(), updatedAt: new Date() })
-    .where(eq(temuStores.id, guard.id))
+  const [pending] = await db.update(temuStores).set({
+    syncRequestedAt: sql`coalesce(${temuStores.syncRequestedAt}, now())`,
+    syncPendingId: sql`coalesce(${temuStores.syncPendingId}, gen_random_uuid())`,
+    updatedAt: new Date(),
+  }).where(and(eq(temuStores.id, guard.id), eq(temuStores.enterpriseId, enterpriseId),
+    eq(temuStores.enabled, true), eq(temuStores.isDemo, false), sql`${temuStores.tokenState} <> 'invalid'`))
+    .returning({ id: temuStores.syncPendingId, startedAt: temuStores.syncStartedAt })
+  if (!pending?.id) return { ok: false, skipped: "店铺状态已变化，请刷新" }
   revalidatePath("/temu")
-  return { ok: true, queued: true }
+  return { ok: true, queued: true, requestId: pending.id, appended: !!pending.startedAt }
 }
 
-/**
- * 手动同步等待期轮询刷新：仅 revalidate /temu 让 action 响应携带新鲜页面 RSC。
- * 不用客户端 router.refresh()——部分内嵌 webview 对其流式响应不应用
- * （请求发出且服务端返回新数据但界面不更新），action 通道与本站其他写操作同机制，实测可靠。
- */
-export async function refreshTemuStoresAction(): Promise<{ ok: true }> {
-  await requireTemuContext()
+/** 拉取指定手动轮次的回执，常规轮次和后续轮次不能替代该结果。 */
+export async function refreshTemuStoresAction(requestIds: string[] = []) {
+  const ctx = await requireStoreAdmin()
+  const { enterpriseId } = getCurrentEnterpriseScope(ctx)
+  const ids = z.array(z.string().uuid()).parse(requestIds)
+  const receipts = ids.length ? await db.select({ id: temuSyncReceipts.id, storeId: temuSyncReceipts.storeId,
+    status: temuSyncReceipts.status }).from(temuSyncReceipts)
+    .innerJoin(temuStores, eq(temuSyncReceipts.storeId, temuStores.id))
+    .where(and(eq(temuStores.enterpriseId, enterpriseId), inArray(temuSyncReceipts.id, ids))) : []
   revalidatePath("/temu")
-  return { ok: true }
+  return { ok: true, receipts }
 }
 
 /** 同步开关（关掉后不参与定时轮询，手动同步不受影响） */

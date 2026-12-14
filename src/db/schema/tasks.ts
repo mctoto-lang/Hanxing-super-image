@@ -42,6 +42,7 @@ export const generationTasks = pgTable(
       onDelete: "restrict",
     }),
     prompt: text("prompt").notNull(),
+    billingBatchId: uuid("billing_batch_id"),
     openConnectionId: uuid("open_connection_id"),
     openLeaseToken: uuid("open_lease_token"),
     openLeaseUntil: timestamp("open_lease_until", { withTimezone: true }),
@@ -77,6 +78,8 @@ export const generationTasks = pgTable(
     taskUuid: varchar("task_uuid", { length: 64 }),
     /** 软删除时间（null = 未删）：用户删任务/会话只隐藏，管理端看板/生图日志/积分流水仍可见 */
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
+    /** 仅影响企业管理端生图日志，不影响作品、任务恢复与积分对账。 */
+    adminLogHiddenAt: timestamp("admin_log_hidden_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),
@@ -85,6 +88,8 @@ export const generationTasks = pgTable(
   },
   (t) => [
     // §4.5 索引：按企业+状态查队列、按企业+用户查历史、taskUuid 唯一
+    index("image_attempt_due").on(t.openNextAttemptAt, t.id).where(sql`${t.openNextAttemptAt} is not null and ${t.deletedAt} is null`),
+    index("image_billing_batch").on(t.billingBatchId).where(sql`${t.billingBatchId} is not null`),
     index("open_image_due").on(t.openNextAttemptAt).where(sql`${t.openConnectionId} is not null and ${t.status} in ('queued','processing')`),
     index("gt_ent_status").on(t.enterpriseId, t.status),
     index("gt_ent_user_created").on(t.enterpriseId, t.userId, t.createdAt),
@@ -165,3 +170,25 @@ export const generationTasksRelations = relations(
 
 // 预留 boolean/text 引用避免 tree-shake 误删（pinnedTasks.note 用了 text）
 void boolean
+
+/** 逐次付费请求凭据。保留退款前后的上游关联，供应商成本与用户积分独立。 */
+export const providerRequests = pgTable("provider_request", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  enterpriseId: uuid("enterprise_id").notNull().references(() => enterprises.id, { onDelete: "cascade" }),
+  taskId: uuid("task_id").notNull(),
+  kind: text("kind").$type<"image" | "video">().notNull(),
+  modelId: uuid("model_id").notNull(),
+  attempt: integer("attempt").notNull(),
+  indexes: jsonb("indexes").$type<number[]>(),
+  startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
+  submittedAt: timestamp("submitted_at", { withTimezone: true }).defaultNow().notNull(),
+  upstreamId: text("upstream_id"),
+  status: text("status").$type<"submitted" | "settled" | "refunded_pending_review" | "reviewed">().default("submitted").notNull(),
+  refundedCredits: integer("refunded_credits").default(0).notNull(),
+  supplierCostMicros: integer("supplier_cost_micros"),
+  currency: varchar("currency", { length: 8 }),
+  reviewedAt: timestamp("reviewed_at", { withTimezone: true }),
+}, t => [
+  index("provider_request_task").on(t.taskId, t.attempt),
+  index("provider_request_review").on(t.enterpriseId, t.status, t.submittedAt),
+])

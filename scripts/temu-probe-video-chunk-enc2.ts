@@ -18,6 +18,7 @@ async function main() {
 
   const [store] = await db.select().from(temuStores).where(eq(temuStores.name, STORE_NAME)).limit(1)
   const ctx = await getTemuCallContext(store)
+  if ("error" in ctx) throw new Error(ctx.error)
   const signEnv = await callTemuApi<{ sign?: unknown }>("bg.goods.video.upload.sign.get.global", {}, ctx)
   const sign = String(signEnv.result?.sign ?? "")
   if (!sign) {

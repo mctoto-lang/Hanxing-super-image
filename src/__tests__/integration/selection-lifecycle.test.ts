@@ -1,3 +1,4 @@
+import { listSelectionHarvestPage } from "@/lib/queue/selection-processor"
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest"
 import { and, eq } from "drizzle-orm"
 import { randomUUID } from "node:crypto"
@@ -344,4 +345,22 @@ describe("选品任务积分结算", () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it("选品翻页只读取未结算记录，已结算的 55 条取消任务不占候选名额", async () => {
+    const base = {
+      enterpriseId: testEnterpriseId, userId: testUserId, platform: "temu", actorId: "test-fixture",
+      searchParams: { keyword: "page" }, maxResults: 1, estimatedCredits: 0,
+    }
+    await db.insert(selectionTasks).values(Array.from({ length: 55 }, () => ({
+      ...base, status: "cancelled" as const, actualCredits: 0,
+    })))
+    const rows = await db.insert(selectionTasks).values([
+      { ...base, status: "processing" }, { ...base, status: "cancelled" },
+    ]).returning()
+    const first = await listSelectionHarvestPage(1, undefined, testEnterpriseId)
+    const second = await listSelectionHarvestPage(1, first[0], testEnterpriseId)
+    expect([...first, ...second].map(r => r.id)).toEqual(rows.map(r => r.id).sort())
+    expect(await listSelectionHarvestPage(1, second[0], testEnterpriseId)).toEqual([])
+  })
+
 })

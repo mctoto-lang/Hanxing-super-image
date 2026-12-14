@@ -813,7 +813,7 @@ describe("企业开放平台", () => {
     const drain = async (workers = 1) => {
       session.id = ""
       try {
-        await Promise.all(Array.from({ length: workers }, () => processOpenTemuQueueOnce()))
+        await Promise.all(Array.from({ length: workers }, () => processOpenTemuQueueOnce(own)))
       } finally {
         session.id = owner
       }

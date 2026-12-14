@@ -49,6 +49,7 @@ async function main() {
   console.log(`本店(MISS FIREE)样本 ID:`, mineIds)
 
   const ctx = await getTemuCallContext(mine)
+  if ("error" in ctx) throw new Error(ctx.error)
   await new Promise((r) => setTimeout(r, 10000))
   for (const [label, ids] of [
     ["纯他店ID×5", otherIds],

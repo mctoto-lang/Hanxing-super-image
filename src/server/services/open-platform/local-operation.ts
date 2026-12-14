@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { eq } from "drizzle-orm"
 import { db } from "@/db/client"
 import { openOperations } from "@/db/schema/open-platform"
+import type { ProductionWrite } from "@/lib/open-platform/mcp-business"
 import type { OpenAction } from "@/lib/open-platform/catalog"
 import type { InventoryTx } from "@/server/services/inventory-core"
 import { OpenApiError, type OpenRequest } from "./access"
@@ -9,15 +10,17 @@ import { operationIdentity } from "./operation-receipts"
 
 type Operation = typeof openOperations.$inferSelect
 
-export async function runLocalOperation<T extends Record<string, unknown>>(context: OpenRequest, action: OpenAction | "generation_submit_image" | "generation_submit_video", input: { operationId: string } & Record<string, unknown>,
+export async function runLocalOperation<T extends Record<string, unknown>>(context: OpenRequest, action: OpenAction | ProductionWrite | "generation_submit_image" | "generation_submit_video", input: { operationId: string } & Record<string, unknown>,
   apply: (tx: InventoryTx, claimId: string) => Promise<T>,
   receiptState: (receipt: T) => Operation["state"] = () => "succeeded",
-  authorizeReplay?: (tx: InventoryTx) => Promise<void>) {
+  authorizeReplay?: (tx: InventoryTx) => Promise<void>,
+  beforeClaim?: (tx: InventoryTx) => Promise<void>) {
   const { actor } = context
   const { operationId, ...parameters } = input
   context.operationId = operationId
   const parameterHash = createHash("sha256").update(JSON.stringify(parameters)).digest("hex")
   const outcome = await db.transaction(async tx => {
+    await beforeClaim?.(tx)
     const [claim] = await tx.insert(openOperations).values({ enterpriseId: actor.enterpriseId, connectionId: actor.connectionId,
       operationId, action, parameterHash, payload: action === "temu_reconcile_shipment_inventory" ? parameters : null, state: "pending" }).onConflictDoNothing({
       target: [openOperations.enterpriseId, openOperations.connectionId, openOperations.operationId],
@@ -42,6 +45,7 @@ export async function runLocalOperation<T extends Record<string, unknown>>(conte
     const [saved] = await tx.update(openOperations).set({ ...update, updatedAt: new Date() }).where(eq(openOperations.id, claim.id)).returning()
     return saved!
   })
+  if (action === "inventory_request_production_receipt" && outcome.receipt) return outcome.receipt
   if (outcome.error) throw new OpenApiError(outcome.error.status, outcome.error.code, outcome.error.message)
   if (outcome.state === "pending" || !outcome.receipt) throw new OpenApiError(409, "operation_pending", "请通过操作编号查询处理结果")
   return outcome.receipt

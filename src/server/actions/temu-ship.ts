@@ -1029,6 +1029,7 @@ export async function getShipStagingAction(input: unknown) {
       const built = await getTemuCallContext(store)
       if ("error" in built) return { error: built.error as string, rows: [] as TemuShipStagingRow[] }
       const rows: TemuShipStagingRow[] = []
+      let complete = true
       for (let pageNo = 1; pageNo <= 4; pageNo++) {
         const params: Record<string, unknown> = { pageNo, pageSize: 50 }
         if (snList.length > 0) params.subPurchaseOrderSnList = snList
@@ -1038,7 +1039,9 @@ export async function getShipStagingAction(input: unknown) {
           if (Number.isInteger(skcId) && skcId > 0) params.productSkcIdList = [skcId]
         }
         const r = await callTemuApi<{ list?: unknown }>("bg.shiporder.staging.get", params, built)
-        const list = asList((r.result as { list?: unknown } | null)?.list)
+        const raw = (r.result as { list?: unknown } | null)?.list
+        const list = asList(raw)
+        if (!Array.isArray(raw) || list.length !== raw.length || (pageNo === 4 && list.length >= 50)) complete = false
         for (const item of list) {
           const basic = isRecord(item.subPurchaseOrderBasicVO) ? item.subPurchaseOrderBasicVO : {}
           const skus = asList(item.orderDetailVOList).map((s) => ({
@@ -1048,7 +1051,7 @@ export async function getShipStagingAction(input: unknown) {
             imgUrl: str((asList(s.productSkuImgUrlList)[0] as unknown), 300),
           }))
           const sn = str(basic.subPurchaseOrderSn, 64)
-          if (!sn) continue
+          if (!sn) { complete = false; continue }
           const addr = isRecord(basic.receiveAddressInfo) ? basic.receiveAddressInfo : {}
           const addrText = [
             str(addr.provinceName, 30),
@@ -1113,14 +1116,15 @@ export async function getShipStagingAction(input: unknown) {
           }
           for (const r of rows) r.actualDeliveredNum = sumBySn.get(r.subPurchaseOrderSn) ?? 0
         } catch {
-          // 联查失败保留 0
+          // 联查失败保留 0，MCP 调用方需知道结果不完整。
+          complete = false
         }
       }
-      return { error: null as string | null, rows }
+      return { error: null as string | null, rows, complete }
     }
     const data = q.fresh ? await load() : await temuCached(key, load)
     if (data.error) return { ok: false as const, error: data.error }
-    return { ok: true as const, rows: data.rows }
+    return { ok: true as const, rows: data.rows, complete: data.complete === true }
   } catch (err) {
     return { ok: false as const, error: await toWorkbenchError(store.id, err) }
   }
@@ -1173,6 +1177,7 @@ export async function addShipStagingAction(input: unknown) {
 /* ─── 步骤 2：大仓收货地址 ─── */
 
 export interface TemuShipReceiveAddressGroup {
+  subWarehouseName?: string | null
   subWarehouseId: number
   receiveAddress: TemuShipReceiveAddress
   subPurchaseOrderSns: string[]
@@ -1207,6 +1212,7 @@ export async function getReceiveAddressesAction(input: unknown) {
       const a = isRecord(g.receiveAddressInfo) ? g.receiveAddressInfo : {}
       return {
         subWarehouseId: wid,
+        subWarehouseName: str(g.subWarehouseName, 120),
         receiveAddress: {
           receiverName: str(a.receiverName, 120),
           phone: str(a.phone, 32),
@@ -2316,7 +2322,7 @@ export async function changeShipLogisticsAction(input: unknown) {
   if (!parsed.success)
     return { ok: false as const, error: `参数错误：${parsed.error.issues[0]?.message ?? "入参不合法"}` }
   const q = parsed.data
-  const guard = await requireTemuStore(q.store, "temu_ship")
+  const guard = await requireTemuWriteStore(q.store, "temu_ship", "temu_change_shipment_logistics")
   if (!guard.ok) return { ok: false as const, error: guard.error }
   try {
     const built = await getTemuCallContext(guard.store)
@@ -2357,9 +2363,14 @@ export async function changeShipLogisticsAction(input: unknown) {
         expressPackageNum: p.expressPackageNum,
       }
     }
-    await callTemuApi("bg.shiporder.logistics.change", body, built)
+    const response = await callTemuApi<{ expressBatchSn?: unknown; createExpressErrorRequestList?: unknown }>(
+      "bg.shiporder.logistics.change", body, built)
+    const errors = response.result?.createExpressErrorRequestList
+    if (errors != null && (!Array.isArray(errors) || errors.length)) {
+      return { ok: false as const, error: "平台返回物流创建异常，请核对该批次后再操作" }
+    }
     invalidateTemuCache(guard.store.enterpriseId)
-    return { ok: true as const }
+    return { ok: true as const, expressBatchSn: str(response.result?.expressBatchSn, 64) }
   } catch (err) {
     return { ok: false as const, error: await toWorkbenchError(guard.store.id, err) }
   }

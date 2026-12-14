@@ -15,6 +15,7 @@ import {
   users,
 } from "@/db/schema"
 import { getMemberUsageStats } from "@/server/services/member-stats-service"
+import { getTaskDetailAction, hideTaskLogAction, listTaskLogsAction } from "@/server/actions/admin-logs"
 import { listTransactions } from "@/server/services/credits-service"
 import {
   deleteConversationAction,
@@ -74,6 +75,7 @@ beforeAll(async () => {
       username: `softdel_${randomUUID().slice(0, 8)}`,
       passwordHash: "$2a$10$dummyxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
       name: "软删用户",
+      enterpriseRole: "admin",
       enterpriseId: entId,
       groupId: group!.id,
     })
@@ -205,6 +207,42 @@ describe("软删除：用户删除后管理端数据保留", () => {
     const tx = await listTransactions({ enterpriseId: entId })
     expect(tx.total).toBe(1)
     expect(tx.items[0]!.source).toBe("create")
+  })
+
+  it("付费创作结算前保留任务和会话，完成后允许删除", async () => {
+    const [sample] = await db.select().from(generationTasks).where(eq(generationTasks.id, taskIdKeep))
+    const [conv] = await db.insert(conversations).values({ enterpriseId: entId, userId, title: "交付中" }).returning()
+    const [task] = await db.insert(generationTasks).values({ enterpriseId: entId, userId, modelId: sample!.modelId,
+      prompt: "已预扣", status: "processing", creditsCharged: 5, conversationId: conv!.id }).returning()
+    try {
+      expect((await deleteTaskAction(task!.id)).ok).toBe(false)
+      expect((await hideTaskLogAction(task!.id)).ok).toBe(false)
+      expect((await deleteConversationAction(conv!.id)).ok).toBe(false)
+      expect(await listConversationTasksAction(conv!.id)).toHaveLength(1)
+      await db.update(generationTasks).set({ status: "completed" }).where(eq(generationTasks.id, task!.id))
+      expect((await deleteConversationAction(conv!.id)).ok).toBe(true)
+    } finally {
+      await db.delete(conversations).where(eq(conversations.id, conv!.id))
+    }
+  })
+
+  it("管理端隐藏结算日志只影响日志列表、总数与详情，保留作品、收藏、批次及积分流水", async () => {
+    await db.update(generationTasks).set({ billingBatchId: taskIdDelete, resultImages: ["/uploads/test.png"] })
+      .where(eq(generationTasks.id, taskIdDelete))
+    const before = await listTaskLogsAction()
+    expect((await getTaskDetailAction(taskIdDelete)).ok).toBe(true)
+    expect((await hideTaskLogAction(taskIdDelete)).ok).toBe(true)
+    expect((await hideTaskLogAction(taskIdDelete)).ok).toBe(false)
+    expect((await getTaskDetailAction(taskIdDelete)).ok).toBe(false)
+    const after = await listTaskLogsAction()
+    expect(after.total).toBe(before.total - 1)
+    expect(after.tasks.map(t => t.id)).not.toContain(taskIdDelete)
+    expect((await listConversationTasksAction(convId)).find(t => t.id === taskIdDelete))
+      .toMatchObject({ resultImages: ["/uploads/test.png"] })
+    expect(await db.select().from(pinnedTasks).where(eq(pinnedTasks.taskId, taskIdDelete))).toHaveLength(1)
+    expect((await db.select().from(generationTasks).where(eq(generationTasks.id, taskIdDelete)))[0])
+      .toMatchObject({ billingBatchId: taskIdDelete, creditsCharged: 20, deletedAt: null })
+    expect((await listTransactions({ enterpriseId: entId })).items[0]?.source).toBe("create")
   })
 
   it("删除单个任务：用户端隐藏、收藏行清理，看板与流水不受影响", async () => {

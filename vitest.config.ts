@@ -8,6 +8,7 @@ import { resolve } from "node:path"
  * 并发扣减测试用一个独立测试库 hanxing_super_test 隔离。
  */
 export default defineConfig({
+  envDir: false,
   test: {
     environment: "node",
     include: ["src/**/*.test.ts"],

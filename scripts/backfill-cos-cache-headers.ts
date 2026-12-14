@@ -69,7 +69,7 @@ async function main() {
             Marker: marker,
             MaxKeys: 1000,
           },
-          (err: Error | null, data: { Contents?: Array<{ Key?: string }> }) => {
+          (err, data) => {
             if (err) reject(err)
             else resolve((data.Contents ?? []).map((o) => o.Key ?? "").filter(Boolean))
           },
@@ -93,26 +93,25 @@ async function main() {
   let failed = 0
   let processed = 0
 
+  const objectAcls = ["default", "private", "public-read", "authenticated-read", "bucket-owner-read", "bucket-owner-full-control"] as const
+  type ObjectAcl = typeof objectAcls[number]
   const headObject = (key: string) =>
     new Promise<{
       cacheControl?: string
       contentType?: string
       disposition?: string
-      acl?: string
+      acl?: ObjectAcl
     }>((resolve, reject) => {
         cos.headObject(
           { Bucket: cfg.cosBucket, Region: cfg.cosRegion, Key: key },
-          (
-            err: Error | null,
-            data: { headers?: Record<string, string | undefined> },
-          ) => {
+          (err, data) => {
             if (err) reject(err)
             else
               resolve({
                 cacheControl: data.headers?.["cache-control"],
                 contentType: data.headers?.["content-type"],
                 disposition: data.headers?.["content-disposition"],
-                acl: data.headers?.["x-cos-acl"] ?? undefined,
+                acl: objectAcls.find(value => value === data.headers?.["x-cos-acl"]),
               })
           },
         )
@@ -121,7 +120,7 @@ async function main() {
   const copyWithCacheControl = (key: string, meta: {
     contentType?: string
     disposition?: string
-    acl?: string
+    acl?: ObjectAcl
   }) =>
     new Promise<void>((resolve, reject) => {
       cos.putObjectCopy(
@@ -136,7 +135,7 @@ async function main() {
           ...(meta.acl ? { ACL: meta.acl } : {}),
           CacheControl: IMMUTABLE_CACHE_CONTROL,
         },
-        (err: Error | null) => (err ? reject(err) : resolve()),
+        (err) => (err ? reject(err) : resolve()),
       )
     })
 

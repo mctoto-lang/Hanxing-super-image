@@ -60,16 +60,29 @@ void (async () => {
 
     const interval = Number(process.env.QUEUE_POLL_INTERVAL_MS) || 2000
 
+    const { startWorkerHealth } = await import("@/lib/queue/worker-health")
+    const health = startWorkerHealth(interval)
+    const wakeups = new Set<() => void>()
     let running = true
     const shutdown = (sig: string) => {
       if (!running) return
       console.log(`[worker] 收到 ${sig}，等待当前轮结束后退出...`)
       running = false
+      for (const wake of wakeups) wake()
+      setTimeout(() => {
+        console.error("[worker] 收尾超过 90 秒，退出并保留未完成任务的处理记录")
+        process.exit(1)
+      }, 90_000).unref()
     }
     process.on("SIGINT", () => shutdown("SIGINT"))
     process.on("SIGTERM", () => shutdown("SIGTERM"))
 
-    const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+    const sleep = (ms: number) => new Promise<void>(resolve => {
+      if (!running) return resolve()
+      const wake = () => { clearTimeout(timer); wakeups.delete(wake); resolve() }
+      const timer = setTimeout(wake, ms)
+      wakeups.add(wake)
+    })
 
     console.log(
       `[worker] 队列消费者启动（主机 ${os.hostname()}，间隔 ${interval}ms，消费生图、视频、对话及工作台 Agent 队列）`,
@@ -84,7 +97,7 @@ void (async () => {
     ): Promise<void> => {
       while (running) {
         try {
-          const results = await consume()
+          const results = await health.run(name, interval, consume)
           const total = results.reduce((s, r) => s + r.processed + r.failed, 0)
           if (total > 0) {
             console.log(`[worker:${name}] 本轮消费: ${JSON.stringify(results)}`)
@@ -106,7 +119,7 @@ void (async () => {
     const statusLoop = async (): Promise<void> => {
       while (running) {
         try {
-          const r = await sampleAllServices()
+          const r = await health.run("status", statusSampleInterval, sampleAllServices)
           console.log(
             `[worker:status] 采样完成: system=${r.system}, storage=${r.storage.configured ? r.storage.status : "未配置"}, ps-api ${r.psApi.sampled}/${r.psApi.total}${r.psApi.errors ? `（失败 ${r.psApi.errors}）` : ""}, ai ${r.ai.sampled}/${r.ai.enterprises}, chat ${r.chat.sampled}/${r.chat.enterprises}`,
           )
@@ -128,9 +141,11 @@ void (async () => {
     const workspaceAgentRecoveryLoop = async (): Promise<void> => {
       while (running) {
         try {
-          await recoverStaleWorkspaceAgentJobs()
-          await cleanupTerminalWorkspaceAgentJobs()
-          await cleanAbandonedImageTransfers()
+          await health.run("maintenance", agentRecoveryInterval, async () => {
+            await recoverStaleWorkspaceAgentJobs()
+            await cleanupTerminalWorkspaceAgentJobs()
+            await cleanAbandonedImageTransfers()
+          })
         } catch (err) {
           console.error(
             "[worker:workspace-agent-recovery] 恢复循环异常:",
@@ -151,7 +166,7 @@ void (async () => {
     const subscriptionLoop = async (): Promise<void> => {
       while (running) {
         try {
-          const results = await grantAllDueSubscriptions()
+          const results = await health.run("subscription", subscriptionPollInterval, () => grantAllDueSubscriptions())
           for (const r of results) {
             const credits = r.results.reduce((s, g) => s + g.creditsGranted, 0)
             if (credits > 0) {
@@ -181,7 +196,7 @@ void (async () => {
     const temuSyncLoop = async (): Promise<void> => {
       while (running) {
         try {
-          const outcomes = await syncDueStores(temuSyncInterval)
+          const outcomes = await health.run("temu-sync", temuSyncTick, () => syncDueStores(temuSyncInterval, { running: () => running, wait: sleep }))
           for (const o of outcomes) {
             if (o.skipped) {
               console.log(`[worker:temu-sync] 店铺 ${o.storeId} 跳过：${o.skipped}`)
@@ -213,7 +228,7 @@ void (async () => {
     const inventorySnapshotLoop = async (): Promise<void> => {
       while (running) {
         try {
-          const count = await runDailyInventorySnapshots()
+          const count = await health.run("inventory-snapshot", inventorySnapshotInterval, () => runDailyInventorySnapshots())
           if (count > 0) {
             console.log(`[worker:inventory-snapshot] 当日快照已更新 ${count} 行`)
           }
@@ -231,16 +246,20 @@ void (async () => {
     // 双循环。循环恒启动：企业可各自配置 selection_provider 凭证（无凭证的
     // 任务在认领后被结算为 failed 并给出配置指引），平台级 APIFY_API_TOKEN
     // 仅作兜底，不再作为启动门槛。
+    health.register("selection-start", interval)
+    health.register("selection-harvest", 5000)
+    health.register("selection-monitor", 30_000)
+    health.register("selection-analysis", 5000)
     const selectionLoops: Promise<void>[] = []
     {
       const { runSelectionAnalysisLoop } = await import("@/server/services/selection-analysis")
-      selectionLoops.push(runSelectionAnalysisLoop(() => running))
+      selectionLoops.push(runSelectionAnalysisLoop(() => running, sleep, health.poll))
     }
     {
       const { runSelectionLoops } = await import(
         "@/lib/queue/selection-processor"
       )
-      selectionLoops.push(runSelectionLoops(() => running, interval))
+      selectionLoops.push(runSelectionLoops(() => running, interval, sleep, health.poll))
     }
     // 竞品监控调度（0106）：30s 认领到期监控 → 创建重抓/评论任务（复用上方
     // 启动/收割双循环执行与结算）
@@ -248,16 +267,16 @@ void (async () => {
       const { runSelectionMonitorLoop } = await import(
         "@/server/services/selection-monitor-service"
       )
-      selectionLoops.push(runSelectionMonitorLoop(() => running))
+      selectionLoops.push(runSelectionMonitorLoop(() => running, undefined, sleep, health.poll))
     }
 
     const { runVideoQueue } = await import("@/lib/queue/video-processor")
     const { processOpenTemuQueueOnce } = await import("@/server/services/open-platform/temu-write-worker")
     await Promise.all([
-      runVideoQueue(() => running, interval),
-      processQueueContinuous({ isRunning: () => running }),
-      runLoop("chat", processChatQueueOnce),
-      runLoop("open-temu", processOpenTemuQueueOnce),
+      runVideoQueue(() => running, interval, undefined, sleep, n => health.poll("video", n)),
+      processQueueContinuous({ isRunning: () => running, wait: sleep, onPoll: n => health.poll("image", n) }),
+      runLoop("chat", () => processChatQueueOnce(() => running)),
+      runLoop("open-temu", () => processOpenTemuQueueOnce(undefined, true)),
       runLoop("workspace-agent", processWorkspaceAgentQueueOnce),
       workspaceAgentRecoveryLoop(),
       runLoop("mockup", async () => {
@@ -271,6 +290,7 @@ void (async () => {
       ...selectionLoops,
     ])
 
+    await health.stop()
     console.log("[worker] 已停止")
     process.exit(0)
   } catch (err) {

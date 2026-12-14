@@ -11,7 +11,7 @@ export const dynamic = "force-dynamic"
  * TEMU 装箱发货硬阻断联动见发货 tab（批次4 接入）。
  */
 
-export default async function InventoryProductionPage() {
+export default async function InventoryProductionPage({ searchParams }: { searchParams: Promise<{ review?: string }> }) {
   const ctx = await requireUserContext()
   if (!ctx.canAccess("inventory")) {
     return (
@@ -24,7 +24,7 @@ export default async function InventoryProductionPage() {
 
   return (
     <div className="absolute inset-x-0 top-16 bottom-0 flex flex-col overflow-y-auto p-4 scrollbar-hide">
-      <ProductionPanel />
+      <ProductionPanel showReviews={ctx.enterprise?.enabledModules.includes("open_platform")} openReviews={(await searchParams).review === "1"} />
     </div>
   )
 }

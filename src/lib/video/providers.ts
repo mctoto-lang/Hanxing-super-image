@@ -1,7 +1,9 @@
+import { extractGrsaiImage } from "@/lib/ai/grsai-image"
 import type { VideoProtocol } from "./model-types"
 import { getVideoCapabilities, validVideoDuration } from "./capabilities"
 
 export interface VideoProviderModel {
+  media?: "image" | "video"
   protocol: VideoProtocol
   apiEndpoint: string
   apiKey: string
@@ -121,6 +123,12 @@ async function request(model: VideoProviderModel, target: URL, body?: object): P
   }
 }
 
+function normalizeGrs(model: VideoProviderModel, payload: Payload): Payload {
+  if (model.media !== "image" || (payload.status && payload.status !== "succeeded")) return payload
+  const url = extractGrsaiImage(payload)
+  return url ? { ...payload, status: "succeeded", results: [{ url }] } : payload
+}
+
 function parseGrs(payload: Payload): Poll {
   if (payload.status === "failed" || payload.status === "violation") {
     return { status: "failed", error: payload.status === "violation" ? "内容未通过模型审核" : "模型生成失败" }
@@ -149,7 +157,7 @@ export async function submitVideo(model: VideoProviderModel, input: VideoProvide
 }
 
 export async function submitGrsaiGeneration(model: VideoProviderModel, body: object): Promise<Submission> {
-  const payload = await request(model, endpoint(model, "submit"), body)
+  const payload = normalizeGrs(model, await request(model, endpoint(model, "submit"), body))
   // A returned task id is recoverable even when a relay omits its running status.
   if (typeof payload.id === "string" && payload.id.trim()
       && !["failed", "violation", "succeeded"].includes(payload.status || "")) {
@@ -169,5 +177,5 @@ export async function pollVideo(model: VideoProviderModel, id: string): Promise<
   if (model.protocol !== "grsai") throw new VideoProviderError("该渠道不提供任务查询")
   const target = endpoint(model, "poll")
   target.searchParams.set("id", id)
-  return parseGrs(await request(model, target))
+  return parseGrs(normalizeGrs(model, await request(model, target)))
 }

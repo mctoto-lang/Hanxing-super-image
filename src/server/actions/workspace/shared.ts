@@ -9,8 +9,8 @@ import { cardImages, chatApiConfigs, generationTasks, models, promptCards, works
 import { getCurrentEnterpriseScope, type UserContext } from "@/lib/auth/session"
 import { checkModelAccess } from "@/lib/auth/permissions"
 import { type ChatApiConfig } from "@/server/services/workspace-ai"
-import { deductUserCredits, refundFailedTask } from "@/server/services/credits-service"
-import { enqueue } from "@/lib/queue/task-queue"
+import { deductUserCredits } from "@/server/services/credits-service"
+import { publishImages } from "@/lib/queue/open-image-dispatch"
 
 
 /**
@@ -327,7 +327,7 @@ export async function generateCardImageInternal(opts: {
 
       await tx
         .update(generationTasks)
-        .set({ creditsCharged: cost })
+        .set({ creditsCharged: cost, openNextAttemptAt: new Date() })
         .where(eq(generationTasks.id, genTask!.id))
       return { cardImageId: cardImage!.id, genTaskId: genTask!.id }
     })
@@ -340,46 +340,7 @@ export async function generateCardImageInternal(opts: {
     }
   }
 
-  // 入队（Redis）。失败必须退款，否则用户积分已扣但任务永不处理。
-  try {
-    await enqueue({
-      taskId: genTaskId,
-      enterpriseId,
-      modelId: apiId,
-      prompt,
-      imageSize: size || "1024x1024",
-      imageCount: 1,
-      referenceImages: card.referenceImages,
-      priority: ctx.group?.priority ?? 0,
-      costPerImage: model.costPerImage,
-      apiTimeout: model.apiTimeout,
-      taskTimeout: model.taskTimeout,
-      maxRetries: model.maxRetries,
-    })
-  } catch (err) {
-    // 入队失败（如 Redis 闪断）：退还积分并标记失败
-    await refundFailedTask(genTaskId)
-    await db
-      .update(generationTasks)
-      .set({ status: "failed", errorMessage: "任务入队失败，积分已退还" })
-      .where(eq(generationTasks.id, genTaskId))
-    await db
-      .update(cardImages)
-      .set({
-        status: "failed",
-        errorMessage: "任务入队失败，积分已退还",
-        updatedAt: new Date(),
-      })
-      .where(eq(cardImages.id, cardImageId))
-    console.error(
-      `[workspace] 任务 ${genTaskId} 入队失败，已退款:`,
-      err instanceof Error ? err.message : err,
-    )
-    return {
-      ok: false,
-      error: "任务入队失败，积分已退还，请稍后重试",
-    }
-  }
+  await publishImages([genTaskId])
 
   return {
     ok: true,

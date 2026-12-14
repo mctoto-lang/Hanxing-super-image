@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { and, eq, inArray, isNull, isNotNull, lt, or, sql } from "drizzle-orm"
 import { db } from "@/db/client"
 import {
@@ -12,6 +12,7 @@ import {
   temuShipPackages,
   temuSkuMaps,
   temuStores,
+  temuSyncReceipts,
   temuSyncSourceStates,
   temuApps,
   type TemuSyncStatus,
@@ -1346,8 +1347,8 @@ export function syncStorePreflight(
   return { ok: true }
 }
 
-export async function syncStore(storeId: string): Promise<StoreSyncOutcome> {
-  const [store] = await db.select().from(temuStores).where(eq(temuStores.id, storeId)).limit(1)
+async function runSources(store: typeof temuStores.$inferSelect, token: string): Promise<StoreSyncOutcome & { tokenExpired?: boolean }> {
+  const storeId = store.id
   const pre = syncStorePreflight(store)
   const startedAt = new Date()
   if (!pre.ok) {
@@ -1372,7 +1373,11 @@ export async function syncStore(storeId: string): Promise<StoreSyncOutcome> {
     sources: {},
   }
 
+  let tokenExpired = false
   for (const { source, run } of SOURCES) {
+    const [owned] = await db.select({ id: temuStores.id }).from(temuStores)
+      .where(and(eq(temuStores.id, storeId), eq(temuStores.syncToken, token)))
+    if (!owned) return { storeId, skipped: "同步执行权已变更" }
     // salesv2（全托管销售管理）与全托广告API组是全托专属，半托店铺无此数据，
     // 跳过不算失败
     if (
@@ -1424,11 +1429,8 @@ export async function syncStore(storeId: string): Promise<StoreSyncOutcome> {
       })
       if (isTemuTokenExpired(err)) {
         await recordSyncResult(storeId, "authorization", [""], new Date(), message)
-        // token 失效：余下源必败，中止并标记待重录
-        await db
-          .update(temuStores)
-          .set({ tokenState: "invalid", updatedAt: new Date() })
-          .where(eq(temuStores.id, storeId))
+        // 收尾时与回执一同核对凭证，避免把执行期间新录入的 token 标为失效。
+        tokenExpired = true
         break
       }
     }
@@ -1436,20 +1438,7 @@ export async function syncStore(storeId: string): Promise<StoreSyncOutcome> {
 
   status.finishedAt = new Date().toISOString()
   await recordSyncResult(storeId, "fatal", [""], startedAt, null)
-  await db
-    .update(temuStores)
-    .set({
-      lastSyncAt: new Date(),
-      lastSyncStatus: status,
-      // 兜底清排队标记：若手动排队发生在本轮运行中，结束时数据已新鲜，请求视为已满足
-      syncRequestedAt: null,
-      // 释放运行认领（syncDueStores 的 CAS 互斥）：常规轮/排队轮收尾同处
-      syncStartedAt: null,
-      updatedAt: new Date(),
-    })
-    .where(eq(temuStores.id, storeId))
-  invalidateTemuCache(store.enterpriseId)
-  return { storeId, status }
+  return { storeId, status, tokenExpired }
 }
 
 /**
@@ -1558,111 +1547,97 @@ export async function verifyStoreToken(
   return { ok: true, mallType, mallId }
 }
 
-/** worker 定时轮询入口：遍历启用同步且 token 正常的店铺 */
+function dueFilter(maxAgeMs: number) {
+  return and(eq(temuStores.enabled, true), eq(temuStores.isDemo, false),
+    isNotNull(temuStores.accessTokenEncrypted), sql`${temuStores.tokenState} <> 'invalid'`,
+    or(isNotNull(temuStores.syncRequestedAt), isNotNull(temuStores.syncRunningId),
+      and(eq(temuStores.syncEnabled, true), or(isNull(temuStores.lastSyncAt),
+        lt(temuStores.lastSyncAt, new Date(Date.now() - maxAgeMs))))))
+}
+
+function availableStore() {
+  return or(isNull(temuStores.syncStartedAt), lt(temuStores.syncStartedAt, sql`now() - interval '30 minutes'`))
+}
+
+/** 认领时只消耗本轮请求。恢复过期的手动轮次时，排在其后的请求继续保留。 */
+async function runStoreRound(storeId: string, maxAgeMs?: number, enterpriseId?: string): Promise<StoreSyncOutcome | undefined> {
+  const token = randomUUID()
+  const startedAt = new Date()
+  const [store] = await db.update(temuStores).set({
+    syncToken: token, syncStartedAt: startedAt,
+    syncRunningId: sql`coalesce(${temuStores.syncRunningId}, ${temuStores.syncPendingId})`,
+    syncPendingId: sql`case when ${temuStores.syncRunningId} is not null then ${temuStores.syncPendingId} end`,
+    syncRequestedAt: sql`case when ${temuStores.syncRunningId} is not null then ${temuStores.syncRequestedAt} end`,
+  }).where(and(eq(temuStores.id, storeId), availableStore(),
+    enterpriseId ? eq(temuStores.enterpriseId, enterpriseId) : undefined,
+    maxAgeMs === undefined ? undefined : dueFilter(maxAgeMs)))
+    .returning()
+  if (!store) return
+  const owned = and(eq(temuStores.id, storeId), eq(temuStores.syncToken, token))
+  const beat = setInterval(() => {
+    void db.update(temuStores).set({ syncStartedAt: new Date() }).where(owned)
+      .catch(() => console.warn("[temu-sync] 续期失败", storeId))
+  }, 60_000)
+  const failure = (error: string): TemuSyncStatus => ({
+    ok: false, startedAt: startedAt.toISOString(), finishedAt: new Date().toISOString(),
+    sources: { fatal: { ok: false, error: error.slice(0, 500) } },
+  })
+  try {
+    let outcome: Awaited<ReturnType<typeof runSources>>
+    try {
+      outcome = await runSources(store, token)
+    } catch (err) {
+      const message = syncErrorText(err)
+      outcome = { storeId, status: failure(message) }
+      await recordSyncResult(storeId, "fatal", [""], startedAt, message).catch(() => {})
+    }
+    const status = outcome.status ?? failure(outcome.skipped ?? "无法同步")
+    const finished = await db.transaction(async tx => {
+      const [updated] = await tx.update(temuStores).set({
+        syncToken: null, syncStartedAt: null, syncRunningId: null, updatedAt: new Date(),
+        ...(outcome.status || store.syncRunningId ? { lastSyncAt: new Date(), lastSyncStatus: status } : {}),
+      }).where(owned).returning({ pending: temuStores.syncPendingId, credential: temuStores.accessTokenEncrypted })
+      if (!updated) return
+      if (store.syncRunningId) await tx.insert(temuSyncReceipts).values({ id: store.syncRunningId, storeId, status })
+      if (outcome.tokenExpired && updated.credential === store.accessTokenEncrypted) {
+        // 失效店铺不会再次被认领。给排在本轮之后的手动申请单独回执，避免永久待处理。
+        await tx.update(temuStores).set({ tokenState: "invalid", syncPendingId: null, syncRequestedAt: null })
+          .where(eq(temuStores.id, storeId))
+        if (updated.pending) await tx.insert(temuSyncReceipts).values({
+          id: updated.pending, storeId, status: failure("店铺 token 已失效，本轮未执行，请重新录入后再同步"),
+        })
+      }
+      return updated
+    })
+    if (!finished) return
+    invalidateTemuCache(store.enterpriseId)
+    return outcome.status ? { storeId, status: outcome.status } : { storeId, skipped: outcome.skipped }
+  } finally { clearInterval(beat) }
+}
+
+export async function syncStore(storeId: string): Promise<StoreSyncOutcome> {
+  return await runStoreRound(storeId) ?? { storeId, skipped: "店铺不存在或正在同步" }
+}
+
 export async function syncDueStores(
   maxAgeMs: number,
-  opts: { enterpriseId?: string } = {},
+  opts: { enterpriseId?: string; running?: () => boolean; wait?: (ms: number) => Promise<void> } = {},
 ): Promise<StoreSyncOutcome[]> {
-  const rows = await db
-    .select()
-    .from(temuStores)
-    .where(opts.enterpriseId ? eq(temuStores.enterpriseId, opts.enterpriseId) : undefined)
-  const eligible = (s: (typeof rows)[number]) =>
-    s.enabled && !!s.accessTokenEncrypted && s.tokenState !== "invalid"
-  // 手动排队（不要求 syncEnabled，「立即同步」语义即跑一次）优先于常规轮：
-  // 常规轮整轮串行且可能被官方 4000004 限流拖长（逐品退避），用户在等的
-  // 排队店铺若排在轮尾要等整轮结束才认领
-  const flagged = rows.filter((s) => eligible(s) && s.syncRequestedAt != null)
-  const intervalDue = rows.filter(
-    (s) =>
-      eligible(s) &&
-      s.syncEnabled &&
-      (!s.lastSyncAt || Date.now() - s.lastSyncAt.getTime() >= maxAgeMs),
-  )
-  const due = [...flagged, ...intervalDue]
+  const due = await db.select({ id: temuStores.id }).from(temuStores).where(and(
+    opts.enterpriseId ? eq(temuStores.enterpriseId, opts.enterpriseId) : undefined, availableStore(), dueFilter(maxAgeMs)))
+    .orderBy(temuStores.syncRequestedAt, temuStores.id)
   const outcomes: StoreSyncOutcome[] = []
   for (const store of due) {
-    // 手动排队原子认领：清空成功才跑（防与常规轮/并发 tick 重复跑同一店）；
-    // 认领成功同时写运行标记 sync_started_at（与常规轮统一走 CAS 互斥释放）
-    if (store.syncRequestedAt != null) {
-      const claimed = await db
-        .update(temuStores)
-        .set({ syncRequestedAt: null, syncStartedAt: new Date() })
-        .where(and(eq(temuStores.id, store.id), isNotNull(temuStores.syncRequestedAt)))
-        .returning({ id: temuStores.id })
-      if (claimed.length === 0) continue
-    } else {
-      // 常规轮 CAS 认领：写 sync_started_at 成功才跑——多 worker 副本（docker-compose
-      // 默认 2 副本）与「正在运行的同步」互斥，防同店并发重复拉取；
-      // 认领超 30 分钟视为进程崩溃残留，可被重新抢占（超时自愈防卡死）
-      const claimed = await db
-        .update(temuStores)
-        .set({ syncStartedAt: new Date() })
-        .where(
-          and(
-            eq(temuStores.id, store.id),
-            or(
-              isNull(temuStores.syncStartedAt),
-              lt(temuStores.syncStartedAt, sql`now() - interval '30 minutes'`),
-            ),
-          ),
-        )
-        .returning({ id: temuStores.id })
-      if (claimed.length === 0) continue
-    }
-    // 逐店隔离：单店异常（token 密文损坏等预期外错误）记为该店失败 outcome，
-    // 不中断余下店铺的整轮同步
+    if (opts.running && !opts.running()) break
     try {
-      const outcome = await syncStore(store.id)
-      // skipped（演示店/凭证缺失等前置拦截）不走 syncStore 收尾更新，
-      // 补清运行认领防 30 分钟内被误锁
-      if (outcome.skipped) {
-        await db
-          .update(temuStores)
-          .set({ syncStartedAt: null })
-          .where(eq(temuStores.id, store.id))
-      }
+      const outcome = await runStoreRound(store.id, maxAgeMs, opts.enterpriseId)
+      if (!outcome) continue
       outcomes.push(outcome)
     } catch (err) {
-      console.error(
-        `[temu-sync] 店铺 ${store.id} 同步异常：`,
-        err instanceof Error ? err.message : err,
-      )
-      // fatal 伪源位承载整店级异常（syncStore 未及落到 per-source 日志的场景）
-      const failedStatus: TemuSyncStatus = {
-        ok: false,
-        startedAt: "",
-        finishedAt: new Date().toISOString(),
-        sources: {
-          fatal: { ok: false, error: (err instanceof Error ? err.message : String(err)).slice(0, 500) },
-        },
-      }
-      outcomes.push({ storeId: store.id, status: failedStatus })
-      // 落终态：排队用户的前端靠 lastSyncAt 推进 + lastSyncStatus 弹结果，
-      // 异常不落库会干等 8 分钟才超时；同时释放运行认领
-      try {
-        await recordSyncResult(store.id, "fatal", [""], new Date(failedStatus.finishedAt), syncErrorText(err))
-        await db
-          .update(temuStores)
-          .set({
-            lastSyncAt: new Date(),
-            lastSyncStatus: failedStatus,
-            syncStartedAt: null,
-            updatedAt: new Date(),
-          })
-          .where(eq(temuStores.id, store.id))
-      } catch (dbErr) {
-        console.error(
-          `[temu-sync] 店铺 ${store.id} 异常终态落库失败（运行认领靠 30 分钟超时自愈）：`,
-          dbErr instanceof Error ? dbErr.message : dbErr,
-        )
-      }
+      console.error("[temu-sync] 同步轮次未完成", store.id, syncErrorText(err))
+      continue
     }
-    // 多店连跑削峰：每店限速桶独立（官方口径 3qps/店铺），叠加突发会触发
-    // 网关 SYSTEM_EXCEPTION（实测瞬时、重试即恢复）——店间稍作停顿平滑聚合速率
-    if (store.id !== due[due.length - 1]?.id) {
-      await new Promise((r) => setTimeout(r, 2000))
-    }
+    if (store.id !== due.at(-1)?.id) await (opts.wait?.(2000) ?? new Promise(r => setTimeout(r, 2000)))
   }
   return outcomes
 }

@@ -31,6 +31,7 @@ async function main() {
     .map((r) => Number(r.productId))
     .filter(Number.isFinite)
   const built = await getTemuCallContext(store)
+  if ("error" in built) throw new Error(built.error)
   try {
     const env = await callTemuApi(
       "bg.glo.searchrec.ad.roas.pred",

@@ -118,6 +118,7 @@ export const selectionTasks = pgTable(
     cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
   },
   (t) => [
+    index("selection_unsettled_created").on(t.createdAt, t.id).where(sql`${t.actualCredits} is null`),
     index("st_ent_status").on(t.enterpriseId, t.status),
     index("st_ent_created").on(t.enterpriseId, t.createdAt),
     index("st_apify_run").on(t.apifyRunId),
