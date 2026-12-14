@@ -27,9 +27,10 @@ WORKDIR /app
 # patch 文件应用并校验哈希，缺失直接失败（增删补丁时与 workspace 同步维护）。
 COPY package.json pnpm-lock.yaml* pnpm-workspace.yaml ./
 COPY patches/ ./patches/
-# 显式把源传给 pnpm 11。大包在慢链路上允许更长的下载时间，重试复用已校验缓存。
+# pnpm 11.20 会把 --config.fetch-timeout 保留为字符串，导致 AbortSignal.timeout 拒绝请求。
+# 环境变量按数字解析，保留慢链路大包下载的 180 秒超时。
 RUN --mount=type=cache,id=hanxing-pnpm-v11,target=/pnpm/store \
-    pnpm --config.registry="${NPM_REGISTRY}" --config.fetch-timeout=180000 \
+    pnpm_config_fetch_timeout=180000 pnpm --config.registry="${NPM_REGISTRY}" \
     --config.store-dir=/pnpm/store --config.package-import-method=copy install --frozen-lockfile
 
 

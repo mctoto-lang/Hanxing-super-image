@@ -86,9 +86,10 @@ jobs:
           build_args=(--build-arg NODE_IMAGE=node:22-alpine --build-arg APK_MIRROR=dl-cdn.alpinelinux.org --build-arg NPM_REGISTRY=https://registry.npmjs.org)
           run_args=(--network host -e DATABASE_URL -e REDIS_URL -e AUTH_SECRET -e ENCRYPTION_KEY -e CRON_SECRET)
           docker build "${build_args[@]}" --target runner -t hanxing-web:ci .
-          web=$(docker run -d --rm "${run_args[@]}" -e HOSTNAME=127.0.0.1 hanxing-web:ci)
+          web=$(docker run -d --rm "${run_args[@]}" -e HOSTNAME=127.0.0.1 -e AUTH_TRUST_HOST=true hanxing-web:ci)
           trap 'docker stop "$web" >/dev/null || true' EXIT
           curl -fsS --retry 15 --retry-delay 2 --retry-all-errors http://127.0.0.1:3000/api/health
+          curl -fsS --max-time 10 http://127.0.0.1:3000/api/auth/session >/dev/null
           docker stop "$web"
           trap - EXIT
           docker build "${build_args[@]}" --target builder -t hanxing-worker:ci .
