@@ -3,7 +3,17 @@ import {
   defaultDeliverNum,
   expandGroupOutcome,
   isOfficiallyUndeliverable,
+  matchesStagingQuantities,
 } from "@/components/temu/ship-auto-create-default"
+
+it("建单预检按最新 SKU 和可发上限核对，单号仍在发货台也不能超量", () => {
+  const rows = [{ productSkuId: 1, skuDeliveryQuantityMaxLimit: 2 }, { productSkuId: 2, skuDeliveryQuantityMaxLimit: null }]
+  expect(matchesStagingQuantities(rows, { 1: 2, 2: 5 })).toBe(true)
+  expect(matchesStagingQuantities(rows, { 1: 3, 2: 5 })).toBe(false)
+  expect(matchesStagingQuantities(rows, { 1: 2, 3: 5 })).toBe(false)
+  expect(matchesStagingQuantities([rows[0], rows[0]], { 1: 2, 2: 5 })).toBe(false)
+  expect(matchesStagingQuantities([], {})).toBe(false)
+})
 
 describe("defaultDeliverNum（自动创建发货默认发货数）", () => {
   it("未手动调整：默认取官方可发上限（可超备货数，如 26/36 场景取 36）", () => {

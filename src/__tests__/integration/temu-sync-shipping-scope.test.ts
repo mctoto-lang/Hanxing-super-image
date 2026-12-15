@@ -3,14 +3,16 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest"
 import { and, eq, inArray } from "drizzle-orm"
 import { db } from "@/db/client"
 import { enterprises, users, temuApps, temuStores, temuProducts, temuSalesOverviews,
-  temuAdsDailies, temuShipOrders } from "@/db/schema"
+  temuAdsDailies, temuShipOrders, temuPriorityLinks, inventoryMovements, inventoryProducts, inventoryStocks, inventoryWarehouses } from "@/db/schema"
 import { MODULE_NAMES } from "@/db/schema/_shared"
 import { encrypt } from "@/lib/crypto"
 import { getTemuProductsPageAction, setTemuShippingMainAction } from "@/server/actions/temu"
 import {
-  getTemuShipOrdersAction, getShipExpressOptionsAction, getShipBoxMarkPrintUrlAction,
+  getReservationRowsAction, autoCreateShipOrderAction, createShipOrderAction, getTemuShipOrdersAction, getShipExpressOptionsAction, getShipBoxMarkPrintUrlAction,
   getShipBarcodePrintUrlAction, getShipExpressNoteAction, packingMatchAction, sendPackingAction,
 } from "@/server/actions/temu-ship"
+import { quoteReservationAction, sendReservationAction } from "@/server/actions/temu-reservation"
+import { prepareReservation } from "@/components/temu/ship-reservation-prep"
 import { recordSyncResult, syncErrorText } from "@/server/services/temu-sync-issues"
 import { temuDayStr } from "@/server/services/temu-time"
 
@@ -252,4 +254,226 @@ it("打包标签、运单标签和预约装箱只使用操作店的凭证", { ti
   expect(await pack(ids)).toMatchObject({ ok: true })
   expect(calls.find(call => call.type === "bg.shiporder.packing.send")?.deliveryOrderSnList).toEqual(ids)
   expect(new Set(calls.map(call => call.access_token))).toEqual(new Set(["test-2"]))
+})
+
+const receiptAddress = {
+  receiverName: "验收", phone: "00000000", provinceName: "省", provinceCode: 11,
+  cityName: "市", cityCode: 22, districtName: "区", districtCode: 33, detailAddress: "测试收货点",
+}
+const receipt = {
+  deliveryAddressId: 101, subWarehouseId: 601, receiveAddressInfo: receiptAddress,
+  productSkcId: 8123, isPrintBoxMark: true, deliverPackageNum: 1, deliverSkcNum: 1,
+}
+const slot = { bjDate: "2099-03-01", bjStartTime: "18:30", bjEndTime: "20:00" }
+const validTime = Date.parse(slot.bjDate + "T18:30:00+08:00")
+
+it("多店镜像按唯一商品匹配，建单批次只关联回执店的地址、商品和包裹", async () => {
+  const sn = "RESERVATION-MIRROR"
+  await db.insert(temuProducts).values({ storeId: y, productSkcId: "714151", productName: "所属店商品",
+    skcStatus: 1, lastSeenAt: new Date() })
+  await db.insert(temuShipOrders).values([x, y].map(storeId => ({
+    storeId, deliveryOrderSn: sn, productSkcId: 714151, deliveryAddressId: 101,
+    status: 0, contentHash: "mirror", capturedAt: stamp,
+  })))
+  const calls: string[] = []
+  vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+    calls.push(JSON.parse(init.body).access_token)
+    return Response.json({ success: true, result: [{ id: 101, addressLabel: "地址" }] })
+  }))
+  const scope = { store: x, stores: [x, y], statusPreset: "pending", deliveryOrderSn: sn }
+  expect(await getTemuShipOrdersAction(scope)).toMatchObject({ rows: [{ storeId: x, reservationStoreId: y }] })
+  calls.length = 0
+  const batch = [{ storeId: y, deliveryOrderSn: sn }]
+  expect(await getTemuShipOrdersAction({ ...scope, batch })).toMatchObject({
+    rows: [{ storeId: y, reservationStoreId: y, sourceStoreIds: [y] }],
+  })
+  expect(calls).not.toContain("test-0")
+  expect(await getTemuShipOrdersAction({ ...scope, batch: [...batch, { storeId: x, deliveryOrderSn: sn }] })).toMatchObject({ ok: false })
+})
+
+it("预约绑定收货地址、逐单包数和具体报价，混合批次只将已提交单列为受理", { timeout: 30_000 }, async () => {
+  const sns = ["QUOTE-A", "QUOTE-B"]
+  let count = 1
+  const writes: Array<{ thirdPartyDeliveryInfo: { predictId: number } }> = []
+  vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+    const body = JSON.parse(init.body)
+    if (body.type === "bg.shiporder.packing.send") writes.push(body)
+    const result: Record<string, unknown> = {
+      "bg.mall.address.get": [{ id: 101, addressLabel: "发货点" }],
+      "bg.shiporderv2.get": { list: (body.deliveryOrderSnList ?? []).map((sn: string) => ({
+        ...receipt, deliveryOrderSn: sn, status: 0, deliverPackageNum: sn === "QUOTE-A" ? count : 0,
+      })) },
+      "bg.shiporderv3.logisticsmatch.get": { list: [10, 20].map(predictId => ({
+        expressCompanyId: 321, expressCompanyName: "同公司多报价", predictId, channelScheduleTimeList: [slot],
+      })) },
+      "bg.shiporder.packing.send": { expressBatchSn: "B-QUOTE" },
+    }
+    return Response.json({ success: true, errorCode: 1000000, result: result[body.type] ?? {} })
+  }))
+  await getReservationRowsAction({ store: x, deliveryOrderSns: sns })
+  const input = { ...receipt, store: x, deliveryOrderSns: sns, totalPackageNum: 2, packageCounts: [1, 1],
+    predictTotalPackageWeight: 3000, predictVolume: "0.2" }
+  expect(await quoteReservationAction({ ...input, receiveAddressInfo: { ...receiptAddress, detailAddress: "另一地址" } })).toMatchObject({ ok: false })
+  expect(await quoteReservationAction({ ...input, packageCounts: [2, 1] })).toMatchObject({ ok: false })
+  const all = await quoteReservationAction(input)
+  if (!all.ok) throw new Error(all.error)
+  const args = { store: x, quoteId: all.quoteId, companyId: 321, pickup: validTime, skipInventory: true }
+  expect(await sendReservationAction(args)).toMatchObject({ ok: false })
+  count = 2
+  expect(await sendReservationAction({ ...args, optionIndex: 1 })).toMatchObject({ ok: false, error: expect.stringContaining("包裹") })
+  expect(writes).toHaveLength(0)
+  count = 1
+  await getReservationRowsAction({ store: x, deliveryOrderSns: sns })
+  const first = await quoteReservationAction({ ...input, deliveryOrderSns: [sns[0]], packageCounts: [1], totalPackageNum: 1 })
+  if (!first.ok) throw new Error(first.error)
+  expect(await sendReservationAction({ ...args, quoteId: first.quoteId, optionIndex: 1 })).toMatchObject({ ok: true })
+  expect(await sendReservationAction({ ...args, optionIndex: 1 })).toMatchObject({ ok: false, outcomes: [
+    { deliveryOrderSn: sns[0], state: "accepted" }, { deliveryOrderSn: sns[1], state: "skipped" },
+  ] })
+  expect(writes).toMatchObject([{ thirdPartyDeliveryInfo: { predictId: 20 } }])
+})
+
+// 真正经过按店限流、20 单回查和逐单 upsert，需等整条链结束后才能切换下一用例的 fetch。
+it("跨页定位只核对建单店，50+1 每批独立报价、按原参数提交，阻断跨店、超窗、重复和变更", { timeout: 60_000 }, async () => {
+  const ids = Array.from({ length: 51 }, (_, i) => "R-" + i)
+  const calls: Array<{ type: string; access_token: string; deliveryOrderSnList?: string[] }> = []
+  const sent = new Set<string>()
+  let changed = false
+  vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+    const body = JSON.parse(init.body)
+    calls.push(body)
+    if (body.type === "bg.shiporder.packing.send") {
+      for (const sn of body.deliveryOrderSnList) sent.add(sn)
+    }
+    const results: Record<string, unknown> = {
+      "bg.mall.address.get": [{ id: 101, addressLabel: "发货点" }],
+      "bg.shiporderv2.get": { list: (body.deliveryOrderSnList ?? []).map((sn: string) => ({
+        ...receipt, deliveryOrderSn: sn, status: sent.has(sn) && sn !== "R-50" ? 1 : 0, deliverSkcNum: changed ? 2 : 1,
+      })) },
+      "bg.shiporderv3.logisticsmatch.get": { list: [{ expressCompanyId: 123, expressCompanyName: "预约",
+        predictId: body.totalPackageNum === 50 ? 501 : 502, channelScheduleTimeList: [slot] }] },
+      "bg.shiporder.packing.send": { expressBatchSn: "batch" },
+    }
+    return Response.json({ success: true, errorCode: 1000000, result: results[body.type] ?? {} })
+  }))
+  const query = { store: x, stores: [x, y], fresh: true, statusPreset: "pending",
+    batch: ids.map(deliveryOrderSn => ({ storeId: y, deliveryOrderSn })) }
+  expect(await getTemuShipOrdersAction({ ...query, stores: [x] })).toMatchObject({ ok: false })
+  expect(calls).toHaveLength(0)
+  const list = await getTemuShipOrdersAction(query)
+  expect(list).toMatchObject({ ok: true, total: 51 })
+  if (!list.ok) throw new Error(list.error)
+  expect(list.rows).toHaveLength(20)
+  expect(new Set(list.matchingSns)).toEqual(new Set(ids))
+  expect(calls.filter(c => c.type === "bg.shiporderv2.get").map(c => c.deliveryOrderSnList?.length)).toEqual([20, 20, 11])
+  await db.insert(temuPriorityLinks).values({ enterpriseId: enterprise, storeId: y, productSkcId: "8123" })
+  expect(await getReservationRowsAction({ store: y, deliveryOrderSns: [ids[0]] }))
+    .toMatchObject({ ok: true, rows: [{ priorityShip: true, storeId: y }] })
+  expect(await getReservationRowsAction({ store: foreign, deliveryOrderSns: [ids[0]] })).toMatchObject({ ok: false })
+  async function quote(sns: string[], weight: number, volume: string) {
+    const result = await quoteReservationAction({ ...receipt, store: y, deliveryOrderSns: sns,
+      totalPackageNum: sns.length, predictTotalPackageWeight: weight, predictVolume: volume })
+    if (!result.ok) throw new Error(result.error)
+    return { store: y, quoteId: result.quoteId, companyId: 123, pickup: validTime, skipInventory: true }
+  }
+  const first = await quote(ids.slice(0, 50), 54000, "1.66")
+  const second = await quote(ids.slice(50), 2000, "0.21")
+  expect(await sendReservationAction({ ...second, pickup: validTime - 60000 })).toMatchObject({ ok: false })
+  expect(await sendReservationAction({ ...first, store: x })).toMatchObject({ ok: false })
+  changed = true
+  expect(await sendReservationAction(second)).toMatchObject({ ok: false, error: expect.stringContaining("变化") })
+  changed = false
+  expect(sent.size).toBe(0)
+  expect(await sendReservationAction(first)).toMatchObject({ ok: true, pendingSyncSns: [] })
+  expect(await sendReservationAction(second)).toMatchObject({ ok: true, pendingSyncSns: ["R-50"] })
+  expect(await sendReservationAction(second)).toMatchObject({ ok: false, uncertain: true })
+  const writes = calls.filter(c => c.type === "bg.shiporder.packing.send")
+  expect(writes).toHaveLength(2)
+  expect(writes).toMatchObject([
+    { deliveryOrderSnList: ids.slice(0, 50), predictPackageVolume: "1.66", thirdPartyDeliveryInfo: {
+      predictId: 501, expressPackageNum: 50, predictTotalPackageWeight: 54000, expectPickUpGoodsTime: validTime } },
+    { deliveryOrderSnList: ids.slice(50), predictPackageVolume: "0.21", thirdPartyDeliveryInfo: {
+      predictId: 502, expressPackageNum: 1, predictTotalPackageWeight: 2000, expectPickUpGoodsTime: validTime } },
+  ])
+  expect(new Set(calls.map(call => call.access_token))).toEqual(new Set(["test-2"]))
+})
+
+it("平台丢失建单、首次打包标签回执时，网络层和再次点击都不重复写入", { timeout: 20_000 }, async () => {
+  const sn = "timeout-label"
+  await db.insert(temuShipOrders).values({ storeId: x, deliveryOrderSn: sn,
+    isPrintBoxMark: false, status: 0, contentHash: "timeout", capturedAt: new Date() })
+  const calls: string[] = []
+  vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+    calls.push(JSON.parse(init.body).type)
+    throw new TypeError("fetch failed")
+  }))
+  const input = { store: x, groups: [{
+    deliveryAddressId: 101, subWarehouseId: 601, receiveAddressInfo: receiptAddress,
+    orders: [{ subPurchaseOrderSn: "timeout-create", deliverOrderDetailInfos: [{ productSkuId: 123, deliverSkuNum: 8 }],
+      packageInfos: [{ packageDetailSaveInfos: [{ productSkuId: 123, skuNum: 8 }] }] }],
+  }] }
+  const create = () => autoCreateShipOrderAction(input)
+  const label = () => getShipBoxMarkPrintUrlAction({ store: x, deliveryOrderSns: [sn] })
+  for (const request of [create, label]) {
+    expect(await request()).toMatchObject({ ok: false, error: expect.stringContaining("待核实") })
+    expect(await request()).toMatchObject({ ok: false })
+  }
+  expect(await createShipOrderAction({ ...input, store: y })).toMatchObject({ ok: false, error: expect.stringContaining("已操作") })
+  expect(calls).toEqual(["bg.shiporderv3.create", "bg.logistics.boxmarkinfo.get"])
+})
+
+it("跨主体库存分配只认主仓，成功两单扣两次，跳过单不申请标签或扣库存", { timeout: 30_000 }, async () => {
+  const [main, other] = await db.insert(inventoryWarehouses).values(["main", "other"].map(code =>
+    ({ enterpriseId: enterprise, code, name: code }))).returning()
+  const [product] = await db.insert(inventoryProducts).values({
+    enterpriseId: enterprise, name: "同货号", productCode: "B49", createdBy: session.id,
+  }).returning()
+  await db.insert(inventoryStocks).values([main, other].map(wh => ({
+    enterpriseId: enterprise, warehouseId: wh.id, productId: product.id, qty: wh.id === main.id ? 10 : 100,
+  })))
+  await db.insert(temuPriorityLinks).values([y, z].map(storeId => ({ enterpriseId: enterprise, storeId, productSkcId: "9001" })))
+  const orders = [x, y, z].map((storeId, i) => ({
+    storeId, confirmed: true, deliveryOrderSn: "PR-" + i, deliverSkcNum: i === 0 ? 4 : 6,
+    skcExtCode: i === 1 ? "B049" : "B49", deliveryOrderCreateTime: Date.now() - (4 - i) * 60000,
+  }))
+  const labels: string[] = [], sent: string[] = []
+  vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+    const body = JSON.parse(init.body)
+    if (body.type === "bg.logistics.boxmarkinfo.get") labels.push(...body.deliveryOrderSnList)
+    if (body.type === "bg.shiporder.packing.send") sent.push(...body.deliveryOrderSnList)
+    const results: Record<string, unknown> = {
+      "bg.mall.address.get": [{ id: 101, addressLabel: "发货点" }],
+      "bg.shiporderv2.get": { list: orders.filter(r => body.deliveryOrderSnList?.includes(r.deliveryOrderSn))
+        .map(row => ({ ...receipt, ...row, status: sent.includes(row.deliveryOrderSn) ? 1 : 0, productSkcId: 9001,
+          isPrintBoxMark: labels.includes(row.deliveryOrderSn) })) },
+      "bg.logistics.boxmarkinfo.get": "label-test-only",
+      "bg.shiporder.package.get": { packageInfo: [{ packageSn: "PK-" + body.deliveryOrderSn }] },
+      "bg.shiporderv3.logisticsmatch.get": { list: [{ expressCompanyId: 123, expressCompanyName: "预约",
+        predictId: 1, channelScheduleTimeList: [slot] }] },
+      "bg.shiporder.packing.send": { expressBatchSn: "batch-inventory" },
+    }
+    return Response.json({ success: true, errorCode: 1000000, result: results[body.type] ?? {} })
+  }))
+  const plan = await prepareReservation(orders, true, new Set(), vi.fn(), () => false)
+  expect(plan.issues).toMatchObject([{ deliveryOrderSn: "PR-2", reason: expect.stringContaining("缺 2 件") }])
+  expect(labels).toEqual(["PR-1", "PR-0"])
+  const balance = async () => (await db.select().from(inventoryStocks)
+    .where(and(eq(inventoryStocks.warehouseId, main.id), eq(inventoryStocks.productId, product.id))))[0]?.qty
+  expect(await balance()).toBe(10)
+  for (const group of plan.groups) {
+    const quote = await quoteReservationAction({ ...receipt, store: group.store, predictVolume: "0.2",
+      deliveryOrderSns: group.rows.map(r => r.deliveryOrderSn), totalPackageNum: 1, predictTotalPackageWeight: 2000 })
+    if (!quote.ok) throw new Error(quote.error)
+    const result = await sendReservationAction({ store: group.store, quoteId: quote.quoteId,
+      companyId: 123, pickup: validTime, skipInventory: false })
+    expect(result).toMatchObject({ ok: true })
+  }
+  expect(sent).toEqual(["PR-1", "PR-0"])
+  expect(await balance()).toBe(0)
+  const movements = await db.select().from(inventoryMovements).where(eq(inventoryMovements.productId, product.id))
+  expect(movements).toHaveLength(2)
+  expect(movements).toEqual(expect.arrayContaining([
+    expect.objectContaining({ refId: "PR-1", qtyBefore: 10, qtyChange: -6, qtyAfter: 4 }),
+    expect.objectContaining({ refId: "PR-0", qtyBefore: 4, qtyChange: -4, qtyAfter: 0 }),
+  ]))
 })

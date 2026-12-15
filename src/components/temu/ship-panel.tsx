@@ -74,6 +74,8 @@ import {
   openShipBoxMarkPage,
   requestShipBoxMark,
 } from "./ship-packing"
+import { ShipBatchNotice } from "./ship-batch-notice"
+import { selectedShipStores, uniqueTargets, type CreatedOrderResult, type ShipFocus, type ShipTarget } from "@/lib/temu/auto-shipment"
 import { AutoShipDialog } from "./ship-auto-ship-dialog"
 import { ChangeLogisticsDialog } from "./ship-change-logistics-dialog"
 import { TemuDateRangeFilter } from "./date-range-filter"
@@ -205,7 +207,9 @@ function DeliverInfoCell({ row }: { row: TemuShipOrderRow }) {
 /** 包裹号块：官方口径——打印商品打包标签前不显示包裹号，打印后显示「N 个包裹」+包裹号 */
 function PackageCell({ row }: { row: TemuShipOrderRow }) {
   if (row.isPrintBoxMark !== true || row.packageSns.length === 0) {
-    return <span className="text-[11px] text-muted-foreground">打印打包标签后显示</span>
+    return <span className="text-[11px] text-muted-foreground">
+      {row.isPrintBoxMark || row.status === 1 ? "包裹号待同步" : "生成打包标签后显示"}
+    </span>
   }
   return (
     <div className="space-y-0.5">
@@ -339,14 +343,15 @@ export function TemuShipPanel({ tabs, shops, apps, children }: {
   const inApp = React.useMemo(() => app ? shops.filter(s => s.appId === app) : shops, [shops, app])
   const single = inApp.find(s => s.id === params.get("store"))?.id ?? inApp[0]?.id
   const savedStores = params.get("shipStores")
-  const ids = React.useMemo(() => {
-    if (!multi || savedStores === null) return single ? [single] : []
-    const saved = new Set(savedStores.split(","))
-    return inApp.filter(s => saved.has(s.id)).map(s => s.id)
-  }, [multi, savedStores, inApp, single])
+  const [batch, setBatch] = React.useState<ShipFocus | null>(null)
+  const focus = view === "orders" && batch?.status === statusPreset ? batch : null
+  const ids = React.useMemo(() => selectedShipStores(inApp.map(s => s.id), single, multi,
+    savedStores, statusPreset === "pending" || !!focus), [multi, savedStores, inApp, single, statusPreset, focus])
   const operator = params.get("shipOperator")
-  const store = multi && operator && ids.includes(operator) ? operator : ids[0]
+  const store = multi && operator && ids.includes(operator) ? operator : single && ids.includes(single) ? single : ids[0]
   function updateFilters(changes: Record<string, string | null>, navigate = false) {
+    // 仅切换操作店用于补打时，保留当前批次及未处理单据。
+    if (Object.keys(changes).some(key => key !== "shipOperator")) setBatch(null)
     const url = new URL(window.location.href)
     for (const [key, value] of Object.entries(changes)) {
       if (value === null) url.searchParams.delete(key)
@@ -385,7 +390,8 @@ export function TemuShipPanel({ tabs, shops, apps, children }: {
             ids={ids}
             operator={store}
             multi={multi}
-            onSelect={id => updateFilters({ store: id, shipStores: null, shipOperator: null }, true)}
+            defaultMulti={multi && statusPreset === "pending" && savedStores === null}
+            onSelect={id => updateFilters({ store: id, shipStores: multi ? id : null, shipOperator: null }, true)}
             onApply={applyStores}
             onOperator={id => updateFilters({ shipOperator: id })}
           />
@@ -397,9 +403,21 @@ export function TemuShipPanel({ tabs, shops, apps, children }: {
           <ShipWorkspace key={`${store}:${savedStores ?? store}`} store={store} ids={ids} shops={shops}
             view={view} viewSwitch={viewSwitch} statusPreset={statusPreset}
             setStatusPreset={v => updateFilters({ shipStatus: v, store })} lastQueryRef={lastQueryRef}
-            onCreated={() => updateFilters({
-              shipView: "orders", shipStatus: "pending", store, shipStores: null, shipOperator: null,
-            })} />
+            focus={focus}
+            onFocus={next => {
+              if (next) {
+                const operationStore = next.status === "shipping" && !next.targets.some(r => r.storeId === store)
+                  ? next.targets[0]?.storeId ?? store : store
+                updateFilters({ shipView: "orders", shipStatus: next.status, store, shipOperator: operationStore })
+              }
+              setBatch(next)
+            }}
+            onCreated={results => {
+              updateFilters({ shipView: "orders", shipStatus: "pending", store, shipStores: null, shipOperator: store })
+              const targets = uniqueTargets((results ?? []).filter(r => r.ok)
+                .map(r => ({ storeId: store, deliveryOrderSn: r.sn, confirmed: true })))
+              if (targets.length) setBatch({ status: "pending", targets, creationIssues: results?.filter(r => !r.ok) })
+            }} />
         ) : (
           <Card><CardHeader>{viewSwitch}<p className="text-sm text-muted-foreground">请选择要查看的店铺。</p></CardHeader></Card>
         )}
@@ -410,7 +428,10 @@ export function TemuShipPanel({ tabs, shops, apps, children }: {
 
 type ShipWorkspaceProps = {
   store: string; ids: string[]; shops: ShipStoreOption[]; view: "orders" | "staging"; viewSwitch: React.ReactNode
-  statusPreset: string; setStatusPreset: (v: string) => void; lastQueryRef: React.RefObject<string | null>; onCreated: () => void
+  statusPreset: string; setStatusPreset: (v: string) => void; lastQueryRef: React.RefObject<string | null>
+  onCreated: (results?: CreatedOrderResult[]) => void
+  focus: ShipFocus | null
+  onFocus: (next: ShipFocus | null) => void
 }
 
 type ShipSearch = { field: string; keyword: string }
@@ -422,7 +443,7 @@ function ShipWorkspace(props: ShipWorkspaceProps) {
 }
 
 function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPreset, setStatusPreset, lastQueryRef, onCreated,
-  appliedSearch, setAppliedSearch }: ShipWorkspaceProps & { appliedSearch: ShipSearch; setAppliedSearch: (search: ShipSearch) => void }) {
+  focus, onFocus, appliedSearch, setAppliedSearch }: ShipWorkspaceProps & { appliedSearch: ShipSearch; setAppliedSearch: (search: ShipSearch) => void }) {
   const [page, setPage] = React.useState(1)
   const [pageSize, setPageSize] = React.useState(20)
   /** 共享搜索条（按钮/回车触发提交；空关键词=清除筛选）——draft 两态防逐键重查 */
@@ -450,9 +471,11 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
   // 待装箱/待仓库收货勾选批量操作
   const [selSns, setSelSns] = React.useState<Set<string>>(new Set())
   const [packingRows, setPackingRows] = React.useState<TemuShipOrderRow[] | null>(null)
-  /** 自动发货向导行（仅拦待装箱；可跨收货仓——弹窗内按收货仓分组逐组合并发货，
-   *  未打印单在确认发货后先请求打印锁定，入口不再弹件数确认） */
-  const [reserveRows, setReserveRows] = React.useState<TemuShipOrderRow[] | null>(null)
+  const [reserveRows, setReserveRows] = React.useState<ShipTarget[] | null>(null)
+  const pageTargets = React.useRef(new Map<string, ShipTarget>())
+  const initializedBatch = React.useRef<ShipFocus | null>(null)
+  const batchOrders = React.useMemo(() => focus?.targets.map(({ storeId, deliveryOrderSn }) =>
+    ({ storeId, deliveryOrderSn })), [focus])
 
   // 行内操作
   const [cancelingSn, setCancelingSn] = React.useState<string | null>(null)
@@ -464,7 +487,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
   /** 打印商品打包标签两步确认（图2：继续打印/先发货后打印；图3：件数锁定二次确认）；
    *  then=「批量装箱发货」入口遇未打印单直弹图3（跳过图2），确认锁定并刷新后自动
    *  继续打开原弹窗（kind 标记目标；续接用刷新后的最新行，不用勾选快照）。
-   *  自动预约发货不再走这里——件数锁定移到向导内点「自动发货」之后执行 */
+   *  自动预约在通过库存预检后自动生成标签，不弹此确认框 */
   const [boxMarkConfirm, setBoxMarkConfirm] = React.useState<{
     sns: string[]
     then?: { kind: "packing" }
@@ -481,7 +504,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
    *  与「错误置空列表」口径一致，保证 await load(...) 不悬挂） */
   const load = React.useCallback((opts?: { fresh?: boolean }): Promise<TemuShipOrderRow[]> => {
     if (!store) return Promise.resolve([])
-    const kw = appliedSearch.keyword.trim()
+    const kw = batchOrders ? "" : appliedSearch.keyword.trim()
     const seq = ++loadSeqRef.current
     return new Promise((resolve) => {
       startLoading(async () => {
@@ -490,7 +513,8 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
           const r = await getTemuShipOrdersAction({
             store,
             stores: ids,
-            warehouseStore,
+            batch: batchOrders,
+            warehouseStore: batchOrders ? undefined : warehouseStore,
             page,
             pageSize,
             statusPreset,
@@ -498,22 +522,38 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
             subPurchaseOrderSn: appliedSearch.field === "subSn" && kw ? kw : undefined,
             deliveryOrderSn: appliedSearch.field === "sn" && kw ? kw : undefined,
             expressDeliverySn: appliedSearch.field === "expressSn" && kw ? kw : undefined,
-            warehouseId: warehouseId ?? undefined,
-            expressCompanyId: expressCompanyId ?? undefined,
+            warehouseId: batchOrders ? undefined : warehouseId ?? undefined,
+            expressCompanyId: batchOrders ? undefined : expressCompanyId ?? undefined,
             // 预约取货时间范围仅待仓库收货视图生效（to 空选按单日处理）
             pickupFrom:
-              statusPreset === "shipping" && pickupRange?.from
+              !batchOrders && statusPreset === "shipping" && pickupRange?.from
                 ? toBjDay(pickupRange.from)
                 : undefined,
             pickupTo:
-              statusPreset === "shipping" && pickupRange?.from
+              !batchOrders && statusPreset === "shipping" && pickupRange?.from
                 ? toBjDay(pickupRange.to ?? pickupRange.from)
                 : undefined,
-            fresh: opts?.fresh ? true : undefined,
+            fresh: opts?.fresh || (focus && initializedBatch.current !== focus) ? true : undefined,
           })
           if (r.ok) out = r.rows
           if (seq === loadSeqRef.current) {
             if (r.ok) {
+              for (const row of r.rows) {
+                const id = row.reservationStoreId
+                pageTargets.current.set(row.deliveryOrderSn, {
+                  deliveryOrderSn: row.deliveryOrderSn, storeId: id ?? row.storeId, confirmed: !!id,
+                })
+              }
+              if (focus && initializedBatch.current !== focus) {
+                initializedBatch.current = focus
+                if (focus.status === "pending" && !focus.results) {
+                  const matching = new Set(r.matchingSns)
+                  setSelSns(matching)
+                  if (matching.size < focus.targets.length) {
+                    toast.warning(`${focus.targets.length - matching.size} 单未核实为待装箱，未自动勾选，请刷新核对`)
+                  }
+                }
+              }
               setRows(r.rows)
               setTotal(r.total)
               setError(null)
@@ -532,7 +572,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
         }
       })
     })
-  }, [store, ids, page, pageSize, statusPreset, appliedSearch, warehouseId, warehouseStore, expressCompanyId, pickupRange])
+  }, [store, ids, page, pageSize, statusPreset, appliedSearch, warehouseId, warehouseStore, expressCompanyId, pickupRange, batchOrders, focus])
 
   // 进入「发货单列表」即拉实时单（action 内：裸查最新一页落库 + 当前页单号核对；
   // 待装箱等新单无须等 15 分钟同步）；此后视图内翻页/状态筛选/仓库筛选/搜索提交与切店
@@ -545,10 +585,12 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
     if (opts) void load(opts)
   }, [load, view, ids, lastQueryRef])
 
-  // 切状态/店铺/视图清空勾选
+  // 建单回执包含完整单号，不能以当前页替代本批。普通切换清空上一次勾选。
   React.useEffect(() => {
+    pageTargets.current.clear()
     setSelSns(new Set())
-  }, [statusPreset, store, view])
+    setPage(1)
+  }, [statusPreset, store, view, focus])
 
   // 待装箱/待仓库收货行「需要打印条码」标记：发货单含已建档且条码为空（未预贴）的货号
   React.useEffect(() => {
@@ -560,16 +602,17 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
       return
     }
     let active = true
-    void getShipOrdersNeedingBarcodeAction({ sns, stores: ids }).then((r) => {
-      if (active && r.ok) setBarcodeSns(new Set(r.sns))
-    })
+    const batch = focus ? rows.map(({ storeId, deliveryOrderSn }) => ({ storeId, deliveryOrderSn })) : undefined
+    void getShipOrdersNeedingBarcodeAction({ sns, stores: ids, batch }).then(r => {
+      if (active) setBarcodeSns(new Set(r.ok ? r.sns : []))
+    }).catch(() => { if (active) setBarcodeSns(new Set()) })
     return () => { active = false }
-  }, [rows, ids])
+  }, [rows, ids, focus])
 
   // 发货仓库筛选选项（随店拉取；切店重置选中仓库，避免跨店残留无效 addrId）
   React.useEffect(() => {
     setWarehouseId(null)
-    if (view !== "orders") {
+    if (view !== "orders" || focus) {
       setWarehouseOptions([])
       return
     }
@@ -584,13 +627,13 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
     return () => {
       cancelled = true
     }
-  }, [ids, shops, view])
+  }, [ids, shops, view, focus])
 
   // 物流商筛选选项（切店重置选择；计数按当前 状态/预约日期/仓库 筛选上下文联动刷新——
   // 「按结果显示数量」口径，用户改筛选后徽标数随之变化）
   React.useEffect(() => {
     setExpressCompanyId(null)
-    if (view !== "orders") {
+    if (view !== "orders" || focus) {
       setExpressOptions([])
       return
     }
@@ -613,7 +656,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
     return () => {
       cancelled = true
     }
-  }, [store, ids, view, statusPreset, pickupRange, warehouseId, warehouseStore])
+  }, [store, ids, view, statusPreset, pickupRange, warehouseId, warehouseStore, focus])
 
 
   if (view === "staging") {
@@ -622,11 +665,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
         store={store}
         storeName={shops.find(s => s.id === store)?.name}
         viewSwitch={viewSwitch}
-      onCreated={() => {
-        // 切到列表视图即触发一次实时拉取（shipListLoadOpts：进入视图 fresh）
-        onCreated()
-        setPage(1)
-      }}
+        onCreated={onCreated}
       />
     )
   }
@@ -634,7 +673,12 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
   const ownRows = rows.filter(r => r.storeId === store)
   const selectedRows = ownRows.filter(r => selSns.has(r.deliveryOrderSn))
   const sources = (row: TemuShipOrderRow) => ids.length > 1 && (
-    <p className="mb-1 text-xs font-medium">{row.sourceStoreIds.map(id => shops.find(s => s.id === id)?.name).join(" / ")}</p>
+    <p className="mb-1 text-xs font-medium">
+      {row.sourceStoreIds.map(id => shops.find(s => s.id === id)?.name).join(" / ")}
+      {row.status === 0 && row.sourceStoreIds.length > 1 && <span className="block text-muted-foreground">
+        {row.reservationStoreId ? "自动预约使用 " + shops.find(s => s.id === row.reservationStoreId)?.name : "自动预约将跳过，请单独选店"}
+      </span>}
+    </p>
   )
   const selWarehouses = new Set(selectedRows.map((r) => r.subWarehouseId ?? 0))
   const mixedWarehouse = selWarehouses.size > 1
@@ -646,8 +690,10 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
   const clusterView = !isPendingView
   /** 勾选列与批量条只在待装箱/待仓库收货出现（官方两视图才有批量操作） */
   const selectable = isPendingView || isShippingView
-  const allPageSelected = ownRows.length > 0 && ownRows.every((r) => selSns.has(r.deliveryOrderSn))
-  const somePageSelected = ownRows.some((r) => selSns.has(r.deliveryOrderSn))
+  const selectableRows = isPendingView ? rows : ownRows
+  const manualBlocked = isPendingView && selectedRows.length !== selSns.size
+  const allPageSelected = selectableRows.length > 0 && selectableRows.every((r) => selSns.has(r.deliveryOrderSn))
+  const somePageSelected = selectableRows.some((r) => selSns.has(r.deliveryOrderSn))
 
   /** 聚簇视图（已发货后各状态）：按物流批次聚簇（保持首现顺序、组内原顺序；无批次号
    *  行各自成组——「全部状态」里的待装箱单也走此兜底）。同批次多行时「发货批次/
@@ -677,12 +723,12 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
     if (!isPendingView) return []
     const groups: Array<{ key: string; from: string; to: string; sns: string[] }> = []
     const byKey = new Map<string, { from: string; to: string; sns: string[] }>()
-    for (const r of ownRows) {
-      const key = `${r.deliveryAddressId ?? 0}-${r.subWarehouseId ?? 0}`
+    for (const r of selectableRows) {
+      const key = `${r.storeId}-${r.deliveryAddressId ?? 0}-${r.subWarehouseId ?? 0}`
       let g = byKey.get(key)
       if (!g) {
         g = {
-          from: r.deliveryAddressLabel ?? (r.deliveryAddressId != null ? `地址${r.deliveryAddressId}` : "未设发货仓"),
+          from: (ids.length > 1 ? (shops.find(s => s.id === r.storeId)?.name ?? "") + " · " : "") + (r.deliveryAddressLabel ?? (r.deliveryAddressId != null ? `地址${r.deliveryAddressId}` : "未设发货仓")),
           to: r.subWarehouseName ?? `收货仓${r.subWarehouseId ?? "?"}`,
           sns: [],
         }
@@ -897,7 +943,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
 
   /** 打开官方商品条码打印页（skuIds 所属单号由调用方传入；成功打开才标绿勾） */
   const printBarcodePage = async (skuIds: number[], sns: string[]) => {
-    if (await openShipBarcodePrint(store, skuIds, ids.length > 1)) {
+    if (await openShipBarcodePrint(store, skuIds, !!focus || ids.length > 1)) {
       markPrinted("barcode", sns)
       void load({ fresh: true })
     }
@@ -905,16 +951,16 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
 
   const batchPrintBarcode = () => {
     const contrib = selectedRows.filter((r) => r.productSkuIds.some((v) => v > 0))
-    const ids = [...new Set(contrib.flatMap((r) => r.productSkuIds).filter((v) => v > 0))]
-    if (ids.length === 0) return
+    const skuIds = [...new Set(contrib.flatMap((r) => r.productSkuIds).filter((v) => v > 0))]
+    if (skuIds.length === 0) return
     // schema productSkuIds 单次上限 200：先去重再分批打印（顺序 await 开窗避免弹窗拦截；
     // 单批失败已在 openShipBarcodePrint 内 toast 该批错误并继续其余批）。
     // 绿勾按「该单全部 SKU 均已成功打开打印页」标记（同款 SKU 跨单去重共享）
     void (async () => {
       const done = new Set<number>()
-      for (let i = 0; i < ids.length; i += 200) {
-        const batch = ids.slice(i, i + 200)
-        if (await openShipBarcodePrint(store, batch, ids.length > 1)) batch.forEach((id) => done.add(id))
+      for (let i = 0; i < skuIds.length; i += 200) {
+        const batch = skuIds.slice(i, i + 200)
+        if (await openShipBarcodePrint(store, batch, !!focus || ids.length > 1)) batch.forEach((id) => done.add(id))
       }
       const marked = contrib
         .filter((r) => r.productSkuIds.filter((v) => v > 0).every((id) => done.has(id)))
@@ -1024,16 +1070,15 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
     setPackingRows(sel)
   }
 
-  /** 自动预约发货入口：仅拦「须为待装箱」。可跨收货仓多选（弹窗内按收货仓分组逐组合并发货）；
-   *  未打印箱唛的单不在入口锁定——确认发货后由向导先请求打印（件数锁定）再发货 */
   const openAutoReserve = () => {
-    const sel = selectedRows
-    if (sel.length === 0) return
-    if (sel.some((r) => r.status !== 0)) {
-      toast.error("仅「待装箱发货」状态的单据可装箱发货")
+    const known = new Map(focus?.targets.map(target => [target.deliveryOrderSn, target]))
+    const selected = [...selSns].map(sn => known.get(sn) ?? pageTargets.current.get(sn))
+    const targets = selected.filter((row): row is ShipTarget => !!row && ids.includes(row.storeId))
+    if (!targets.length || targets.length !== selSns.size) {
+      toast.error("部分勾选单据已不在选店范围，请刷新后重新勾选")
       return
     }
-    setReserveRows(sel)
+    setReserveRows(targets)
   }
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
@@ -1064,6 +1109,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
               ))}
             </SelectContent>
           </Select>
+          {!focus && <>
           <Select
             items={[
               { value: "__all__", label: "全部仓库" },
@@ -1121,8 +1167,9 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
             searching={loading}
             className="w-72"
           />
+          </>}
           <div className="ml-auto flex items-center gap-2">
-            {isShippingView && (
+            {!focus && isShippingView && (
               <TemuDateRangeFilter
                 placeholder="预约取货日期"
                 value={pickupRange}
@@ -1138,14 +1185,15 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
             </Button>
           </div>
         </div>
+        {focus && <ShipBatchNotice batch={focus} shops={shops} visible={total} retry={setReserveRows} update={onFocus} exit={() => onFocus(null)} />}
         {isPendingView && (
           /* 官方橙色发货提醒条 */
           <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
-            发货提醒：请先打印商品打包标签再装箱发货；超时未发货的发货单将被平台自动取消，备货单会被移出发货台。
+            点击自动预约发货后，系统会生成缺少的打包标签并锁定件数，即使退出也会保留。请核对数量，避免发货单超时取消。
           </div>
         )}
         <p className="text-xs text-muted-foreground">
-          进入本页与「刷新」会实时拉取官方最新单（最新一页落库 + 当前页单号核对并收敛已移除的单）；历史单据由后台同步兜底。共 {total} 单。
+          {focus ? "仅显示本批单据，刷新可核对平台最新状态。" : "进入页面或点击刷新时核对最新发货单，历史单据由后台同步。"}共 {total} 单。
         </p>
       </CardHeader>
       {/* 双轴滚动且滚动条可见（对齐商品信息页口径）：宽表横向拖滚动条查看，
@@ -1190,7 +1238,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
                     variant="outline"
                     size="sm"
                     className="h-8 text-xs"
-                    disabled={loading || selSns.size === 0}
+                    disabled={loading || (manualBlocked && ids.length > 1) || selSns.size === 0}
                     onClick={() => {
                       if (isShippingView) {
                         // 待仓库收货：分批开官方打印页补打，全部批次结束后统一标绿勾+实时刷新一次
@@ -1208,7 +1256,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
                     className="h-8 text-xs"
                     onClick={batchPrintBarcode}
                     // 批量条码只打当前页选中行（selectedRows）；仅他页有勾选时置灰，避免点击无响应
-                    disabled={loading || selectedRows.length === 0}
+                    disabled={loading || manualBlocked || selectedRows.length === 0}
                   >
                     批量打印商品条码
                   </Button>
@@ -1235,8 +1283,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
                         size="sm"
                         className="h-8 text-xs"
                         onClick={openAutoReserve}
-                        // 可跨收货仓：仅他页有勾选时当前页无可发货行，置灰而非点击静默返回
-                        disabled={loading || selectedRows.length === 0}
+                        disabled={loading || !selSns.size}
                       >
                         <Zap className="size-3.5" /> 自动预约发货
                       </Button>
@@ -1245,7 +1292,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
                         className="h-8 text-xs"
                         onClick={openPacking}
                         // 批量装箱发货仍要求同收货仓；仅他页有勾选时当前页无可装箱行，置灰而非点击静默返回
-                        disabled={loading || mixedWarehouse || selectedRows.length === 0}
+                        disabled={loading || manualBlocked || mixedWarehouse || selectedRows.length === 0}
                       >
                         批量装箱发货
                       </Button>
@@ -1254,6 +1301,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
                 </div>
                 <span className="ml-auto whitespace-nowrap">
                   已选 {selSns.size} 单
+                  {manualBlocked && <span className="text-muted-foreground"> · 跨店或跨页请使用自动预约</span>}
                   {isPendingView && mixedWarehouse && (
                     <span className="text-orange-600 dark:text-orange-400">
                       {" "}· 跨收货仓（自动预约发货将按收货仓分组合并发货；批量装箱发货须分批）
@@ -1269,7 +1317,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
                     {selectable && (
                       <TableHead className="w-8">
                         <Checkbox
-                          disabled={ownRows.length === 0}
+                          disabled={selectableRows.length === 0}
                           checked={allPageSelected}
                           indeterminate={!allPageSelected && somePageSelected}
                           // 部分勾选（半选「-」态）或全选时点击 = 取消全部；
@@ -1278,7 +1326,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
                             setSelSns((s) => {
                               if (allPageSelected || somePageSelected) return new Set()
                               const n = new Set(s)
-                              ownRows.forEach((r) => n.add(r.deliveryOrderSn))
+                              selectableRows.forEach((r) => n.add(r.deliveryOrderSn))
                               return n
                             })
                           }
@@ -1470,7 +1518,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
                         {selectable && (
                           <TableCell>
                             <Checkbox
-                              disabled={r.storeId !== store}
+                              disabled={!isPendingView && r.storeId !== store}
                               checked={selSns.has(r.deliveryOrderSn)}
                               onCheckedChange={() => toggleSelRow(r.deliveryOrderSn)}
                               aria-label={`选择 ${r.deliveryOrderSn}`}
@@ -1559,12 +1607,21 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
       {/* 自动预约发货（自动发货向导：按收货仓分组预览 → 严格口径选物流 → 逐组合并发货带进度） */}
       {reserveRows && (
         <AutoShipDialog
-          store={store}
-          rows={reserveRows}
-          onClose={() => setReserveRows(null)}
-          onDone={() => {
-            setSelSns(new Set())
+          shops={shops}
+          targets={reserveRows}
+          onClose={() => {
+            setReserveRows(null)
             void load({ fresh: true })
+          }}
+          onDone={results => {
+            setReserveRows(null)
+            setSelSns(new Set())
+            const merged = new Map(focus?.results?.map(r => [r.deliveryOrderSn, r]))
+            for (const result of results) merged.set(result.deliveryOrderSn, result)
+            const all = [...merged.values()]
+            const accepted = all.filter(r => r.state === "accepted")
+            onFocus({ status: accepted.length ? "shipping" : "pending",
+              targets: accepted.length ? accepted : all, results: all, creationIssues: focus?.creationIssues })
           }}
         />
       )}

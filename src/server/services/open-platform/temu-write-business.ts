@@ -14,6 +14,9 @@ type BusinessResult = { receipt: Record<string, unknown>; rejected?: OpenApiErro
 function checked<T extends { ok: boolean; error?: string }>(result: T): Exclude<T, { ok: false }> {
   if (result.ok) return result as Exclude<T, { ok: false }>
   const error = result.error ?? ""
+  if (error.includes("单据已操作或正在处理中")) {
+    throw new OpenApiError(409, "shipment_creation_in_progress", "备货单正在建单或之前的结果待核实，请先查发货单，勿重复创建")
+  }
   if (/最低件数|每个包裹.*最少|单包.*至少/.test(error)) {
     throw new OpenApiError(409, "minimum_package_quantity", "TEMU 要求该单分箱中单 SKU 每箱至少 5 件，箱内可省略数量为 0 的 SKU")
   }

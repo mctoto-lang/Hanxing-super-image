@@ -1,6 +1,7 @@
 "use client"
 
 import * as React from "react"
+import { ShipStorePicker, type ShipStoreOption } from "./ship-store-picker"
 import { useRouter } from "next/navigation"
 import { Medal, X } from "lucide-react"
 import { DashRing } from "@/components/ui/dash-ring"
@@ -45,53 +46,25 @@ import type {
  * （@/components/chart-area-interactive、@/components/section-cards）。
  */
 
-const ALL_STORES = "__all__"
-
-/** 店铺切换下拉（URL 驱动：选值跳转 /temu?tab=&store=，保持服务端渲染数据流）。
- *  items 供 SelectValue 显示中文标签——不传时 base-ui 会显示原始 value（UUID）。
- *  allowAll=false 时不提供「全部店铺」（发品等必须落到具体店的 tab） */
-export function TemuStoreSelect({
-  tab,
-  current,
-  stores,
-  allowAll = true,
-  app,
-}: {
+/** 保持各页的单店/全部店铺规则，统一按主体分组。 */
+export function TemuStoreSelect({ tab, current, stores, allowAll = true, app }: {
   tab: string
   current?: string
-  stores: { id: string; name: string }[]
+  stores: ShipStoreOption[]
   allowAll?: boolean
-  /** 应用（主体）筛选（URL ?app= 透传：切店时保持应用维度） */
   app?: string
 }) {
   const router = useRouter()
-  const items = [
-    ...(allowAll ? [{ value: ALL_STORES, label: "全部店铺" }] : []),
-    ...stores.map((s) => ({ value: s.id, label: s.name })),
-  ]
+  const selected = current || (allowAll ? undefined : stores[0]?.id)
   return (
-    <Select
-      items={items}
-      value={current || (allowAll ? ALL_STORES : stores[0]?.id ?? "")}
-      onValueChange={(v) => {
-        const p = new URLSearchParams({ tab })
-        if (v && v !== ALL_STORES) p.set("store", v)
-        if (app) p.set("app", app)
-        router.push(`/temu?${p.toString()}`)
+    <ShipStorePicker shops={stores} ids={selected ? [selected] : []} operator={selected} allowAll={allowAll}
+      onSelect={id => {
+        const params = new URLSearchParams({ tab })
+        if (id) params.set("store", id)
+        if (app) params.set("app", app)
+        router.push(`/temu?${params.toString()}`)
       }}
-    >
-      <SelectTrigger className="h-8 w-44 text-xs" aria-label="切换店铺">
-        <SelectValue placeholder={allowAll ? "全部店铺" : "选择店铺"} />
-      </SelectTrigger>
-      <SelectContent>
-        {allowAll && <SelectItem value={ALL_STORES}>全部店铺</SelectItem>}
-        {stores.map((s) => (
-          <SelectItem key={s.id} value={s.id}>
-            {s.name}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
+    />
   )
 }
 

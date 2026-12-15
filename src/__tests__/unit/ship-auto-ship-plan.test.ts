@@ -129,7 +129,7 @@ describe("projectStock（扣减后库存累计）", () => {
     expect(m.get("C")).toEqual({ before: 5, after: 0, short: false })
   })
 
-  it("扣减后为负 = 库存不足；后续同货号单在已不足的余量上继续累计", () => {
+  it("缺货单跳过，后续同货号单仍可使用原余量", () => {
     const m = projectStock(
       [
         row({ deliveryOrderSn: "A", skcExtCode: "B050", deliverSkcNum: 8 }),
@@ -138,7 +138,7 @@ describe("projectStock（扣减后库存累计）", () => {
       stock,
     )
     expect(m.get("A")).toEqual({ before: 5, after: -3, short: true })
-    expect(m.get("B")).toEqual({ before: -3, after: -4, short: true })
+    expect(m.get("B")).toEqual({ before: 5, after: 4, short: false })
   })
 
   it("未建档货号（接口返回 totalQty=0、shipState=null 的行）/ 无货号：不参与库存联动（null）", () => {

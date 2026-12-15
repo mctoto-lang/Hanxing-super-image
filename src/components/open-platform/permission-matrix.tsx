@@ -1,7 +1,7 @@
 "use client"
 
 import { generationKinds, generationLabels } from "@/lib/open-platform/generation-catalog"
-import { changeLogistics } from "@/lib/open-platform/shipment-logistics"
+import { changeLogistics, logisticsHistory } from "@/lib/open-platform/shipment-logistics"
 import { Table, TableBody, TableHeader, TableRow } from "@/components/ui/table"
 import { Checkbox } from "@/components/ui/checkbox"
 import { useRouter } from "next/navigation"
@@ -279,6 +279,7 @@ export function ConnectionPermissions({ connection, options, canGrantStock, summ
                   <th scope="row" className="border-t border-r px-3 py-3 text-left font-medium [overflow-wrap:anywhere] sm:px-4">
                     {action.label}
                     {action.id === changeLogistics && <span className="mt-1 block text-xs font-normal text-muted-foreground">含比价和整批提交，需同店查询发货单</span>}
+                    {action.id === logisticsHistory && <span className="mt-1 block text-xs font-normal text-muted-foreground">可查本企业同店其他连接的改约及新旧运单，仅限只读</span>}
                     <span className="mt-1 block sm:hidden"><ConfirmationLabel action={action} /></span>
                   </th>
                   <td className="hidden border-t px-1 text-center sm:table-cell"><ConfirmationLabel action={action} /></td>

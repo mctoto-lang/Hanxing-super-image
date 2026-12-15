@@ -5,7 +5,7 @@ import { z } from "zod"
 import { MarketingPageLayout } from "@/components/marketing/marketing-page-layout"
 import { CodeSamples, type CodeSample } from "@/components/open-platform/code-samples"
 import { HttpMethodLabel, ToolDirectory } from "@/components/open-platform/tool-directory"
-import { actionNames, connectionLimit, isOpenAction, openActions, platformPaths, stdioClientConfig, type OpenAction } from "@/lib/open-platform/catalog"
+import { actionNames, connectionLimit, isOpenAction, mcpSharedActions, openActions, platformPaths, stdioClientConfig, type OpenAction } from "@/lib/open-platform/catalog"
 import { generationTools, generationToolNames, isGenerationTool, type GenerationTool } from "@/lib/open-platform/generation-catalog"
 import { directoryHref, readDirectoryFilters, type DirectoryEntry } from "@/lib/open-platform/docs-directory"
 import { businessTools, businessNames, isBusinessTool, type BusinessTool } from "@/lib/open-platform/mcp-business"
@@ -19,7 +19,7 @@ const featured: OpenAction[] = [
   "temu_get_overview", "access_get_scope", "operations_get_receipt",
 ]
 const entries: DirectoryEntry[] = [...featured, ...actionNames.filter(name => !featured.includes(name))].map(name => {
-  const { title, group, method, path, description } = openActions[name]
+  const { title, group, method, path, description } = mcpSharedActions[name]
   return { name, title, group, method, path: platformPaths.rest + path, description }
 })
 for (const name of businessNames) {
@@ -66,7 +66,7 @@ function ActionArticle({ name, backHref }: { name: OpenAction | GenerationTool |
   const business = isBusinessTool(name)
   const guide = business ? businessGuide(name) : null
   const action = business ? { ...businessTools[name], method: "MCP" as const, path: platformPaths.mcp } : media ? { ...generationTools[name], group: "成员生成", method: "MCP" as const, path: platformPaths.mcp,
-    permission: name === "generation_submit_image" ? "generation.image" : name === "generation_submit_video" ? "generation.video" : "图片或视频生成权限" } : openActions[name]
+    permission: name === "generation_submit_image" ? "generation.image" : name === "generation_submit_video" ? "generation.video" : "图片或视频生成权限" } : mcpSharedActions[name]
   const input = z.toJSONSchema(action.input, { io: "input" })
   const fields = Object.entries(input.properties ?? {})
   const resultFields = documentedFields(z.toJSONSchema(action.output))

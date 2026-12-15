@@ -372,7 +372,7 @@ interface RegisteredShipOrder {
   deliveryOrderSn: string
   subPurchaseOrderSn: string
   skcId: string
-  /** 0=待装箱 → packing.send 后 2=已发货；cancel 置 5=已取消 */
+  /** 0=待装箱 → 平台预约后 1=待仓库收货，其他方式 2=已发货；cancel 置 5=已取消 */
   status: number
   subWarehouseId: number
   deliveryAddressId: number | null
@@ -636,14 +636,14 @@ function writeSuccess(type: string, params: Record<string, unknown>) {
     return { deliveryOrders: sns.map((deliveryOrderSn) => ({ deliveryOrderSn })) }
   }
   // 对齐真实出参 {expressBatchSn}（sendPackingAction 读批次号回显；dataKey 是打印接口
-  // 的出参），并推进登记单 0→2 已发货：按单号回查 upsert 后离开待装箱、不可反复发货
+  // 的出参），并推进登记单到待仓库收货或已发货：按单号回查 upsert 后离开待装箱、不可反复发货
   if (type === "bg.shiporder.packing.send") {
     const expressBatchSn = `DEMOBATCH${Date.now() % 100000}`
     const now = Date.now()
     for (const sn of Array.isArray(params.deliveryOrderSnList) ? params.deliveryOrderSnList : []) {
       const reg = registeredShipOrders.get(String(sn))
-      if (reg && reg.status < 2) {
-        reg.status = 2
+      if (reg && reg.status === 0) {
+        reg.status = params.deliverMethod === 2 ? 1 : 2
         reg.deliverTime = now
         reg.expressBatchSn = expressBatchSn
       }
@@ -716,6 +716,10 @@ const READ_ROUTES: Record<string, (p: Record<string, unknown>) => unknown> = {
       })),
     }
   },
+  "bg.shiporder.packing.match": (p) => ({
+    skuSumWeight: Array.isArray(p.deliveryOrderSnList) ? p.deliveryOrderSnList.length * 1200 : null,
+    ableUsePlatformExpress: true, deliveryOrderSnNotPrintBox: [],
+  }),
   "bg.shiporder.staging.get": staging,
   "bg.shiporder.receiveaddressv2.get": receiveAddressGroups,
   "bg.mall.address.get": () => [{ id: 501, addressLabel: "义乌国际仓" }, { id: 502, addressLabel: "深圳宝安仓" }],
@@ -738,7 +742,8 @@ const READ_ROUTES: Record<string, (p: Record<string, unknown>) => unknown> = {
         minSupplierChargeAmount: 4.55,
         maxSupplierChargeAmount: 4.78,
         courierTimeType: 1,
-        channelScheduleTimeList: [],
+        channelScheduleTimeList: [{ bjDate: new Date(Date.now() + 32 * 3600000).toISOString().slice(0, 10),
+          bjStartTime: "16:30", bjEndTime: "19:00" }],
         pickupMethod: 0,
         predictId: 9001,
       },
@@ -748,7 +753,8 @@ const READ_ROUTES: Record<string, (p: Record<string, unknown>) => unknown> = {
         minSupplierChargeAmount: 3.2,
         maxSupplierChargeAmount: 3.6,
         courierTimeType: 99,
-        channelScheduleTimeList: [],
+        channelScheduleTimeList: [{ bjDate: new Date(Date.now() + 32 * 3600000).toISOString().slice(0, 10),
+          bjStartTime: "16:30", bjEndTime: "19:00" }],
         pickupMethod: 0,
         predictId: 9002,
       },

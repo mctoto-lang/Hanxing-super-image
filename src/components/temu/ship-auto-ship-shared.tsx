@@ -41,9 +41,8 @@ export interface GroupRuntime {
   error: string | null
   weightKg: string
   volume: string
-  /** 官方未返回体积，按 0.01 兜底 */
-  volumeFallback: boolean
-  option: TemuShipLogisticsOption | null
+  quoteId: string | null
+  option: (TemuShipLogisticsOption & { optionIndex: number }) | null
   pickTimeMs: number | null
 }
 
@@ -52,7 +51,7 @@ export const DEFAULT_RUNTIME: GroupRuntime = {
   error: null,
   weightKg: "",
   volume: "",
-  volumeFallback: false,
+  quoteId: null,
   option: null,
   pickTimeMs: null,
 }

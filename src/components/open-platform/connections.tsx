@@ -24,7 +24,7 @@ import {
   bindOpenGenerationMember, createOpenConnection, deleteOpenConnection, revealOpenConnectionKey, revokeOpenConnection, rotateOpenConnectionKey,
   setOpenConnectionEnabled, type listOpenConnections, type listOpenTemuAppOptions,
 } from "@/server/actions/open-platform"
-import { changeLogistics } from "@/lib/open-platform/shipment-logistics"
+import { changeLogistics, logisticsHistory } from "@/lib/open-platform/shipment-logistics"
 import { temuActions, type TemuAppGrant } from "@/lib/open-platform/temu-catalog"
 
 type Connection = Awaited<ReturnType<typeof listOpenConnections>>[number]
@@ -210,6 +210,7 @@ export function CreateOpenConnection({ canGrantStock, options, empty }: { canGra
                   }} />
                 <span>{temuActions[action].title}
                   {action === changeLogistics && <span className="block text-xs text-muted-foreground">含比价和整批提交，需同店查询发货单</span>}
+                  {action === logisticsHistory && <span className="block text-xs text-muted-foreground">可查本企业同店其他连接的改约及新旧运单，仅限只读</span>}
                 </span>
               </label>
             })}</div>

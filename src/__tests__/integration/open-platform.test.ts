@@ -531,7 +531,16 @@ describe("企业开放平台", () => {
       for (const clientTool of discovered.filter((t: { annotations: { readOnlyHint: boolean } }) => t.annotations.readOnlyHint)) {
         const name = clientTool.name as keyof typeof openActions
         const http = catalog.paths[openActions[name].path]!.get!
-        expect(clientTool.inputSchema.properties).toEqual(Object.fromEntries(http.parameters!.map(p => [p.name, p.schema])))
+        const sharedInputs = Object.fromEntries(http.parameters!.map(p => [p.name, p.schema]))
+        if (name === "temu_list_shipments") {
+          expect(sharedInputs).not.toHaveProperty("expressDeliverySnSuffix")
+          expect(clientTool.inputSchema.properties).toEqual({ ...sharedInputs, expressDeliverySnSuffix: expect.objectContaining({ type: "string" }) })
+        } else expect(clientTool.inputSchema.properties).toEqual(sharedInputs)
+        if (name === "temu_list_shipments" || name === "operations_get_receipt") {
+          expect(clientTool.outputSchema).toEqual(z.toJSONSchema(outputSchema(name, "mcp")))
+          expect(JSON.stringify(clientTool.outputSchema)).toContain(name === "temu_list_shipments" ? "expressBatchSn" : "logisticsSnapshots")
+          continue
+        }
         expect(clientTool.outputSchema).toEqual(http.responses["200"].content["application/json"].schema)
       }
       for (const action of temuActionNames) {
@@ -766,6 +775,7 @@ describe("企业开放平台", () => {
     const upstream = "TEMU-TEST-REQUEST"
     const video = { vid: "open-video", coverUrl: imageUrls[0], videoUrl: "https://video.temu.com/example.mp4", width: 800, height: 800 }
     let shipmentStatus = 0
+    let loseCreateReceipt = false
     let packingFailure: "timeout" | "temporary" | "rejected" | undefined
     const calls: Array<Record<string, unknown>> = []
     vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
@@ -773,6 +783,7 @@ describe("企业开放平台", () => {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>
       if (body.access_token !== token) throw Error("测试禁止发送任何真实凭证")
       calls.push(body)
+      if (body.type === "bg.shiporderv3.create" && loseCreateReceipt) throw new DOMException("模拟建单超时", "AbortError")
       if (body.type === "bg.shiporder.packing.send") {
         if (packingFailure === "timeout") throw new DOMException("模拟连接中断", "AbortError")
         if (packingFailure === "temporary" || packingFailure === "rejected") {
@@ -867,6 +878,19 @@ describe("企业开放平台", () => {
       expect(await receipt(again.operationId)).toMatchObject({ state: "rejected", error: { code: "shipment_already_submitted" } })
       expect(writeCount("bg.shiporder.packing.send")).toBe(1)
 
+      // 明确成功后可继续拆单。下一次丢失回执后，即使换 operationId 也不能重发。
+      loseCreateReceipt = true
+      const splitOrder = { order: { ...exampleInputs.temu_create_ship_order.order, subPurchaseOrderSn: purchaseSn } }
+      const split = input("temu_create_ship_order", splitOrder)
+      expect((await submit("temu_create_ship_order", split)).status).toBe(202)
+      await drain()
+      expect(await receipt(split.operationId)).toMatchObject({ state: "uncertain" })
+      const retry = input("temu_create_ship_order", splitOrder)
+      expect((await submit("temu_create_ship_order", retry)).status).toBe(202)
+      await drain()
+      expect(await receipt(retry.operationId)).toMatchObject({ state: "rejected", error: { code: "shipment_creation_in_progress" } })
+      expect(writeCount("bg.shiporderv3.create")).toBe(2)
+
       expect(await complete("temu_publish_from_template", { templateId: template.id })).toMatchObject({ productId: "22002" })
       expect(calls.find(body => body.type === "bg.glo.goods.add")).toMatchObject({ productName: "模板示例新品" })
       expect(await complete("temu_update_carousel")).toMatchObject({ productId: "1001", imageCount: 5, mediaStatus: "submitted" })
@@ -937,7 +961,7 @@ describe("企业开放平台", () => {
       await updateModulesAction({ enterpriseId: own, modules: ["inventory", "open_platform"] })
       session.id = owner
     }
-  }, 45_000)
+  }, 75_000)
   it("自研应用授权随启用店铺生效，旧授权在明确调整前维持原范围", async () => {
     session.id = admin
     await updateModulesAction({ enterpriseId: own, modules: ["open_platform", "temu", "temu_products"] })

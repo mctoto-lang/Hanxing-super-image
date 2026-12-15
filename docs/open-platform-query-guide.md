@@ -53,7 +53,7 @@
 
 在开放平台的「MCP 工具」连接列表进入「工具权限」，选择对应自研应用，在 TEMU 履约下同时勾选「查询发货单」和「修改预约物流」。保存后刷新客户端工具列表，用 `access_get_scope` 核对实际操作店铺。新权限 `temu.shipments.change_logistics` 默认关闭，一次授权同时开放预览和提交。仅 MCP 支持，REST 与 OpenAPI 不增加接口。
 
-1. 用 `temu_list_shipments` 按完整 `expressDeliverySn` 定位发货单，不附加日期过滤。读取全部 `nextPage`，在授权店铺中确定实际操作店铺。跨店镜像只选一店。
+1. 用 `temu_list_shipments` 在所选授权店铺查发货单，不附加日期过滤。完整运单传 `expressDeliverySn`。仅有尾号时传 `expressDeliverySnSuffix`，例如 `"0037"`。两者互斥。尾号限末 4 或 5 位数字或字母，保留前导零，忽略字母大小写。读完全部 `nextPage`，列出候选店铺、完整运单、发货单、批次和预约时间。跨店镜像只选一店。多个候选先让用户选定，禁止凭尾号改约。尾号参数和返回的批次号仅 MCP 支持。
 2. 调用 `temu_preview_shipment_logistics`。下面是虚构的改时间示例，省略 `expressCompanyId` 优先沿用原公司。只换公司时传用户选定的 `expressCompanyId`，省略 `pickupAt` 尝试保留原预约。
 
 ```json
@@ -75,6 +75,20 @@
 ```
 
 4. `pending` 仅表示已排队。用 `operations_get_receipt` 传原 `operationId` 回查，核对 `receipt.expressBatchSn` 和 `receipt.logisticsSnapshots` 中每张原发货单的公司、运单号及取货时间。结果为 `uncertain` 时只回查，不换操作号重发。明确拒绝且条件已变化时重新预览确认。改约保留原发货地址及包裹数量，不重新装箱或扣库存。
+
+### 从原运单追溯历次改约
+
+在「工具权限 → TEMU 履约」单独授予「查询物流改约历史」(`temu.shipments.logistics_history.read`)。该权限允许不同连接读取同企业、同操作店铺的 MCP 改约记录，不授予改约、实时查询或查看他人完整回执的权限。单凭发货单查询或改约权限也不能读取这份跨连接历史。
+
+```json
+{"name":"temu_list_shipment_logistics_history","arguments":{"storeId":"<操作店铺ID>","expressDeliverySnSuffix":"0037"}}
+```
+
+传一个店铺和一种查询条件，可用发货单号 `deliveryOrderSn`、完整原运单或已核实的新运单 `expressDeliverySn`、运单尾号 `expressDeliverySnSuffix`。无需原操作号。结果按登记时间倒序，每页 20 条，按 `nextPage` 翻页，按发货单号分组，同一批次的多张发货单共用 `recordId`。例如同一张单从 A 改为 B 再改为 C，用 A、B 或 C 均可查到两次改约。
+
+- `previousWaybill` 和 `previousPickupAt` 是改约前的运单和预约时间。`requestedPickupAt` 是申请时间段的取货时间。
+- 仅在成功核实后返回该次的 `currentWaybill` 和 `currentPickupAt`，运单号可能不变。排队、拒绝、待核实均不展示为已生效。待核实时由原连接按原操作号回查，历史查询本身不触发平台请求。
+- 记录来自已保存的 MCP 改约回执。网页或外部平台另行改约可能改变当前运单。继续改约前须用发货单号重新查最新快照，再用完整运单号实时预览。
 
 ## 分别查询今日预约取货和今日发货统计
 

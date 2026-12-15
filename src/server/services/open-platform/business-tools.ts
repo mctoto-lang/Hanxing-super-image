@@ -9,8 +9,9 @@ import { OpenApiError, type OpenRequest } from "./access"
 import { runLocalOperation } from "./local-operation"
 import { lockProductionAccess, requestProductionReceipt } from "./production-review"
 import { executeTemuQuery } from "./temu-queries"
-import { changeLogistics, previewLogistics } from "@/lib/open-platform/shipment-logistics"
+import { changeLogistics, logisticsHistory, previewLogistics } from "@/lib/open-platform/shipment-logistics"
 import { previewShipmentLogistics } from "./shipment-logistics"
+import { readLogisticsHistory } from "./shipment-queries"
 import { queueTemuOperation } from "./temu-operations"
 
 async function writeProduction(context: OpenRequest, action: ProductionWrite, raw: unknown) {
@@ -48,6 +49,7 @@ async function writeProduction(context: OpenRequest, action: ProductionWrite, ra
 
 async function dispatch(context: OpenRequest, action: BusinessTool, raw: unknown) {
   const { enterpriseId } = context.actor
+  if (action === logisticsHistory) return readLogisticsHistory(context, raw)
   if (action === previewLogistics) return previewShipmentLogistics(context, raw)
   if (action === changeLogistics) return queueTemuOperation(context, action, raw)
   if (isMcpTemu(action)) return executeTemuQuery(context, action, raw)

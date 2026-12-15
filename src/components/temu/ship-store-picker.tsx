@@ -26,7 +26,7 @@ function OptionName({ name }: { name: string }) {
 }
 
 export function ShipSubjectSelect({ apps, app, onChange }: {
-  apps: TemuAppBrief[]
+  apps: Pick<TemuAppBrief, "id" | "name" | "storeCount">[]
   app?: string
   onChange: (app: string | null) => void
 }) {
@@ -57,21 +57,23 @@ export function ShipSubjectSelect({ apps, app, onChange }: {
   )
 }
 
-export function ShipStorePicker({ shops, ids, operator, multi, onSelect, onApply, onOperator }: {
+export function ShipStorePicker({ shops, ids, operator, multi = false, defaultMulti, allowAll, onSelect, onApply, onOperator }: {
   shops: ShipStoreOption[]
   ids: string[]
   operator?: string
-  multi: boolean
+  multi?: boolean
+  defaultMulti?: boolean
+  allowAll?: boolean
   onSelect: (id: string) => void
-  onApply: (ids: string[]) => void
-  onOperator: (id: string) => void
+  onApply?: (ids: string[]) => void
+  onOperator?: (id: string) => void
 }) {
   const [open, setOpen] = React.useState(false)
   const [view, setView] = React.useState<"single" | "multi" | "operator">("single")
   const [draft, setDraft] = React.useState<string[]>([])
   const current = shops.find(shop => shop.id === operator)
   const multipleSelected = ids.length > 1
-  const triggerLabel = multipleSelected ? `已选 ${ids.length} 家` : current?.name ?? "请选择店铺"
+  const triggerLabel = multipleSelected ? `已选 ${ids.length} 家` : current?.name ?? (allowAll ? "全部店铺" : multi ? "未选店铺" : "请选择店铺")
   const groups = new Map<string | null, ShipStoreOption[]>()
   for (const shop of shops) {
     if (view === "operator" && !ids.includes(shop.id)) continue
@@ -82,20 +84,23 @@ export function ShipStorePicker({ shops, ids, operator, multi, onSelect, onApply
   const optionClass = cn(styles.option, "flex w-full items-center gap-2 rounded-md px-2 py-1 text-left hover:bg-muted focus-within:bg-muted")
 
   function selectShop(id: string) {
-    if (view === "operator") onOperator(id)
+    if (view === "operator") onOperator?.(id)
     else onSelect(id)
     setOpen(false)
   }
 
   return (
     <Popover open={open} onOpenChange={nextOpen => {
-      if (nextOpen) setView("single")
+      if (nextOpen) {
+        setDraft(ids)
+        setView(multi && (defaultMulti || multipleSelected || !ids.length) ? "multi" : "single")
+      }
       setOpen(nextOpen)
     }}>
       <TooltipHint text={multipleSelected ? `${triggerLabel} · 操作店铺 ${current?.name ?? ""}` : triggerLabel}>
         <PopoverTrigger
-          aria-label={`选择发货店铺，${triggerLabel}`}
-          render={<Button variant="outline" className="w-48 min-w-0 shrink justify-between gap-1 px-1.5 text-xs" disabled={!shops.length} />}
+          aria-label={`选择店铺，${triggerLabel}`}
+          render={<Button variant="outline" className="w-48 min-w-0 shrink justify-between gap-1 px-1.5 text-xs" disabled={!shops.length && !allowAll} />}
         >
           <span className="min-w-0 flex-1 truncate text-left">{triggerLabel}</span>
           {!multipleSelected && current?.isShippingMain && <Badge variant="secondary" className="hidden shrink-0 @sm:inline-flex" aria-label="发货主店铺">主店</Badge>}
@@ -103,7 +108,7 @@ export function ShipStorePicker({ shops, ids, operator, multi, onSelect, onApply
         </PopoverTrigger>
       </TooltipHint>
       <PopoverContent align="end" className="max-h-(--available-height) max-w-[calc(100vw_-_1rem)]">
-        <PopoverTitle className="sr-only">选择发货店铺</PopoverTitle>
+        <PopoverTitle className="sr-only">选择店铺</PopoverTitle>
         {multi && (
           <div className="flex shrink-0 items-center gap-2 border-b pb-2">
             <Button size="sm" variant={view === "multi" ? "secondary" : "ghost"} aria-pressed={view === "multi"} onClick={() => {
@@ -117,6 +122,12 @@ export function ShipStorePicker({ shops, ids, operator, multi, onSelect, onApply
           </div>
         )}
         <div className="min-h-0 max-h-72 space-y-2 overflow-y-auto">
+          {allowAll && (
+            <button type="button" className={optionClass} aria-pressed={!operator} onClick={() => selectShop("")}>
+              <OptionName name="全部店铺" />
+              {!operator && <Check aria-hidden="true" className="size-4 shrink-0" />}
+            </button>
+          )}
           {[...groups].map(([appId, group]) => (
             <div key={appId ?? "demo"}>
               <div className={cn(styles.option, "flex px-2 py-1 text-xs text-muted-foreground")}>
@@ -149,9 +160,10 @@ export function ShipStorePicker({ shops, ids, operator, multi, onSelect, onApply
         </div>
         {view === "multi" && (
           <div className="flex shrink-0 justify-between border-t pt-2">
+            <Button variant="ghost" size="sm" onClick={() => setDraft(shops.map(shop => shop.id))}>全选</Button>
             <Button variant="ghost" size="sm" onClick={() => setDraft([])}>清空</Button>
             <Button size="sm" onClick={() => {
-              onApply(shops.filter(shop => draft.includes(shop.id)).map(shop => shop.id))
+              onApply?.(shops.filter(shop => draft.includes(shop.id)).map(shop => shop.id))
               setOpen(false)
             }}>应用</Button>
           </div>

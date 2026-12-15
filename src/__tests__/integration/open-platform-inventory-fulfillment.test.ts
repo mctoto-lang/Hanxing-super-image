@@ -13,7 +13,7 @@ import { permissionGroups, openOperations, receiptRequests } from "@/db/schema"
 import { listProductionReviews, decideProductionReview } from "@/server/actions/production-review"
 import { reviewProductionReceipt } from "@/server/services/open-platform/production-review"
 import { permissionSummary } from "@/server/services/open-platform/permission-summary"
-import { changeLogistics, previewLogistics } from "@/lib/open-platform/shipment-logistics"
+import { changeLogistics, logisticsHistory, previewLogistics } from "@/lib/open-platform/shipment-logistics"
 import { processOpenTemuQueueOnce } from "@/server/services/open-platform/temu-write-worker"
 import { temuLogisticsConfig } from "@/db/schema/temu"
 import { setOpenConnectionScopes, revokeOpenConnection, deleteOpenConnection, setReceiptApprovers, setOpenConnectionEnabled, updateOpenGrantMatrix, listOpenCalls } from "@/server/actions/open-platform"
@@ -812,6 +812,95 @@ describe("MCP 履约工具", () => {
     expect(await db.select().from(openOperations).where(eq(openOperations.connectionId, id))).toHaveLength(0)
   })
 
+  it("MCP 运单末 4 至 5 位匹配保留前导零，只查所选店铺，按最新快照去重后分页", async () => {
+    const { key } = await connection([], [storeA, storeB].map(storeId => ({ storeId, action: "temu_list_shipments" })))
+    const base = { storeIds: [storeA, storeB], expressDeliverySnSuffix: "0037" }
+    const list = async (args: object) => (await mcp(key, "temu_list_shipments", args)).structuredContent.data
+    const old = new Date("2026-01-01T00:00:00Z"), recent = new Date("2026-01-02T00:00:00Z")
+    await ship(storeA, "TAIL-MIRROR", { expressDeliverySn: "F-10037", capturedAt: old })
+    await ship(storeB, "TAIL-MIRROR", { expressDeliverySn: "F-20089", capturedAt: recent })
+    await ship(storeA, "TAIL-RECHECKED", { expressDeliverySn: "F-19998", capturedAt: recent })
+    await ship(storeB, "TAIL-RECHECKED", { expressDeliverySn: "F-29999", capturedAt: old, syncedAt: new Date("2026-01-03T00:00:00Z") })
+    await ship(storeB, "TAIL-B", { expressDeliverySn: "OTHER-00037", expressBatchSn: "BATCH-B" })
+    await ship(storeC, "TAIL-C", { expressDeliverySn: "HIDDEN-00037" })
+    await ship(storeA, "TAIL-MIDDLE", { expressDeliverySn: "F-003710" })
+    for (let i = 0; i < 20; i++) await ship(storeA, "TAIL-A-" + i, { expressDeliverySn: "F-a0037", expressBatchSn: "BATCH-A" })
+    const p1 = await list(base), p2 = await list({ ...base, page: 2 })
+    expect([p1.total, p1.totalPackages, p1.nextPage, p2.nextPage]).toEqual([21, 21, 2, null])
+    const orders = [...p1.items, ...p2.items]
+    expect(new Set(orders.map(r => r.deliveryOrderSn)).size).toBe(21)
+    expect(orders).toContainEqual(expect.objectContaining({ storeId: storeB, deliveryOrderSn: "TAIL-B", expressBatchSn: "BATCH-B" }))
+    expect(await list({ ...base, expressDeliverySnSuffix: "A0037" })).toMatchObject({ total: 20, nextPage: null })
+    expect(await list({ ...base, expressDeliverySnSuffix: "9998" })).toMatchObject({ total: 0 })
+    expect(await list({ ...base, expressDeliverySnSuffix: "9999" })).toMatchObject({ items: [{ storeId: storeB, deliveryOrderSn: "TAIL-RECHECKED" }] })
+    expect(await list({ storeId: storeA, expressDeliverySnSuffix: "10037" })).toMatchObject({ total: 1 })
+    expect(await list({ storeId: storeA, expressDeliverySn: "0037" })).toMatchObject({ total: 0 })
+    expect((await mcp(key, "temu_list_shipments", { ...base, storeIds: [storeA, storeC] })).isError).toBe(true)
+    expect((await mcp(key, "temu_list_shipments", { ...base, expressDeliverySn: "F-a0037" })).isError).toBe(true)
+    expect((await rest(key, "temu/shipments?storeId=" + storeA + "&expressDeliverySnSuffix=0037")).status).toBe(400)
+  })
+
+  it("物流历史按同企业同操作店授权，原单、现单和尾号可追溯多次改约，不泄露其他回执字段", async () => {
+    const source = await connection([], [{ storeId: storeA, action: "temu_list_shipments" }, { storeId: storeA, action: changeLogistics }])
+    const auditor = await connection([], [{ storeId: storeA, action: logisticsHistory }])
+    const [foreign] = await db.insert(openConnections).values({ enterpriseId: tenants[1]!, name: "异企", scopes: [],
+      createdBy: randomUUID(), keyHash: keyDigest(newConnectionKey()) }).returning()
+    const make = (day: number, old: string, current: string, state: "succeeded" | "uncertain" | "rejected" = "succeeded") => ({
+      enterpriseId, connectionId: source.id, action: changeLogistics, operationId: randomUUID(), parameterHash: "test", storeId: storeA,
+      createdAt: new Date(Date.UTC(2026, 0, day)), state, payload: { secret: "内部参数" },
+      receipt: { previousBatchSn: "OLD-" + day, previousWaybill: old, previousCompany: "原物流", previousPickupAt: null,
+        deliveryOrderSns: ["TRACE-ONE"], selected: { expressCompanyName: "新物流", pickupAt: "2026-01-07T13:00:00+08:00" },
+        logisticsSnapshots: [{ deliveryOrderSn: "TRACE-ONE", expressBatchSn: "NEW-" + day, expressDeliverySn: current,
+          expressCompany: "新物流", pickupAt: "2026-01-07T13:00:00+08:00", capturedAt: "2026-01-06T12:00:00+08:00" }],
+        unrelated: "禁止外显" },
+    })
+    const first = make(1, "OLD-00037", "MID-67890")
+    first.receipt.deliveryOrderSns.push("TRACE-TWO")
+    first.receipt.logisticsSnapshots.unshift({ ...first.receipt.logisticsSnapshots[0]!, deliveryOrderSn: "TRACE-TWO", expressDeliverySn: "OTHER-5678" })
+    await db.insert(openOperations).values([first, make(2, "MID-67890", "NEW-Z0123"),
+      make(3, "NEW-Z0123", "UNCONFIRMED-1234", "uncertain"), make(4, "NEW-Z0123", "REJECTED-2345", "rejected"),
+      { ...make(1, "OLD-00037", "HIDDEN-STORE"), storeId: storeB },
+      { ...make(1, "OLD-00037", "HIDDEN-TENANT"), enterpriseId: tenants[1]!, connectionId: foreign!.id },
+      { ...make(1, "OLD-00037", "HIDDEN-ACTION"), action: "temu_confirm_shipment" }])
+    const args = { storeId: storeA, deliveryOrderSn: "TRACE-ONE" }
+    const query = async (params: object) => {
+      const response = await mcp(auditor.key, logisticsHistory, { storeId: storeA, ...params })
+      expect(response.isError, response.content[0].text).not.toBe(true)
+      return response.structuredContent.data.items
+    }
+    expect((await mcp(auditor.key)).tools.map((t: { name: string }) => t.name)).toEqual(["access_get_scope", logisticsHistory])
+    expect((await rest(auditor.key, "access")).data.stores).toEqual([])
+    expect((await mcp(source.key, logisticsHistory, args)).isError).toBe(true)
+    expect((await mcp(auditor.key, logisticsHistory, { ...args, storeId: storeB })).isError).toBe(true)
+    expect((await mcp(auditor.key, "operations_get_receipt", { operationId: first.operationId })).isError).toBe(true)
+    const history = await query(args)
+    expect(history).toMatchObject([
+      { state: "rejected", currentWaybill: null, currentPickupAt: null },
+      { state: "uncertain", currentWaybill: null, currentBatchSn: null, capturedAt: null },
+      { state: "succeeded", previousWaybill: "MID-67890", currentWaybill: "NEW-Z0123", currentPickupAt: "2026-01-07T13:00:00+08:00" },
+      { state: "succeeded", previousWaybill: "OLD-00037", currentWaybill: "MID-67890" },
+    ])
+    for (const secret of [source.id, first.operationId, "内部参数", "禁止外显", "HIDDEN-", "UNCONFIRMED-", "REJECTED-"]) {
+      expect(JSON.stringify(history)).not.toContain(secret)
+    }
+    expect(await query({ expressDeliverySn: "NEW-Z0123" })).toEqual(history)
+    expect(await query({ expressDeliverySnSuffix: "z0123" })).toEqual(history)
+    expect(await query({ expressDeliverySnSuffix: "0037" })).toHaveLength(5)
+    expect(await query({ expressDeliverySn: "OLD-00037" })).toHaveLength(5)
+    expect(await query({ expressDeliverySn: "OTHER-5678" })).toMatchObject([{ deliveryOrderSn: "TRACE-TWO" }])
+    expect(await query({ expressDeliverySnSuffix: "1234" })).toEqual([])
+    expect(await updateOpenGrantMatrix([{ connectionId: auditor.id, kind: "temu", storeId: storeA, action: logisticsHistory, granted: false }])).toEqual({ ok: true })
+    expect((await mcp(auditor.key, logisticsHistory, args)).isError).toBe(true)
+    expect((await mcp(auditor.key)).tools.map((t: { name: string }) => t.name)).toEqual(["access_get_scope"])
+    const [shop] = await db.select({ appId: temuStores.appId }).from(temuStores).where(eq(temuStores.id, storeA))
+    const grant = { connectionId: auditor.id, kind: "temu-app", appId: shop!.appId, action: logisticsHistory }
+    expect(await updateOpenGrantMatrix([{ ...grant, granted: true }])).toEqual({ ok: true })
+    expect(await query(args)).toEqual(history)
+    expect(await query({ ...args, storeId: storeB })).toMatchObject([{ currentWaybill: "HIDDEN-STORE" }])
+    expect(await updateOpenGrantMatrix([{ ...grant, granted: false }])).toEqual({ ok: true })
+    expect((await mcp(auditor.key, logisticsHistory, args)).isError).toBe(true)
+  })
+
   it("物流改约仅同店双授权有效，撤回任一项后工具发现、回执和队列同步收紧", async () => {
     const { key, id } = await connection([], [
       { storeId: storeA, action: changeLogistics }, { storeId: storeB, action: "temu_list_shipments" },
@@ -973,6 +1062,16 @@ describe("MCP 履约工具", () => {
     expect((await mcp(mirror.key, changeLogistics, mirrorOp)).isError).toBe(true)
     expect(done.receipt.logisticsSnapshots).toHaveLength(21)
     expect(done.receipt.logisticsSnapshots[0].expressDeliverySn).toBe("TRACK-NEW")
+    const follower = await connection([], [{ storeId: storeA, action: logisticsHistory }])
+    const trace = async (page: number) => (await mcp(follower.key, logisticsHistory,
+      { storeId: storeA, expressDeliverySn: "TRACK-NEW", page })).structuredContent.data
+    const p1 = await trace(1)
+    expect(p1.nextPage).toBe(2)
+    expect(p1.items).toHaveLength(20)
+    expect(p1.items[0]).toMatchObject({ previousWaybill: "TRACK", currentWaybill: "TRACK-NEW",
+      previousPickupAt: at(16), currentPickupAt: at(18), state: "succeeded" })
+    const p2 = await trace(2)
+    expect(new Set([...p1.items, ...p2.items].filter(r => r.state === "succeeded").map(r => r.deliveryOrderSn)).size).toBe(21)
     expect(reads.every(a => a.length <= 20)).toBe(true)
     await redis.del("hanxing:open:" + enterpriseId + ":" + id + ":logistics:" + third.previewId)
     expect((await mcp(key, changeLogistics, op)).structuredContent.data.state).toBe("succeeded")

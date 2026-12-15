@@ -25,14 +25,14 @@ import {
 } from "@/components/ui/select"
 import type { TemuShipReceiveAddress } from "@/db/schema"
 import {
-  createShipOrderAction,
+  autoCreateShipOrderAction,
   getMallAddressesAction,
   getReceiveAddressesAction,
   getShipInventoryRefAction,
   getShipStagingAction,
   type TemuShipStagingRow,
 } from "@/server/actions/temu-ship"
-import { ConfirmDialog } from "@/components/shared/confirm-dialog"
+import { chunk } from "./ship-auto-ship-plan"
 import { EmptyHint } from "@/components/temu/empty-hint"
 import { TruncTip } from "@/components/temu/trunc-tip"
 import { ZoomableImage } from "@/components/ui/zoomable-image"
@@ -42,6 +42,7 @@ import {
   defaultDeliverNum,
   expandGroupOutcome,
   isOfficiallyUndeliverable,
+  matchesStagingQuantities,
 } from "./ship-auto-create-default"
 import { packageTotals, parsePerPackage, splitPackages } from "./ship-package-split"
 import { overseasPackageWarning } from "@/lib/temu-api/ship-packages"
@@ -58,7 +59,7 @@ import { GROUP_TD, GROUP_TH, WarehouseGroupCard } from "./ship-warehouse-group"
  *   0 件只会换来无字段的「参数错误」，故不入创建、行内红字提示；
  * - 明细按收货仓分组展示（组头单数/件数/包数，组内表格：缩略图/款名/货号、每 SKU 发货数、
  *   每包件数、拆包预览、结果）；
- * - 确认执行：fresh 发货台预检（超时单阻断）→ 逐组 createShipOrderAction（bg.shiporderv3.create）。
+ * - 确认执行：fresh 发货台预检（超时单阻断）→ 逐组 autoCreateShipOrderAction（bg.shiporderv3.create）。
  */
 
 /** 收货仓分组（官方 receiveaddressv2；含收货地址——创建载荷必填） */
@@ -87,11 +88,11 @@ export function AutoCreateShipDialog({
   initialNums?: Record<string, Record<number, number>>
   onClose: () => void
   /** 任一单创建成功后回调（父层刷新发货台） */
-  onCreated: () => void
+  onCreated: (results: ReturnType<typeof expandGroupOutcome>) => void
 }) {
   const [loading, startLoading] = React.useTransition()
   const [creating, startCreating] = React.useTransition()
-  const [confirming, setConfirming] = React.useState(false)
+  const submitting = React.useRef(false)
   const [groups, setGroups] = React.useState<CreateGroup[]>([])
   const [mallAddrs, setMallAddrs] = React.useState<
     Array<{ id: number; label: string; isDefault: boolean; fullText: string }>
@@ -111,31 +112,25 @@ export function AutoCreateShipDialog({
       // 收货地址分组：schema subPurchaseOrderSns 单次上限 50，按 50/批分片请求后按收货仓合并（跨批同仓合为一组）
       const [addr, invRef] = await Promise.all([
         (async () => {
-          const byWh = new Map<
-            number,
-            { receiveAddress: TemuShipReceiveAddress; sns: string[] }
-          >()
+          const byWh = new Map<string, { subWarehouseId: number; receiveAddress: TemuShipReceiveAddress; sns: Set<string> }>()
           for (const batch of chunkSns(sns)) {
             const r = await getReceiveAddressesAction({ store, subPurchaseOrderSns: batch })
             if (!r.ok) return r
             for (const g of r.groups) {
-              const hit = byWh.get(g.subWarehouseId)
-              if (hit) {
-                hit.sns.push(...g.subPurchaseOrderSns)
-              } else {
-                byWh.set(g.subWarehouseId, {
-                  receiveAddress: g.receiveAddress,
-                  sns: [...g.subPurchaseOrderSns],
-                })
-              }
+              const key = JSON.stringify([g.subWarehouseId, g.receiveAddress])
+              const hit = byWh.get(key) ?? { subWarehouseId: g.subWarehouseId, receiveAddress: g.receiveAddress, sns: new Set<string>() }
+              for (const sn of g.subPurchaseOrderSns) if (batch.includes(sn)) hit.sns.add(sn)
+              byWh.set(key, hit)
             }
           }
+          const occurrences = new Map<string, number>()
+          for (const g of byWh.values()) for (const sn of g.sns) occurrences.set(sn, (occurrences.get(sn) ?? 0) + 1)
           return {
             ok: true as const,
-            groups: [...byWh].map(([subWarehouseId, g]) => ({
+            groups: [...byWh.values()].map(({ subWarehouseId, receiveAddress, sns }) => ({
               subWarehouseId,
-              receiveAddress: g.receiveAddress,
-              sns: g.sns,
+              receiveAddress,
+              sns: [...sns].filter(sn => occurrences.get(sn) === 1),
             })),
           }
         })(),
@@ -166,7 +161,7 @@ export function AutoCreateShipDialog({
       const grouped = new Set(gs.flatMap((g) => g.sns))
       const missing = sns.filter((sn) => !grouped.has(sn))
       if (missing.length > 0) {
-        toast.warning(`${missing.length} 单未返回收货地址分组（可能已超时移出发货台），创建时将跳过`, { duration: 8000 })
+        toast.warning(`${missing.length} 单未能确定唯一收货地址，创建时将跳过`, { duration: 8000 })
       }
       // 发货数默认值（发货台行内调整优先，否则官方可发上限；缺上限回落备货数）+ 每包件数默认（档案装箱数）
       const nextNums: Record<string, Record<number, number>> = {}
@@ -243,87 +238,94 @@ export function AutoCreateShipDialog({
   const totalPkgs = validSns.reduce((acc, sn) => acc + (planOf(sn).count || 0), 0)
   const selAddr = mallAddrs.find((a) => a.id === addressId)
 
-  /** 执行创建：fresh 预检超时单 → 逐组 createShipOrderAction */
-  const runCreate = () => {
+  async function submitOrders() {
+    const validSet = new Set<string>()
+    const results: Array<{ sn: string; ok: boolean; msg?: string }> = [
+      ...expandGroupOutcome(invalidSns, false, "拆分超 10 包或可发上限为 0"),
+      ...expandGroupOutcome(ungroupedRows.map(r => r.subPurchaseOrderSn), false, "未能确定唯一收货地址"),
+    ]
+    // 单号最长 64 字符，30 单连同分隔符不超过预检的 2048 字符限制。
+    for (const sns of chunk([...new Set(validSns)], 30)) {
+      const pre = await getShipStagingAction({ store, subPurchaseOrderSn: sns.join(","), fresh: true }).catch(() => null)
+      if (!pre?.ok) {
+        results.push(...expandGroupOutcome(sns, false, pre?.error ?? "发货台核对失败"))
+        continue
+      }
+      for (const sn of sns) {
+        const matches = pre.rows.filter(r => r.subPurchaseOrderSn === sn)
+        if (!matches.length) results.push({ sn, ok: false, msg: pre.complete ? "已不在发货台，请刷新核对" : "发货台数据不完整，请刷新核对" })
+        else if (matches.length !== 1 || !matchesStagingQuantities(matches[0]!.skus, nums[sn] ?? {})) {
+          results.push({ sn, ok: false, msg: "SKU 或可发上限已变化，请刷新核对件数" })
+        } else validSet.add(sn)
+      }
+    }
+    const warnings: string[] = []
+    const batches = groups.flatMap(g => chunkSns(g.sns.filter(sn => validSet.delete(sn))).map(sns => ({ g, sns })))
+    for (const { g, sns } of batches) {
+      if (addressId == null) continue
+      try {
+        const r = await autoCreateShipOrderAction({
+          store,
+          groups: [
+            {
+              subWarehouseId: g.subWarehouseId,
+              receiveAddressInfo: g.receiveAddress,
+              deliveryAddressId: addressId,
+              orders: sns.map((sn) => {
+                const deliverNums = nums[sn] ?? {}
+                return {
+                  subPurchaseOrderSn: sn,
+                  deliverOrderDetailInfos: Object.entries(deliverNums).map(([id, n]) => ({
+                    productSkuId: Number(id),
+                    deliverSkuNum: n,
+                  })),
+                  packageInfos: (planOf(sn).packages ?? []).map((p) => ({
+                    packageDetailSaveInfos: Object.entries(p)
+                      .filter(([, n]) => n > 0)
+                      .map(([id, n]) => ({ productSkuId: Number(id), skuNum: n })),
+                  })),
+                }
+              }),
+            },
+          ],
+        })
+        if (r.ok && r.incomplete) {
+          // 不能将一部分发货单号按数组位置套到整批备货单上，更不能自动勾选后锁定件数。
+          results.push(...expandGroupOutcome(sns, false, r.warning ?? "建单回执不完整，请到平台核对"))
+        } else if (r.ok) {
+          results.push(...expandGroupOutcome(r.deliveryOrderSns, true))
+          if (r.warning) warnings.push(r.warning)
+        } else {
+          // 失败同样逐单展开：保证「部分成功 x/y」分母与成功侧同为张数口径
+          results.push(...expandGroupOutcome(sns, false, r.error))
+        }
+      } catch (e) {
+        results.push(
+          ...expandGroupOutcome(sns, false, e instanceof Error ? e.message : String(e)),
+        )
+      }
+    }
+    if (warnings.length > 0) toast.warning(warnings.join("；"), { duration: 10_000 })
+    const okCount = results.filter((r) => r.ok).length
+    if (okCount === 0) {
+      toast.error(`本批暂无已确认的发货单，${results.find((r) => !r.ok)?.msg ?? "未知原因"}`, { duration: 10_000 })
+      return
+    }
+    toast.success(
+      okCount === results.length
+        ? `已自动创建 ${okCount} 张发货单，已带入待装箱发货`
+        : `部分成功：${okCount}/${results.length} 张发货单，未创建或待核对：${results.find((r) => !r.ok)?.msg ?? ""}`,
+      { duration: 10_000 },
+    )
+    onCreated(results)
+    onClose()
+  }
+
+  function runCreate() {
+    if (submitting.current) return
+    submitting.current = true
     startCreating(async () => {
-      const allSns = [...validSns]
-      const pre = await getShipStagingAction({
-        store,
-        subPurchaseOrderSn: allSns.join(","),
-        fresh: true,
-      })
-      if (pre.ok) {
-        const present = new Set(pre.rows.map((r) => r.subPurchaseOrderSn))
-        const missing = allSns.filter((sn) => !present.has(sn))
-        if (missing.length > 0) {
-          toast.error(
-            `${missing.length} 单已不在发货台（可能已超时被自动移出），请关闭弹窗刷新后重选`,
-            { duration: 8000 },
-          )
-          return
-        }
-      } else {
-        toast.warning(`发货台核对失败（${pre.error}），已跳过核对直接创建`, { duration: 8000 })
-      }
-      const validSet = new Set(validSns)
-      const results: Array<{ sn: string; ok: boolean; msg?: string }> = []
-      const warnings: string[] = []
-      for (const g of groups) {
-        const sns = g.sns.filter((sn) => validSet.has(sn))
-        if (sns.length === 0 || addressId == null) continue
-        try {
-          const r = await createShipOrderAction({
-            store,
-            groups: [
-              {
-                subWarehouseId: g.subWarehouseId,
-                receiveAddressInfo: g.receiveAddress,
-                deliveryAddressId: addressId,
-                orders: sns.map((sn) => {
-                  const deliverNums = nums[sn] ?? {}
-                  return {
-                    subPurchaseOrderSn: sn,
-                    deliverOrderDetailInfos: Object.entries(deliverNums).map(([id, n]) => ({
-                      productSkuId: Number(id),
-                      deliverSkuNum: n,
-                    })),
-                    packageInfos: (planOf(sn).packages ?? []).map((p) => ({
-                      packageDetailSaveInfos: Object.entries(p)
-                        .filter(([, n]) => n > 0)
-                        .map(([id, n]) => ({ productSkuId: Number(id), skuNum: n })),
-                    })),
-                  }
-                }),
-              },
-            ],
-          })
-          if (r.ok) {
-            results.push(...expandGroupOutcome(r.deliveryOrderSns, true))
-            if (r.warning) warnings.push(r.warning)
-          } else {
-            // 失败同样逐单展开：保证「部分成功 x/y」分母与成功侧同为张数口径
-            results.push(...expandGroupOutcome(sns, false, r.error))
-          }
-        } catch (e) {
-          results.push(
-            ...expandGroupOutcome(sns, false, e instanceof Error ? e.message : String(e)),
-          )
-        }
-      }
-      if (warnings.length > 0) toast.warning(warnings.join("；"), { duration: 10_000 })
-      const okCount = results.filter((r) => r.ok).length
-      if (okCount === 0) {
-        toast.error(`全部创建失败：${results.find((r) => !r.ok)?.msg ?? "未知原因"}`, { duration: 10_000 })
-        return
-      }
-      toast.success(
-        okCount === results.length
-          ? `已自动创建 ${okCount} 张发货单，请在发货单列表·待装箱发货装箱发货`
-          : `部分成功：${okCount}/${results.length} 张发货单，失败：${results.find((r) => !r.ok)?.msg ?? ""}`,
-        { duration: 10_000 },
-      )
-      onCreated()
-      onClose()
+      try { await submitOrders() } finally { submitting.current = false }
     })
   }
 
@@ -343,7 +345,7 @@ export function AutoCreateShipDialog({
         <DialogHeader>
           <DialogTitle>自动创建发货（{rows.length} 单）</DialogTitle>
           <DialogDescription>
-            发货数默认取官方可发上限，每包件数默认取库存档案的装箱数，留空时整单一包。海外备货会在箱容允许时调匀尾箱。系统按收货仓分组创建，各组共用所选发货仓库。
+            发货数默认取官方可发上限，每包件数默认取库存档案的装箱数，留空时整单一包。海外备货会在箱容允许时调匀尾箱。系统按收货仓分组创建，各组共用所选发货仓库。确认后自动进入待装箱发货。
           </DialogDescription>
         </DialogHeader>
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto scrollbar-hide">
@@ -392,7 +394,7 @@ export function AutoCreateShipDialog({
               const gPkgs = g.sns.reduce((acc, sn) => acc + (planOf(sn).count || 0), 0)
               return (
                 <WarehouseGroupCard
-                  key={g.subWarehouseId}
+                  key={g.subWarehouseId + "/" + g.sns[0]}
                   name={g.name}
                   meta={`${g.sns.length} 单 · ${gSkus} 件 · ${gPkgs} 包`}
                 >
@@ -556,7 +558,7 @@ export function AutoCreateShipDialog({
               <div className="rounded-md border border-dashed px-3 py-2 text-xs">
                 <p className="flex items-center gap-1.5 text-amber-700 dark:text-amber-400">
                   <TriangleAlert className="size-3.5" />
-                  未分组 · {ungroupedRows.length} 单（未返回收货地址分组，可能已超时移出发货台，创建时跳过）
+                  未分组 · {ungroupedRows.length} 单（未能确定唯一收货地址，创建时跳过）
                 </p>
                 <div className="mt-1.5 flex flex-wrap gap-1.5">
                   {ungroupedRows.map((r) => (
@@ -593,28 +595,13 @@ export function AutoCreateShipDialog({
           <Button
             size="sm"
             disabled={loading || creating || validSns.length === 0 || addressId == null}
-            onClick={() => setConfirming(true)}
+            onClick={runCreate}
           >
             {creating ? <DashRing className="size-3.5" /> : <Zap className="size-3.5" />}
-            自动创建（{validSns.length}）
+            确认创建（{validSns.length} 单）
           </Button>
         </DialogFooter>
       </DialogContent>
-
-      {confirming && (
-        <ConfirmDialog
-          open
-          onOpenChange={(v) => !v && setConfirming(false)}
-          title="确认自动创建发货单"
-          description={`将按收货仓分 ${groups.length} 组创建 ${validSns.length} 张发货单（发货 ${totalSkus} 件 / ${totalPkgs} 包，发货仓库共用 ${selAddr?.label ?? "—"}）。创建后自动进入「待装箱发货」。`}
-          confirmText="开始创建"
-          pending={creating}
-          onConfirm={() => {
-            setConfirming(false)
-            runCreate()
-          }}
-        />
-      )}
     </Dialog>
   )
 }

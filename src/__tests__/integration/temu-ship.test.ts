@@ -1064,10 +1064,15 @@ describe("发货五步向导写操作", () => {
       // 官方受理但无单号 → 判失败，防止带空单号进装箱步或重复创建
       const fnEmpty = mockWizardFetch({ "bg.shiporderv3.create": { isUrgencyType: false } })
       vi.stubGlobal("fetch", fnEmpty)
-      const empty = await createShipOrderAction({ ...CREATE_INPUT, store: storeId })
+      const group = CREATE_INPUT.groups[0]!
+      const withoutNumber = { store: storeId, groups: [{ ...group,
+        orders: [{ ...group.orders[0], subPurchaseOrderSn: "NO-RECEIPT" }] }] }
+      const empty = await createShipOrderAction(withoutNumber)
       expect(empty.ok).toBe(false)
       if (empty.ok) return
       expect(empty.error).toContain("未解析到发货单号")
+      expect(await createShipOrderAction(withoutNumber)).toMatchObject({ ok: false, error: expect.stringContaining("已操作") })
+      expect(bodiesOfType(fnEmpty, "bg.shiporderv3.create")).toHaveLength(1)
       expect(bodiesOfType(fnEmpty, "bg.shiporderv2.get")).toHaveLength(0)
 
       // 官方业务失败（2000000 标签类）→ 透传官方文案 + 追加超时移除提示

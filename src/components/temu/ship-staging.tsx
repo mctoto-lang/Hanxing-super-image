@@ -56,6 +56,7 @@ import {
 } from "@/components/ui/tooltip"
 import { formatDateTime as fmtMs } from "@/lib/datetime"
 import { openShipBarcodePrint } from "./ship-packing"
+import type { CreatedOrderResult } from "@/lib/temu/auto-shipment"
 import { AutoCreateShipDialog } from "./ship-auto-create-dialog"
 import { overseasPackageWarning } from "@/lib/temu-api/ship-packages"
 
@@ -619,7 +620,7 @@ export function ShipStaging({
   /** 面板传入的视图切换控件（发货台/发货单列表），与本页刷新按钮同排同高 */
   viewSwitch: React.ReactNode
   /** 全部分组创建成功后回调（面板切到发货单列表·待装箱发货） */
-  onCreated: () => void
+  onCreated: (results?: CreatedOrderResult[]) => void
 }) {
   const [loading, startLoading] = React.useTransition()
   const [error, setError] = React.useState<string | null>(null)
@@ -1502,11 +1503,9 @@ export function ShipStaging({
         rows={selRows}
         initialNums={adjust}
         onClose={() => setAutoCreateOpen(false)}
-        onCreated={() => {
+        onCreated={results => {
           setStagingSel(new Set())
-          loadStaging()
-          // 转告面板：切到「发货单列表·待装箱发货」并实时拉取（此前漏调，创建后一直停在发货台）
-          onCreated()
+          onCreated(results)
         }}
       />
     )}

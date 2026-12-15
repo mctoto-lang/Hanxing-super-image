@@ -140,7 +140,8 @@ export function projectStock<
     const accKey = ref.snKey ?? code
     const before = remainByKey.get(accKey) ?? ref.totalQty
     const after = before - (r.deliverSkcNum ?? 0)
-    remainByKey.set(accKey, after)
+    // 缺货单整单跳过，不占用下一单可用的库存。
+    if (after >= 0) remainByKey.set(accKey, after)
     out.set(r.deliveryOrderSn, { before, after, short: after < 0 })
   }
   return out

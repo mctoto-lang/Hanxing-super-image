@@ -247,6 +247,9 @@ export default async function TemuPage({
           app={validApp}
           stores={(isPublishTab ? publishableStores : enabledStores).map((s) => ({
             id: s.id,
+            appId: s.appId,
+            appName: apps.find(a => a.id === s.appId)?.name ?? "演示店铺",
+            isShippingMain: false,
             name: s.isDemo ? `${s.name}（演示）` : s.name,
           }))}
         />

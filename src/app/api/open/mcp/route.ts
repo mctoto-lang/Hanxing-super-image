@@ -1,9 +1,10 @@
 import { Server, createMcpHandler, isJsonContentType, readRequestBody } from "@modelcontextprotocol/server"
 import { z } from "zod"
 import { env } from "@/lib/env"
-import { actionNames, isOpenAction, openActions, outputSchema } from "@/lib/open-platform/catalog"
+import { actionNames, isOpenAction, mcpSharedActions, outputSchema } from "@/lib/open-platform/catalog"
 import { OpenApiError, publicError, withOpenRequest, type OpenRequest } from "@/server/services/open-platform/access"
 import { businessNames, businessTools, isBusinessTool } from "@/lib/open-platform/mcp-business"
+import { logisticsHistory } from "@/lib/open-platform/shipment-logistics"
 import { executeBusinessTool } from "@/server/services/open-platform/business-tools"
 import { executeOpenAction } from "@/server/services/open-platform/actions"
 
@@ -17,13 +18,13 @@ const objectSchema = z.looseObject({
 })
 
 const tools = actionNames.map(name => {
-  const action = openActions[name]
+  const action = mcpSharedActions[name]
   const description = name === "operations_get_receipt"
     ? action.description + " 生产收货看 receipt.phase，awaiting_site_review 尚未入库，received 已入库，refused 已拒绝，invalidated 已失效。改约按原发货单号核对 receipt.logisticsSnapshots 中的新批次、物流公司、运单和北京时间，uncertain 仅回查，禁止重发。"
     : action.description
   return { name, title: action.title, description,
     inputSchema: objectSchema.parse(z.toJSONSchema(action.input)),
-    outputSchema: objectSchema.parse(z.toJSONSchema(outputSchema(name))),
+    outputSchema: objectSchema.parse(z.toJSONSchema(outputSchema(name, "mcp"))),
     annotations: { readOnlyHint: action.method === "GET", destructiveHint: action.method === "POST",
       idempotentHint: name !== "inventory_refresh_production_logistics",
       openWorldHint: name === "inventory_refresh_production_logistics" || name === "inventory_get_stock" ||
@@ -36,7 +37,7 @@ const business = businessNames.map(name => {
     inputSchema: objectSchema.parse(z.toJSONSchema(tool.input, { io: "input" })),
     outputSchema: objectSchema.parse(z.toJSONSchema(z.object({ requestId: z.uuid(), data: tool.output }))),
     annotations: { readOnlyHint: tool.readOnly, destructiveHint: !tool.readOnly, idempotentHint: true,
-      openWorldHint: name.startsWith("temu_") && name !== "temu_list_stockable_products" } } as const
+      openWorldHint: name.startsWith("temu_") && name !== "temu_list_stockable_products" && name !== logisticsHistory } } as const
 })
 
 const mediaTools = generationToolNames.map(name => {
@@ -52,7 +53,7 @@ function createServer(context: OpenRequest) {
   server.setRequestHandler("tools/list", async () => {
     const kinds = await discoverGenerationKinds(context)
     return { tools: [...tools.filter(({ name }) => {
-      const permission = openActions[name].permission
+      const permission = mcpSharedActions[name].permission
       return !permission || context.actor.scopes.includes(permission)
     }), ...business.filter(t => context.actor.scopes.includes(businessTools[t.name].permission)), ...mediaTools.filter(tool => supportsGenerationTool(tool.name, kinds))] }
   })

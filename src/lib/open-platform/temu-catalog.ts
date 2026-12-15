@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { mcpTemuTools } from "./mcp-business"
-import { logisticsTools, previewLogistics, type LogisticsTool } from "./shipment-logistics"
+import { logisticsTools, previewLogistics, waybillSuffix, type LogisticsTool } from "./shipment-logistics"
 import type { TemuTabModule } from "@/db/schema/_shared"
 import { temuProductFiltersSchema } from "@/server/schemas/temu"
 import { days, inspectionInput, inspectionOutput, numeric, page, purchaseInput, purchaseOutput, returnInput,
@@ -139,11 +139,21 @@ export const sharedTemuActions = {
   ...temuWriteActions,
 } as const
 
+const shipments = sharedTemuActions.temu_list_shipments
+export const mcpListShipments = {
+  ...shipments,
+  description: shipments.description + " MCP 可传 expressDeliverySnSuffix 查运单后 4 或 5 位。尾号仅用于查候选，须读完分页并核对完整运单、操作店铺和批次，不能凭尾号提交改约。",
+  input: shipments.input.safeExtend({ expressDeliverySnSuffix: waybillSuffix.optional() })
+    .refine(q => !(q.expressDeliverySn && q.expressDeliverySnSuffix), "完整快递运单号与尾号不能同时传入"),
+  output: shipments.output.extend({ items: z.array(shipments.output.shape.items.element.extend({
+    expressBatchSn: text("MCP 返回的发货批次号，改约前须重新预览核对整批"),
+  })).describe("当前页的发货单记录") }),
+}
 export const temuActions = { ...sharedTemuActions, ...mcpTemuTools, ...logisticsTools }
 export type TemuAction = keyof typeof temuActions
 export type TemuQueryAction = Exclude<TemuAction, TemuWriteAction | LogisticsTool | "temu_reconcile_shipment_inventory">
 export const temuActionNames = Object.keys(sharedTemuActions) as (keyof typeof sharedTemuActions)[]
-// Only the change action is persisted. Preview is granted with it for the same store.
+// Preview follows the change grant. Reading history is an independent store grant.
 export const managedTemuActions = Object.keys(temuActions).filter(name => name !== previewLogistics) as TemuAction[]
 export type StoreGrant = { storeId: string; action: TemuAction }
 export type TemuAppGrant = { appId: string; action: TemuAction }

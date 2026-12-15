@@ -6,7 +6,7 @@ import { ArrowLeft } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { isOpenAction, openActions } from "@/lib/open-platform/catalog"
 import { businessTools, isBusinessTool } from "@/lib/open-platform/mcp-business"
-import { logisticsChoice } from "@/lib/open-platform/shipment-logistics"
+import { logisticsChoice, logisticsSnapshots } from "@/lib/open-platform/shipment-logistics"
 import { generationTools, isGenerationTool } from "@/lib/open-platform/generation-catalog"
 import { cn } from "@/lib/utils"
 import type { listOpenCalls } from "@/server/actions/open-platform"
@@ -33,19 +33,25 @@ function receiptPhase(phase: unknown) {
     : phase === "refused" ? "已拒绝" : phase === "invalidated" ? "已失效" : null
 }
 
-function logisticsDetails(receipt: Call["operationReceipt"]) {
+function logisticsDetails({ operationReceipt: receipt, operationState }: Call) {
   if (!receipt || typeof receipt.previousBatchSn !== "string") return []
   const selected = logisticsChoice.safeParse(receipt.selected)
   if (!selected.success) return []
   const { expressCompanyName, pickupAt, minFee, maxFee } = selected.data
+  const snapshots = logisticsSnapshots.safeParse(receipt.logisticsSnapshots)
+  const verified = operationState === "succeeded" && snapshots.success ? snapshots.data : []
+  const waybills = new Set(verified.map(row => row.expressDeliverySn))
+  const current = waybills.size === 1 ? verified[0]!.expressDeliverySn :
+    verified.map(row => row.deliveryOrderSn + " → " + row.expressDeliverySn).join("、")
   const fee = minFee !== null && maxFee !== null ? (minFee === maxFee ? minFee : minFee + "～" + maxFee) + " 元"
     : minFee !== null ? "仅有下限 " + minFee + " 元" : maxFee !== null ? "仅有上限 " + maxFee + " 元" : "未知"
   const time = (value: unknown) => typeof value === "string" ? value.replace("T", " ").replace("+08:00", "") : "未提供"
   return [
     ["原批次", receipt.previousBatchSn],
     ["原运单", String(receipt.previousWaybill ?? "未提供")],
-    ["物流公司", String(receipt.previousCompany ?? "未提供") + " → " + expressCompanyName],
-    ["取货时间", time(receipt.previousPickupAt) + " → " + time(pickupAt) + "（北京）"],
+    ["改约后运单", current || (operationState === "rejected" ? "改约被拒" : "尚未核实")],
+    [current ? "物流公司" : "申请承运商", String(receipt.previousCompany ?? "未提供") + " → " + expressCompanyName],
+    [current ? "取货时间" : "申请取货时间", time(receipt.previousPickupAt) + " → " + time(pickupAt) + "（北京）"],
     ["预估运费", fee + (receipt.acceptIncompleteFee ? "（已接受报价不完整）" : "")],
     ["比价依据", receipt.weightKg + " kg" + (receipt.defaultWeight ? "（估算）" : "") + " · " +
       receipt.volumeM3 + " m³" + (receipt.defaultVolume ? "（估算）" : "")],
@@ -78,7 +84,7 @@ export function CallResults({ rows, filtered }: { rows: Call[]; filtered: boolea
     ...(active.operationState ? [["业务进度", reviewLabel ?? (active.operationState === "succeeded" && !active.storeId ? "成功" : operationLabels[active.operationState])]] : []),
     ...(active.storeId ? [["店铺", active.storeName ?? active.storeId]] : []),
     ["调用方式", active.transport.toUpperCase()],
-    ...(active.operationReceipt?.previousBatchSn ? logisticsDetails(active.operationReceipt) : [["目标", active.target ?? "—"]]),
+    ...(active.operationReceipt?.previousBatchSn ? logisticsDetails(active) : [["目标", active.target ?? "—"]]),
     ...(active.errorCode ? [["错误码", active.errorCode]] : []),
     ["北京时间", active.createdAt.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })],
   ]

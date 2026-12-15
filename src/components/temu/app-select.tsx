@@ -1,13 +1,7 @@
 "use client"
 
 import { useRouter } from "next/navigation"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
+import { ShipSubjectSelect } from "./ship-store-picker"
 
 /**
  * TEMU 应用（主体）切换下拉（URL 驱动：选值跳转 /temu?tab=&app=，清 store 参数
@@ -25,29 +19,10 @@ export function TemuAppSelect({
 }) {
   const router = useRouter()
   return (
-    <Select
-      items={[
-        { value: "__all__", label: "全部主体" },
-        ...apps.map((a) => ({ value: a.id, label: `${a.name}（${a.storeCount}）` })),
-      ]}
-      value={current || "__all__"}
-      onValueChange={(v) => {
-        const p = new URLSearchParams({ tab })
-        if (v && v !== "__all__") p.set("app", v)
-        router.push(`/temu?${p.toString()}`)
-      }}
-    >
-      <SelectTrigger className="h-8 w-40 text-xs" aria-label="切换应用（主体）">
-        <SelectValue placeholder="全部主体" />
-      </SelectTrigger>
-      <SelectContent>
-        <SelectItem value="__all__">全部主体</SelectItem>
-        {apps.map((a) => (
-          <SelectItem key={a.id} value={a.id}>
-            {a.name}（{a.storeCount}）
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
+    <ShipSubjectSelect apps={apps} app={current} onChange={id => {
+      const params = new URLSearchParams({ tab })
+      if (id) params.set("app", id)
+      router.push(`/temu?${params.toString()}`)
+    }} />
   )
 }

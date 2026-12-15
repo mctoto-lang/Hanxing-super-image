@@ -60,6 +60,9 @@ export const temuProductFiltersSchema = z.strictObject({
 export const temuShipListQuerySchema = z.object({
   store: z.string().uuid(),
   stores: z.array(z.string().uuid()).max(100).optional(),
+  batch: z.array(z.object({
+    storeId: z.string().uuid(), deliveryOrderSn: z.string().trim().min(1).max(64),
+  })).min(1).max(10000).optional(),
   warehouseStore: z.string().uuid().optional(),
   page: z.coerce.number().int().min(1).max(500).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(20),

@@ -4,7 +4,7 @@ import { isTemuWriteAction, type TemuWriteAction } from "./temu-write-catalog"
 
 import { businessNames, businessTools, type BusinessTool } from "./mcp-business"
 import { generationToolNames, generationTools } from "./generation-catalog"
-import { changeLogistics, previewLogistics } from "./shipment-logistics"
+import { changeLogistics, logisticsHistory, previewLogistics } from "./shipment-logistics"
 
 export const openApiVersion = "1.5.0"
 
@@ -160,6 +160,18 @@ const quote = { expressCompanyId: 21, expressCompanyName: "示例速递", minFee
 const pickupAt = "2026-12-02T18:00:00+08:00"
 const logisticsInput = { ...demoStore, expressDeliverySn: "DEMO-TRACK-001", pickupAt, expressCompanyId: 21 }
 export const businessExamples = {
+  [logisticsHistory]: {
+    input: { ...demoStore, expressDeliverySnSuffix: "0037" },
+    output: { ...demoStore, nextPage: null, items: [{
+      recordId: "12345678-1234-4123-8123-000000000091", deliveryOrderSn: demoShipping,
+      createdAt: "2026-12-01T01:15:00Z", state: "succeeded",
+      previousBatchSn: "DEMO-EB-001", previousWaybill: "DEMO-TRACK-0037", previousCompany: "示例快运",
+      previousPickupAt: "2026-12-01T18:00:00+08:00", requestedCompany: "示例快运", requestedPickupAt: pickupAt,
+      currentBatchSn: "DEMO-EB-002", currentWaybill: "DEMO-TRACK-8123", currentCompany: "示例快运",
+      currentPickupAt: pickupAt, capturedAt: "2026-12-01T09:15:10+08:00",
+    }] },
+    retry: "按 nextPage 读完，按 deliveryOrderSn 分组。currentWaybill 是该次核实结果，不能用历史运单直接改约。待核实时请原连接用原操作号回查。",
+  },
   [previewLogistics]: {
     input: logisticsInput,
     output: { ...demoStore, expressDeliverySn: logisticsInput.expressDeliverySn, status: "ready", batchCandidates: [],
@@ -308,7 +320,8 @@ export function agentGuide() {
     "库存写入前逐行列出仓库、货号、原因、变动前余额、有符号增减及预计余额，只提交当前用户确认的行。批量出入库整批提交。退货入库按实收。已确认发货单的补扣需同一连接同时具备 inventory.outbound 与该操作店铺的发货库存补扣授权，按原 operationId 回查逐单结果及流水。outcome=blocked 时整批未扣，shortages 列出所需及可用件数。partial 或 needs_review 时核对每张单的状态和流水后再处理。", "",
     "## 履约与生产管理（仅 MCP）", "",
     "每次仅操作用户指定且已授权的店铺。申报快照、发货台上限、卖家发货地址和平台收货仓分别核对。预检无写入能力。", "",
-    "改约先用 temu_list_shipments 传 expressDeliverySn 和 storeId 或 storeIds，不加日期视图，读完全部 nextPage。选定同一操作店铺和批次，再用 temu_preview_shipment_logistics。只改时间时沿用原公司，只换公司时保留可约的原时间。不可约时展示候选与费用，由用户选择后重新预览。", "",
+    "改约先用 temu_list_shipments 传 storeId 或 storeIds，不加日期视图，读完全部 nextPage。完整运单用 expressDeliverySn，只有尾号时用 expressDeliverySnSuffix 传末 4 或 5 位字符串，保留前导零。若匹配多个运单、操作店铺或批次，列出候选让用户选择。用当下完整运单和单一操作店铺调用 temu_preview_shipment_logistics，不能提交尾号。只改时间时沿用原公司，只换公司时保留可约的原时间。不可约时展示候选与费用，由用户选择后重新预览。", "",
+    "查询旧运单或追溯多次改约，按单一操作店铺调用 temu_list_shipment_logistics_history。传 deliveryOrderSn、expressDeliverySn、expressDeliverySnSuffix 中一项。须有该店独立历史查询授权，可查看本企业其他连接的改约，按发货单号关联并区分原单号、该次核实的单号和申请时间。后续改约须重新查询当前发货单并预览。", "",
     "仅 ready 可提交。先展示操作店铺、批次、全部发货单、箱数、重量体积及默认估算标记、新旧公司和北京时间、运费区间。费用未知或只有部分报价时须明确说明并取得用户接受。当前用户确认整批方案后再调用 temu_change_shipment_logistics。方案变化或过期须重新预览确认，禁止用装箱发货代替改约。", "",
     "建单、发材料、登记工厂发货前逐项展示生产单或原货号、工厂、数量、日期和本次变更，取得用户确认。工厂发货与入库是独立动作。", "",
     "生产收货只发起申请。管理员在该连接指定成员或权限组，确认人登录星图生产规划 → 待确认入库核对。待收量或余额变化后需重新核对，待收不足不可入库。普通入库不核销生产单，严禁用普通入库代替按单收货或对同一批货重复入库。", "",

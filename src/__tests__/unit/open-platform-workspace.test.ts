@@ -7,8 +7,8 @@ import { searchDirectory, type DirectoryEntry } from "@/lib/open-platform/docs-d
 import { stageGrant, type DraftGrant } from "@/components/open-platform/grant-draft"
 import { readCallFilters } from "@/lib/open-platform/call-filters"
 import { connectionHref, connectionList } from "@/lib/open-platform/connection-list"
-import { managedTemuActions } from "@/lib/open-platform/temu-catalog"
-import { changeLogistics, previewLogistics, logisticsChangeInput, logisticsPreviewInput } from "@/lib/open-platform/shipment-logistics"
+import { managedTemuActions, mcpListShipments } from "@/lib/open-platform/temu-catalog"
+import { changeLogistics, logisticsHistory, previewLogistics, logisticsChangeInput, logisticsPreviewInput } from "@/lib/open-platform/shipment-logistics"
 
 describe("连接列表与改约入口", () => {
   it("筛选状态、名称，详情与调用翻页后仍能回到原列表页", () => {
@@ -24,7 +24,7 @@ describe("连接列表与改约入口", () => {
     expect(connectionList(rows, new URLSearchParams("status=disabled")).total).toBe(1)
     expect(connectionList(rows, new URLSearchParams("q=missing&page=99")).page).toBe(1)
   })
-  it("只有一个可管理授权，明确确认且仅接受北京时间，排除生产与自定义写入参数", () => {
+  it("预览随改约授权，明确确认且仅接受北京时间，排除生产与自定义写入参数", () => {
     expect(managedTemuActions).toContain(changeLogistics)
     expect(managedTemuActions).not.toContain(previewLogistics)
     expect(isProductionWrite(changeLogistics)).toBe(false)
@@ -36,6 +36,26 @@ describe("连接列表与改约入口", () => {
     for (const pickupAt of ["2026-12-15T10:00:00Z", "2026-12-15T18:00:10+08:00", "2026-02-31T18:00:00+08:00"]) {
       expect(logisticsPreviewInput.safeParse({ ...businessExamples[previewLogistics].input, pickupAt }).success).toBe(false)
     }
+  })
+  it("MCP 尾号限定为 4 或 5 位，物流历史独立授权并且必须指定一种查询依据", () => {
+    const input = businessTools[logisticsHistory].input
+    const { storeId } = businessExamples[logisticsHistory].input
+    expect(managedTemuActions).toContain(logisticsHistory)
+    expect(businessTools[logisticsHistory].readOnly).toBe(true)
+    expect(isProductionWrite(logisticsHistory)).toBe(false)
+    expect(JSON.stringify(makeOpenApi())).not.toContain("expressDeliverySnSuffix")
+    for (const schema of [input, mcpListShipments.input]) {
+      for (const expressDeliverySnSuffix of ["0001", "A1b02"]) {
+        expect(schema.parse({ storeId, expressDeliverySnSuffix }).expressDeliverySnSuffix).toBe(expressDeliverySnSuffix)
+      }
+      for (const expressDeliverySnSuffix of ["", "123", "123456", "%001", "123_", "12 34", 1234]) {
+        expect(schema.safeParse({ storeId, expressDeliverySnSuffix }).success).toBe(false)
+      }
+      expect(schema.safeParse({ storeId, expressDeliverySn: "WAY-1234", expressDeliverySnSuffix: "1234" }).success).toBe(false)
+    }
+    expect(input.safeParse({ storeId }).success).toBe(false)
+    expect(input.safeParse({ storeId, deliveryOrderSn: "D", expressDeliverySn: "E" }).success).toBe(false)
+    expect(input.safeParse({ storeId, expressDeliverySn: "E", connectionId: storeId }).success).toBe(false)
   })
 })
 
@@ -88,12 +108,12 @@ describe("调用记录的已应用筛选", () => {
 })
 
 describe("MCP 专属工具目录", () => {
-  it("12 个业务工具的示例匹配声明，按业务筛选，HTTP 文档不增加动作", () => {
+  it("13 个业务工具的示例匹配声明，按业务筛选，HTTP 文档不增加动作", () => {
     const spec = JSON.stringify(makeOpenApi())
     const guide = agentGuide()
     expect(actionNames).toHaveLength(35)
-    expect(businessNames).toHaveLength(12)
-    expect(new Set([...actionNames, ...generationToolNames, ...businessNames]).size).toBe(54)
+    expect(businessNames).toHaveLength(13)
+    expect(new Set([...actionNames, ...generationToolNames, ...businessNames]).size).toBe(55)
     const entries: DirectoryEntry[] = businessNames.map(name => ({ ...businessTools[name], name, method: "MCP", path: "/api/open/mcp" }))
     for (const name of businessNames) {
       expect(spec).not.toContain(name)
@@ -101,7 +121,7 @@ describe("MCP 专属工具目录", () => {
       businessTools[name].input.parse(businessExamples[name].input)
       businessTools[name].output.parse(businessExamples[name].output)
     }
-    for (const [module, count] of [["production", 5], ["temu", 6], ["stock", 1], ["generation", 0]] as const) {
+    for (const [module, count] of [["production", 5], ["temu", 7], ["stock", 1], ["generation", 0]] as const) {
       expect(searchDirectory(entries, { q: "", module, page: 1 })).toHaveLength(count)
     }
   })

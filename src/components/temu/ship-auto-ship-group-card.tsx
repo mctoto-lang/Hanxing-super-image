@@ -20,19 +20,17 @@ import { ZoomableImage } from "@/components/ui/zoomable-image"
 import { PickupTimePicker, parsePickupSlots } from "@/components/temu/pickup-time-picker"
 import { cn } from "@/lib/utils"
 import {
-  getLogisticsMatchAction,
   getShipPredictVolumeAction,
   packingMatchAction,
   type TemuLogisticsPrefItem,
-  type TemuShipLogisticsOption,
   type TemuShipOrderRow,
   type TemuShipPackageInfo,
 } from "@/server/actions/temu-ship"
-import { chunkSns } from "./ship-packing"
+import { defaultPickup } from "@/lib/temu/pickup-windows"
+import { quoteReservationAction } from "@/server/actions/temu-reservation"
 import { pickPriorityLogisticsOption } from "./ship-logistics-select"
 import {
   effectivePackageCount,
-  planPackageTotals,
   type StockProjection,
   type WarehouseGroup,
 } from "./ship-auto-ship-plan"
@@ -45,12 +43,11 @@ import {
   type RowState,
 } from "./ship-auto-ship-shared"
 
-type MatchResult = Extract<Awaited<ReturnType<typeof getLogisticsMatchAction>>, { ok: true }>
+type MatchResult = Extract<Awaited<ReturnType<typeof quoteReservationAction>>, { ok: true }>
 
 /**
  * 自动发货的收货仓分组卡片：组头为该组的发货参数（重量/体积自动回填可改、物流公司、
- * 预约取货时间、重新比价），组内表格逐单展示包裹（已打印=真实包裹号与每包件数，
- * 未打印=按库存档案装箱数推算的「预计」拆包）、装箱数、发货件数、库存 → 扣减后。
+ * 预约取货时间、重新比价），仅展示已经核实真实包裹的单据。
  * 物流严格口径：比价结果剔除黑名单后必须命中「优先顺序」内公司，否则阻断并提供
  * 「加入优先」（选司即时重选）→ 保存偏好，或手动指定。
  */
@@ -68,17 +65,17 @@ function AutoShipGroupCard({
   invRef,
   stock,
   pkgInfo,
-  lockedSns,
   rowStatus,
   active,
   phase,
   onRuntime,
+  onExclude,
   onAddPriority,
   onSavePrefs,
 }: {
   store: string
   group: WarehouseGroup<TemuShipOrderRow>
-  /** 发货仓库就绪标识（地址 id#变化计数）；空串=尚未就绪不比价。变化即整组重新比价 */
+  /** 发货仓库就绪标识（地址 id）；空串=尚未就绪不比价。变化即整组重新比价 */
   matchToken: string
   addressId: number | null
   configLoaded: boolean
@@ -91,12 +88,11 @@ function AutoShipGroupCard({
   invRef: InvRef | null
   stock: ReadonlyMap<string, StockProjection | null>
   pkgInfo: Record<string, TemuShipPackageInfo[]>
-  /** 执行中打印请求成功的单号（件数已锁定）：界面即时按「已打印」展示，不再显示「待打印」 */
-  lockedSns: ReadonlySet<string>
   rowStatus: Record<string, RowState>
   /** 执行中的当前组 */
   active: boolean
   phase: Phase
+  onExclude: (key: string, sns: string[]) => void
   onRuntime: (key: string, patch: Partial<GroupRuntime>) => void
   onAddPriority: (item: TemuLogisticsPrefItem) => void
   onSavePrefs: () => void
@@ -105,17 +101,17 @@ function AutoShipGroupCard({
   const first = rows[0]
   const editable = phase === "confirm"
   const [match, setMatch] = React.useState<MatchResult | null>(null)
-  const [option, setOption] = React.useState<TemuShipLogisticsOption | null>(null)
+  const [option, setOption] = React.useState<GroupRuntime["option"]>(null)
   /** 严格口径阻断原因（null=已选到公司） */
-  const [blocked, setBlocked] = React.useState<"empty" | "all-blacklisted" | "no-priority" | null>(null)
+  const [blocked, setBlocked] = React.useState<"empty" | "all-blacklisted" | "no-priority" | "no-slots" | null>(null)
   /** 用户手动指定后，名单变化不再覆盖其选择 */
   const manualRef = React.useRef(false)
-  /** 比价请求序号：切换发货仓库等场景并发两次比价时，旧请求的结果/回填一律丢弃 */
-  const matchSeqRef = React.useRef(0)
+  /** 切换发货仓或手动重新比价时，仅允许当前请求回填。 */
+  const currentMatch = React.useRef<symbol | null>(null)
+  const [quotedAt, setQuotedAt] = React.useState(0)
   const [matching, setMatching] = React.useState(false)
   const [weightKg, setWeightKg] = React.useState("")
   const [volume, setVolume] = React.useState("")
-  const [volFallback, setVolFallback] = React.useState(false)
 
   const totalSkus = rows.reduce((acc, r) => acc + (r.deliverSkcNum ?? 0), 0)
   /** 货号 → 档案装箱数（推算/统一包裹数口径共用） */
@@ -128,108 +124,100 @@ function AutoShipGroupCard({
   )
   const slots = React.useMemo(() => parsePickupSlots(option?.channelScheduleTimeList), [option])
 
-  /** 重量（packing.match）/ 体积（predict.volume.get）回填：按 50 单/批求和；
-   *  重量取整千克且 ≥1；体积官方未返回按 0.01 兜底 */
-  const loadWeightVolume = async (): Promise<{ kg: number; vol: string; fallback: boolean }> => {
-    const batches = chunkSns(rows.map((r) => r.deliveryOrderSn))
-    const [sumWeight, sumVolume] = await Promise.all([
-      (async () => {
-        let sum: number | null = null
-        for (const b of batches) {
-          const r = await packingMatchAction({ store, deliveryOrderSns: b }).catch(() => null)
-          if (!r || !r.ok) continue
-          sum = r.skuSumWeight == null ? null : (sum ?? 0) + r.skuSumWeight
-        }
-        return sum
-      })(),
-      (async () => {
-        let sum: number | null = null
-        let missing = false
-        for (const b of batches) {
-          const v = await getShipPredictVolumeAction({ store, deliveryOrderSns: b }).catch(() => null)
-          if (!v || !v.ok) {
-            missing = true
-            continue
-          }
-          const n = v.predictVolume != null ? Number(v.predictVolume) : NaN
-          if (Number.isFinite(n)) sum = (sum ?? 0) + n
-          else missing = true
-        }
-        return missing ? null : sum
-      })(),
-    ])
-    return {
-      kg: sumWeight != null ? Math.max(1, Math.ceil(sumWeight / 1000)) : 1,
-      vol: sumVolume != null ? String(sumVolume) : "0.01",
-      fallback: sumVolume == null,
+  // 调用方已按店、发货地址、收货仓及最多 50 单切分。预估、比价与提交必须共用这份名单。
+  const loadWeightVolume = async (kg?: number, vol?: string) => {
+    const input = { store, deliveryOrderSns: rows.map(r => r.deliveryOrderSn) }
+    // 手动修改预估值后仍要检查平台是否允许发货、标签是否齐全。
+    const [weight, volume] = await Promise.all([packingMatchAction(input), vol == null ? getShipPredictVolumeAction(input) : null])
+    if (!weight.ok) throw new Error(weight.error)
+    if (weight.deliveryOrderSnNotPrintBox.length) {
+      const rejected = input.deliveryOrderSns.filter(sn => weight.deliveryOrderSnNotPrintBox.includes(sn))
+      if (!rejected.length) throw new Error("平台返回的未打印单号与本批不符，请重新核对")
+      return { rejected }
     }
+    if (weight.ableUsePlatformExpress === false) throw new Error("该组不可使用平台推荐物流")
+    if (kg != null && vol != null) return { kg, vol }
+    if (!weight.skuSumWeight || weight.skuSumWeight < 0) throw new Error("未取得完整预估重量，请核对后重新比价")
+    if (!volume?.ok) throw new Error(volume?.error ?? "未取得有效体积，请核对后重新比价")
+    if (!volume.predictVolume || !(Number(volume.predictVolume) > 0)) throw new Error("未取得有效体积，请核对后重新比价")
+    return { kg: Math.ceil(weight.skuSumWeight / 1000), vol: volume.predictVolume }
   }
 
-  /** 比价（logisticsmatch 官方六必填）；>50 单的组只按首批比价，发货参数整组共用。
-   *  序号守卫：比价进行中发货仓库变化会并发起新一轮比价，旧请求（旧地址闭包）的
-   *  回填/结果/报错一律丢弃，matching 由最新一次请求收口 */
+  const invalidate = (patch: Partial<GroupRuntime>) => {
+    setMatch(null)
+    setOption(null)
+    setBlocked(null)
+    onRuntime(key, { ...patch, option: null, pickTimeMs: null, quoteId: null, error: "参数已调整，请重新比价" })
+  }
+
   const runMatch = React.useCallback(
     async (kgIn?: number, volIn?: string) => {
       if (!first?.receiveAddress) {
         onRuntime(key, { loading: false, error: null, option: null, pickTimeMs: null })
         return
       }
-      const seq = ++matchSeqRef.current
+      const request = Symbol()
+      currentMatch.current = request
       setMatch(null)
       setOption(null)
       setBlocked(null)
       setMatching(true)
       manualRef.current = false
       // 公司清空 → 预约时间一并清空（取货时间选择器按公司 key 重建后回传新默认值）
-      onRuntime(key, { loading: true, error: null, option: null, pickTimeMs: null })
+      onRuntime(key, { loading: true, error: null, option: null, pickTimeMs: null, quoteId: null })
       try {
-        let kg = kgIn
-        let vol = volIn
-        if (kg == null || vol == null) {
-          const w = await loadWeightVolume()
-          if (seq !== matchSeqRef.current) return
-          kg = w.kg
-          vol = w.vol
+        const w = await loadWeightVolume(kgIn, volIn)
+        if (request !== currentMatch.current) return
+        if (w.rejected) {
+          // 原重量和体积含异常单，剔除后由新的 rows 触发整批重算。
+          onExclude(key, w.rejected)
+          return
+        }
+        const { kg, vol } = w
+        if (kgIn == null || volIn == null) {
           setWeightKg(String(kg))
           setVolume(vol)
-          setVolFallback(w.fallback)
-          onRuntime(key, { weightKg: String(kg), volume: vol, volumeFallback: w.fallback })
+          onRuntime(key, { weightKg: String(kg), volume: vol })
         }
-        const m = await getLogisticsMatchAction({
+        if (!Number.isInteger(kg) || kg <= 0 || !Number.isFinite(Number(vol)) || !(Number(vol) > 0)) {
+          throw new Error("请填写正整数千克和有效体积")
+        }
+        const packageCounts = rows.map(r => pkgInfo[r.deliveryOrderSn]?.length ?? 0)
+        const m = await quoteReservationAction({
           store,
-          deliveryOrderSns: chunkSns(rows.map((r) => r.deliveryOrderSn))[0]!,
+          deliveryOrderSns: rows.map(r => r.deliveryOrderSn),
           receiveAddressInfo: first.receiveAddress,
           deliveryAddressId: addressId ?? first.deliveryAddressId ?? 0,
-          predictTotalPackageWeight: Math.max(1, kg) * 1000,
+          predictTotalPackageWeight: kg * 1000,
           subWarehouseId: first.subWarehouseId ?? 0,
-          totalPackageNum: rows.reduce(
-            (acc, r) => acc + effectivePackageCount(r, pkgInfo[r.deliveryOrderSn]?.length ?? null, cartonOf(r)),
-            0,
-          ),
+          packageCounts,
+          totalPackageNum: packageCounts.reduce((sum, n) => sum + n, 0),
           predictVolume: vol.trim() || undefined,
         })
-        if (seq !== matchSeqRef.current) return
+        if (request !== currentMatch.current) return
         if (m.ok) {
           // loading 保持到自动选司完成（须等物流偏好就绪），由下方 effect 收口
+          setQuotedAt(Date.now())
           setMatch(m)
         } else {
           onRuntime(key, { loading: false, error: m.error })
         }
       } catch (e) {
-        if (seq !== matchSeqRef.current) return
+        if (request !== currentMatch.current) return
         onRuntime(key, { loading: false, error: e instanceof Error ? e.message : "比价失败" })
       } finally {
-        if (seq === matchSeqRef.current) setMatching(false)
+        if (request === currentMatch.current) setMatching(false)
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [store, key, first, addressId],
+    [store, key, first, addressId, rows, onExclude, pkgInfo],
   )
 
   // 发货仓库就绪 / 变化 → 重量体积回填 + 比价
   React.useEffect(() => {
     if (!matchToken) return
     void runMatch()
+    return () => { currentMatch.current = null }
   }, [matchToken, runMatch])
 
   // 比价结果到达（或名单变化）→ 严格口径自动选司：剔除黑名单后必须命中优先名单
@@ -246,22 +234,28 @@ function AutoShipGroupCard({
       }
       manualRef.current = false
     }
-    const r = pickPriorityLogisticsOption(match.list, priority, blacklist)
+    const available = match.list.filter(o => o.pickupMethod !== 1 && !!o.expressCompanyName &&
+      defaultPickup(parsePickupSlots(o.channelScheduleTimeList), Date.now()))
+    const r = pickPriorityLogisticsOption(available, priority, blacklist)
+    const noTime = !r.option && !!pickPriorityLogisticsOption(match.list, priority, blacklist).option
     setOption(r.option)
-    setBlocked(r.option ? null : r.reason)
-    const patch: Partial<GroupRuntime> = { loading: false, option: r.option, error: null }
-    if (!r.option) patch.pickTimeMs = null
+    setBlocked(r.option ? null : noTime ? "no-slots" : r.reason)
+    const patch: Partial<GroupRuntime> = { loading: false, quoteId: match.quoteId, option: r.option,
+      error: noTime ? "优先物流均无可预约时段" : null }
+    if (!r.option || r.option !== option) patch.pickTimeMs = null
     onRuntime(key, patch)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [match, configLoaded, priority, blacklist])
 
   const pickManual = (id: string) => {
-    const opt = match?.list.find((o) => String(o.expressCompanyId) === id) ?? null
+    const opt = match?.list.find((o) => String(o.optionIndex) === id) ?? null
+    if (!opt?.expressCompanyId || !opt.expressCompanyName || opt === option || opt.pickupMethod === 1 ||
+      !defaultPickup(parsePickupSlots(opt.channelScheduleTimeList), Date.now()) ||
+      blacklist.some(b => b.expressCompanyId === opt.expressCompanyId)) return
     manualRef.current = true
     setOption(opt)
     setBlocked((b) => (opt ? null : b))
-    const patch: Partial<GroupRuntime> = { option: opt }
-    if (!opt) patch.pickTimeMs = null
+    const patch: Partial<GroupRuntime> = { option: opt, error: null, pickTimeMs: null }
     onRuntime(key, patch)
   }
 
@@ -269,9 +263,9 @@ function AutoShipGroupCard({
   const unknownCompanies = React.useMemo(() => {
     if (!match) return [] as TemuLogisticsPrefItem[]
     const known = new Set([...priority, ...blacklist].map((p) => p.expressCompanyId))
-    return match.list
+    return [...new Map(match.list
       .filter((o) => o.expressCompanyId != null && !known.has(o.expressCompanyId) && o.expressCompanyName)
-      .map((o) => ({ expressCompanyId: o.expressCompanyId!, expressCompanyName: o.expressCompanyName! }))
+      .map((o) => [o.expressCompanyId, { expressCompanyId: o.expressCompanyId!, expressCompanyName: o.expressCompanyName! }])).values()]
   }, [match, priority, blacklist])
 
   const missingAddress = !first?.receiveAddress
@@ -304,7 +298,7 @@ function AutoShipGroupCard({
                 value={weightKg}
                 onChange={(e) => {
                   setWeightKg(e.target.value)
-                  onRuntime(key, { weightKg: e.target.value })
+                  invalidate({ weightKg: e.target.value })
                 }}
               />
             </div>
@@ -316,7 +310,7 @@ function AutoShipGroupCard({
                 value={volume}
                 onChange={(e) => {
                   setVolume(e.target.value)
-                  onRuntime(key, { volume: e.target.value })
+                  invalidate({ volume: e.target.value })
                 }}
               />
             </div>
@@ -326,10 +320,10 @@ function AutoShipGroupCard({
               </Label>
               <Select
                 items={(match?.list ?? []).map((o) => ({
-                  value: String(o.expressCompanyId),
+                  value: String(o.optionIndex),
                   label: o.expressCompanyName ?? "—",
                 }))}
-                value={option ? String(option.expressCompanyId) : null}
+                value={option ? String(option.optionIndex) : null}
                 onValueChange={(v) => {
                   if (v) pickManual(v)
                 }}
@@ -343,12 +337,14 @@ function AutoShipGroupCard({
                     const inBlack = blacklist.some((b) => b.expressCompanyId === o.expressCompanyId)
                     return (
                       <SelectItem
-                        key={o.expressCompanyId}
-                        value={String(o.expressCompanyId)}
-                        disabled={inBlack}
+                        key={o.optionIndex}
+                        value={String(o.optionIndex)}
+                        disabled={!o.expressCompanyId || !o.expressCompanyName || inBlack || o.pickupMethod === 1 || !defaultPickup(parsePickupSlots(o.channelScheduleTimeList), quotedAt)}
                       >
                         {o.expressCompanyName ?? "—"}
-                        {inBlack ? "（黑名单）" : ""}
+                        {match?.list.some(other => other !== o && other.expressCompanyId === o.expressCompanyId) &&
+                          ` · 方案 ${o.optionIndex + 1}（${o.minSupplierChargeAmount ?? "—"}～${o.maxSupplierChargeAmount ?? "—"} 元）`}
+                        {inBlack ? "（黑名单）" : o.pickupMethod === 1 || !defaultPickup(parsePickupSlots(o.channelScheduleTimeList), quotedAt) ? "（无可约时段）" : ""}
                       </SelectItem>
                     )
                   })}
@@ -358,7 +354,7 @@ function AutoShipGroupCard({
             <div className="w-56 space-y-1">
               <Label className="text-[11px]">预约取货时间（默认今日/次日 18:00）</Label>
               <PickupTimePicker
-                key={option?.expressCompanyId ?? "none"}
+                key={option?.optionIndex ?? "none"}
                 slots={slots}
                 disabled={!editable || !option}
                 autoEarliest
@@ -371,7 +367,7 @@ function AutoShipGroupCard({
               className="h-8 text-xs"
               disabled={!editable || matching || addressId == null || missingAddress}
               onClick={() =>
-                void runMatch(Math.max(1, Math.round(Number(weightKg) || 1)), volume)
+                void (weightKg && volume ? runMatch(Number(weightKg), volume) : runMatch())
               }
             >
               {matching ? <DashRing className="size-3.5" /> : <RefreshCw className="size-3.5" />} 重新比价
@@ -428,6 +424,7 @@ function AutoShipGroupCard({
               比价结果全部在黑名单中，已阻断——请调整黑名单（下拉内黑名单公司不可选）
             </p>
           )}
+          {blocked === "no-slots" && <p className="text-amber-700 dark:text-amber-400">优先物流均无可预约时段，本组将跳过。</p>}
           {!missingAddress && blocked === "empty" && (
             <p className="flex items-center gap-1.5 text-amber-700 dark:text-amber-400">
               <TriangleAlert className="size-3.5" />
@@ -453,7 +450,6 @@ function AutoShipGroupCard({
                   · 预估承担 {option.minSupplierChargeAmount ?? "—"} ~ {option.maxSupplierChargeAmount ?? "—"} 元
                 </span>
               )}
-              {volFallback && <span>· 官方未返回体积，按 0.01 兜底</span>}
             </p>
           )}
         </div>
@@ -475,10 +471,8 @@ function AutoShipGroupCard({
           </thead>
           <tbody className="divide-y">
             {rows.map((r) => {
-              const printed = r.isPrintBoxMark === true || lockedSns.has(r.deliveryOrderSn)
               const info = pkgInfo[r.deliveryOrderSn]
               const carton = cartonOf(r)
-              const plan = printed ? null : planPackageTotals(r, carton)
               // undefined=库存参考未就绪；null=未建档（不参与库存联动）
               const st = invRef ? (stock.get(r.deliveryOrderSn) ?? null) : undefined
               const rs = rowStatus[r.deliveryOrderSn]
@@ -519,60 +513,31 @@ function AutoShipGroupCard({
                           ) : (
                             <EmptyHint />
                           )}
-                          <span className="font-mono">{r.subPurchaseOrderSn ?? r.deliveryOrderSn}</span>
+                          <span className="font-mono">{r.deliveryOrderSn}</span>
                         </p>
                       </div>
                     </div>
                   </td>
                   <td className={GROUP_TD}>
-                    {printed ? (
-                      <div className="space-y-0.5">
-                        <p className="whitespace-nowrap text-[11px] text-muted-foreground">
-                          {pkgTotal} 个包裹 · 已打印
+                    <div className="space-y-0.5">
+                      <p className="whitespace-nowrap text-[11px] text-muted-foreground">{pkgTotal} 个包裹 · 标签已生成</p>
+                      {info?.map(p => (
+                        <p key={p.packageSn} className="whitespace-nowrap font-mono text-[11px]">
+                          {p.packageSn} · {p.skcNum ?? p.packageDetails.reduce((sum, item) => sum + (item.skuNum ?? 0), 0)} 件
                         </p>
-                        {info && info.length > 0
-                          ? info.map((p) => (
-                              <p key={p.packageSn} className="whitespace-nowrap font-mono text-[11px]">
-                                {p.packageSn} ·{" "}
-                                {p.skcNum ?? p.packageDetails.reduce((a, d) => a + (d.skuNum ?? 0), 0)} 件
-                              </p>
-                            ))
-                          : r.packageSns.map((sn) => (
-                              <p key={sn} className="whitespace-nowrap font-mono text-[11px]">
-                                {sn}
-                              </p>
-                            ))}
-                      </div>
-                    ) : plan ? (
-                      <div className="space-y-1">
-                        <p className="whitespace-nowrap text-[11px] text-muted-foreground">
-                          预计 {plan.length} 包 · 待打印
-                        </p>
-                        <div className="flex flex-wrap gap-1">
-                          {plan.map((n, i) => (
-                            <span
-                              key={i}
-                              className="rounded-[4px] border border-dashed px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-muted-foreground"
-                            >
-                              {n}
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    ) : (
-                      <span className="text-[11px] text-muted-foreground">
-                        预计超 10 包（以官方打印锁定为准）
-                      </span>
-                    )}
+                      ))}
+                    </div>
                   </td>
                   <td className={cn(GROUP_TD, "whitespace-nowrap text-muted-foreground")}>
-                    {carton != null && carton > 0 ? `${carton} 件/包` : "未建档（整单一包）"}
+                    {carton != null && carton > 0 ? `${carton} 件/包` : "未设置"}
                   </td>
                   <td className={cn(GROUP_TD, "text-right tabular-nums")}>
                     {r.deliverSkcNum ?? <EmptyHint />}
                   </td>
                   <td className={cn(GROUP_TD, "whitespace-nowrap tabular-nums")}>
-                    {st === undefined ? (
+                    {!invLinked ? <span className="text-muted-foreground">联动已关闭</span> : !stock.has(r.deliveryOrderSn) && st === null && invRef?.[r.skcExtCode ?? ""]?.shipState ? (
+                      <span className="text-muted-foreground">本次不扣减</span>
+                    ) : st === undefined ? (
                       <span className="text-muted-foreground">—</span>
                     ) : st ? (
                       <span className={cn(st.short && invLinked && "text-red-600 dark:text-red-400")}>
@@ -580,7 +545,7 @@ function AutoShipGroupCard({
                         {st.short && invLinked && <span className="ml-1">不足</span>}
                       </span>
                     ) : (
-                      <span className="text-muted-foreground">未建档 · 不联动</span>
+                      <span className="text-muted-foreground">未联动库存</span>
                     )}
                   </td>
                 </tr>

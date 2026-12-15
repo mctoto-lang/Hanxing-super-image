@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { barcodeResults, barcodeStores, inventoryActions, inventoryStockRow, movement, productionReadScope } from "./inventory-catalog"
-import { sharedTemuActions } from "./temu-catalog"
+import { mcpListShipments, sharedTemuActions } from "./temu-catalog"
+import { changeResult } from "./shipment-logistics"
 import { businessScopes } from "./mcp-business"
 import { openOperationResult, stockReceiptSchema } from "./operation-receipts"
 export { stockReceiptSchema } from "./operation-receipts"
@@ -117,11 +118,19 @@ export const openActions = {
 export type OpenAction = keyof typeof openActions
 export const actionNames = Object.keys(openActions) as OpenAction[]
 
+// MCP exposes batch lookup and logistics receipts without changing the HTTP contract.
+export const mcpSharedActions = {
+  ...openActions,
+  temu_list_shipments: mcpListShipments,
+  operations_get_receipt: { ...openActions.operations_get_receipt, output: changeResult },
+}
+
 export function isOpenAction(name: string): name is OpenAction {
   return Object.hasOwn(openActions, name)
 }
 
-export function outputSchema(name: OpenAction) {
+export function outputSchema(name: OpenAction, transport: "rest" | "mcp" = "rest") {
+  const action = transport === "mcp" ? mcpSharedActions[name] : openActions[name]
   return z.object({ requestId: z.uuid().describe("本次请求的跟踪编号，可用于查询调用审计"),
-    data: openActions[name].output.describe(openActions[name].title + "的业务结果") })
+    data: action.output.describe(action.title + "的业务结果") })
 }
