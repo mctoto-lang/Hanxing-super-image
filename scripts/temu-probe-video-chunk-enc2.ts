@@ -2,6 +2,8 @@
  * 已实证 upload_init 只收 JSON；store_video（单请求）收 multipart。
  * 本探针用 5MB 零字节分片走完 part→complete（产物 vid 不挂载任何商品，无害废弃）。
  * 运行：cmd //c pnpm tsx scripts/temu-probe-video-chunk-enc2.ts */
+import { fetchTemuDirect } from "../src/lib/temu-api/rate-limit"
+
 try {
   process.loadEnvFile()
 } catch {}
@@ -27,7 +29,7 @@ async function main() {
   }
 
   // init（JSON，已实证）
-  const initRes = await fetch(`${BASE}/upload_init`, {
+  const initRes = await fetchTemuDirect(ctx, "galerie", `${BASE}/upload_init`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ create_media: true, content_type: "video/mp4", sign }),
@@ -44,13 +46,13 @@ async function main() {
     fd.append("part_file", new Blob([new Uint8Array(PART_BYTES)], { type: "application/octet-stream" }), "part-1")
     fd.append("part_num", "1")
     fd.append("sign", chunkSign)
-    const res = await fetch(`${BASE}/upload_part`, { method: "POST", body: fd })
+    const res = await fetchTemuDirect(ctx, "galerie", `${BASE}/upload_part`, { method: "POST", body: fd })
     console.log(`[part multipart] HTTP ${res.status} → ${(await res.text()).slice(0, 200)}`)
   }
 
   // complete A：JSON
   {
-    const res = await fetch(`${BASE}/upload_complete`, {
+    const res = await fetchTemuDirect(ctx, "galerie", `${BASE}/upload_complete`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ sign: chunkSign }),

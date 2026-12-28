@@ -46,7 +46,7 @@ vi.mock("@/server/services/temu-cache", () => ({
 vi.mock("@/lib/temu-api/app-config", () => ({
   MAX_STORES_PER_APP: 20,
   getTemuAppCredential: async () => ({
-    appKey: "test-app-key",
+    appKey: "test-temu-store-health-app",
     appSecret: "test-app-secret",
     source: "test",
   }),

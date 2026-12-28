@@ -29,10 +29,14 @@ import {
   isBoxMarkPending,
   isTemuPermissionError,
   isTemuTokenExpired,
+  TEMU_CN_GATEWAY,
+  TEMU_PA_GATEWAY,
   TemuApiError,
   type TemuCallContext,
   type TemuMutationEvent,
 } from "@/lib/temu-api/client"
+import { hasTemuLimitCode, withTemuTraffic } from "@/lib/temu-api/rate-limit"
+import { readBodyBounded } from "@/lib/net/read-body-bounded"
 import { getTemuCallContext, upsertShipOrderRows } from "@/server/services/temu-sync"
 import { claimPackingSubmission, finishPackingSubmission } from "@/server/services/temu-packing-submissions"
 import { SHIP_ORDER_STATUS } from "@/lib/temu-api/workbench-labels"
@@ -1287,7 +1291,7 @@ export async function getShipStagingAction(input: unknown) {
       }
       return { error: null as string | null, rows, complete }
     }
-    const data = q.fresh ? await load() : await temuCached(key, load)
+    const data = q.fresh ? await load() : await temuCached(key, load, { shouldCache: data => !data.error })
     if (data.error) return { ok: false as const, error: data.error }
     return { ok: true as const, rows: data.rows, complete: data.complete === true }
   } catch (err) {
@@ -1848,6 +1852,9 @@ export interface TemuExpressNoteResult {
   items: TemuExpressNoteItem[]
 }
 
+// 下载请求携带店铺明文令牌，只能发送至已登记的 TEMU 网关，不向重定向目标转发。
+const EXPRESS_NOTE_ORIGINS = new Set([TEMU_CN_GATEWAY, TEMU_PA_GATEWAY].map(url => new URL(url).origin))
+
 /** 运单标签内容拉取的签名四头（官方运单标签打印说明·三：app-key/access-token/timestamp
  *  三键按 ASCII 升序 key+value 依次拼接，前后拼 app_secret，MD5 32 位大写） */
 function buildExpressNoteHeaders(ctx: TemuCallContext): Record<string, string> {
@@ -1894,7 +1901,6 @@ export async function getShipExpressNoteAction(
     if (mismatch) return { ok: false, error: `运单 ${mismatch.sn} 不属于当前操作店铺，请按店打印` }
     const built = await getTemuCallContext(guard.store)
     if ("error" in built) return { ok: false as const, error: built.error }
-    const headers = buildExpressNoteHeaders(built)
     const results: TemuExpressNoteResult[] = []
     for (const note of q.notes) {
       try {
@@ -1910,17 +1916,36 @@ export async function getShipExpressNoteAction(
         let lastError: string | null = null
         for (const d of details) {
           const childSn = str(d.childWaybillSn, 64) ?? ""
-          const url = str(d.childWaybillNote, 500) ?? ""
+          const url = str(d.childWaybillNote, 2048) ?? ""
           if (!url) continue
           try {
-            const resp = await fetch(url, { headers, cache: "no-store" })
-            if (!resp.ok) {
-              lastError = `标签内容拉取失败（HTTP ${resp.status}）`
-              continue
+            const target = new URL(url)
+            if (target.username || target.password || !EXPRESS_NOTE_ORIGINS.has(target.origin)) {
+              throw new Error("运单标签地址不属于已登记的 TEMU 网关")
             }
-            const contentType = resp.headers.get("content-type") ?? "application/octet-stream"
-            const buf = Buffer.from(await resp.arrayBuffer())
-            if (buf.byteLength === 0 || buf.byteLength > 15 * 1024 * 1024) {
+            const { contentType, buf } = await withTemuTraffic(built, "express.note.download", async limited => {
+              const resp = await fetch(target.href, {
+                headers: buildExpressNoteHeaders(built), cache: "no-store", signal: AbortSignal.timeout(20_000),
+                redirect: "error",
+              })
+              if (resp.status === 429) limited()
+              const contentType = resp.headers.get("content-type") ?? "application/octet-stream"
+              if (!resp.ok && !contentType.includes("json")) {
+                await resp.body?.cancel().catch(() => undefined)
+                throw new Error(`HTTP ${resp.status}`)
+              }
+              const buf = await readBodyBounded(resp, 15 * 1024 * 1024)
+              if (contentType.includes("json") || buf[0] === 0x7b) {
+                const reply = JSON.parse(buf.toString("utf8"))
+                if (hasTemuLimitCode(reply)) {
+                  limited(reply.requestId)
+                  throw new Error("TEMU 请求过于频繁（4000004）")
+                }
+                throw new Error(`官方返回了 JSON，未取得标签（HTTP ${resp.status}）`)
+              }
+              return { contentType, buf }
+            })
+            if (buf.byteLength === 0) {
               lastError = `标签内容异常（${buf.byteLength} 字节）`
               continue
             }
@@ -3098,7 +3123,7 @@ export async function getTemuSyncShipOrdersAction(input: {
       .limit(500)
 
   // fresh 实时拉取（口径同发货页列表）：各店并行 ①裸查最新一页落库 ②基准单号核对
-  // 收敛官方已移除单（freshPullStore 共用；各店独立 3qps 限速桶，并行不互挤）。
+  // 收敛官方已移除单。同一应用下的店铺由客户端统一排队。
   // 未录入 token 的店静默跳过（本就无官方数据可拉）；其余失败进 freshWarning 降级本地。
   let freshStats: { fetched: number; missing: number } | undefined
   let freshWarning: string | undefined

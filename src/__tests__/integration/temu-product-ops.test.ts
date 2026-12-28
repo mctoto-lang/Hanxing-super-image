@@ -75,7 +75,7 @@ vi.mock("@/server/services/temu-cache", () => ({
 // 发货仓库标签加载（getTemuCallContext）需要企业级应用凭证——测试企业未配置，固定注入
 vi.mock("@/lib/temu-api/app-config", () => ({
   getTemuAppCredential: async () => ({
-    appKey: "test-app-key",
+    appKey: "test-temu-product-ops-app",
     appSecret: "test-app-secret",
     source: "test",
   }),

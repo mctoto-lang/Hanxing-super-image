@@ -45,7 +45,7 @@ vi.mock("@/lib/temu-api/app-config", async () => {
   const { DEMO_APP_KEY } = await import("@/lib/temu-api/demo-api")
   return {
     getTemuAppCredential: async () => ({
-      appKey: "test-app-key",
+      appKey: "test-inventory-temu-link-app",
       appSecret: "test-app-secret",
       source: "test",
     }),

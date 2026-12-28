@@ -36,9 +36,12 @@ import { temuDayStr, temuStartOfToday, temuStartOfWeek } from "@/server/services
 
 // 列表也会补全发货地址，默认提供空地址簿。
 beforeEach(() => { vi.stubGlobal("fetch", mockWizardFetch({ "bg.mall.address.get": [] })) })
-afterEach(() => { vi.unstubAllGlobals() })
+afterEach(() => {
+  vi.unstubAllGlobals()
+  mockSession.appKey = "test-temu-ship-app"
+})
 
-const mockSession = vi.hoisted(() => ({ userId: null as string | null }))
+const mockSession = vi.hoisted(() => ({ userId: null as string | null, appKey: "test-temu-ship-app" }))
 vi.mock("@/lib/auth/config", () => ({
   auth: async () =>
     mockSession.userId ? { user: { id: mockSession.userId } } : null,
@@ -50,7 +53,7 @@ vi.mock("@/server/services/temu-cache", () => ({
 }))
 vi.mock("@/lib/temu-api/app-config", () => ({
   getTemuAppCredential: async () => ({
-    appKey: "test-app-key",
+    appKey: mockSession.appKey,
     appSecret: "test-app-secret",
     source: "test",
   }),
@@ -1908,12 +1911,13 @@ describe("运单标签获取（getShipExpressNoteAction）", () => {
     const base = mockWizardFetch({
       "bg.shiporder.express.note.get": {
         tmsChildWaybillSnNoteDetails: [
-          { childWaybillSn: "CHILD-1", childWaybillNote: "https://note.example.com/waybill/1" },
+          { childWaybillSn: "CHILD-1", childWaybillNote: "https://openapi.kuajingmaihuo.com/waybill/1" },
         ],
       },
     })
     const fn = vi.fn(async (url: string, init?: RequestInit) => {
-      if (String(url).includes("note.example.com")) {
+      if (String(url).endsWith("/waybill/1")) {
+        expect(init?.redirect).toBe("error")
         captured.push({ url: String(url), headers: (init?.headers ?? {}) as Record<string, string> })
         return {
           ok: true,
@@ -1937,12 +1941,12 @@ describe("运单标签获取（getShipExpressNoteAction）", () => {
     expect(Buffer.from(r.results[0]?.items[0]?.dataBase64 ?? "", "base64").toString()).toBe("PNGDATA")
     // 四头齐全；sign = md5(secret + access-token/token + app-key/key + timestamp/ts + secret) 大写 32 位
     const h = captured[0]?.headers
-    expect(h?.["app-key"]).toBe("test-app-key")
+    expect(h?.["app-key"]).toBe(mockSession.appKey)
     expect(h?.["access-token"]).toBe("ship-test-token")
     const ts = String(h?.timestamp ?? "")
     expect(ts).toMatch(/^\d+$/)
     const expected = createHash("md5")
-      .update(`test-app-secretaccess-tokenship-test-tokenapp-keytest-app-keytimestamp${ts}test-app-secret`)
+      .update(`test-app-secretaccess-tokenship-test-tokenapp-key${mockSession.appKey}timestamp${ts}test-app-secret`)
       .digest("hex")
       .toUpperCase()
     expect(h?.sign).toBe(expected)
@@ -1974,11 +1978,11 @@ describe("运单标签获取（getShipExpressNoteAction）", () => {
     mockSession.userId = ownerId
     const base = mockWizardFetch({
       "bg.shiporder.express.note.get": {
-        tmsChildWaybillSnNoteDetails: [{ childWaybillSn: "CHILD-9", childWaybillNote: "https://note.example.com/broken" }],
+        tmsChildWaybillSnNoteDetails: [{ childWaybillSn: "CHILD-9", childWaybillNote: "https://openapi.kuajingmaihuo.com/broken" }],
       },
     })
     const fn = vi.fn(async (url: string, init?: RequestInit) => {
-      if (String(url).includes("note.example.com")) {
+      if (String(url).endsWith("/broken")) {
         return { ok: false, status: 404, headers: { get: () => null } } as unknown as Response
       }
       return base(url, init)
@@ -1994,9 +1998,47 @@ describe("运单标签获取（getShipExpressNoteAction）", () => {
     expect(r.results[0]?.error).toContain("HTTP 404")
     vi.unstubAllGlobals()
   })
+
+  it("外部地址不带出店铺凭证，网关返回的限频 JSON 不作为标签打印", async () => {
+    mockSession.userId = ownerId
+    mockSession.appKey = randomUUID()
+    const gateway = mockWizardFetch({
+      "bg.shiporder.express.note.get": {
+        tmsChildWaybillSnNoteDetails: [
+          { childWaybillSn: "X", childWaybillNote: "https://openapi.kuajingmaihuo.com.example.invalid/waybill" },
+          { childWaybillSn: "Y", childWaybillNote: "https://openapi-b-partner.temu.com/waybill" },
+        ],
+      },
+    })
+    const fn = vi.fn(async (url: string, init?: RequestInit) =>
+      url.endsWith("/waybill") ? Response.json({ errorCode: 4000004 }) : gateway(url, init))
+    vi.stubGlobal("fetch", fn)
+    const result = await getShipExpressNoteAction({
+      store: storeId, notes: [{ expressCompanyId: 710, expressDeliverySn: "SN-LIMIT" }],
+    })
+    expect(fn.mock.calls.map(([url]) => url)).toEqual([
+      "https://openapi.kuajingmaihuo.com/openapi/router", "https://openapi-b-partner.temu.com/waybill",
+    ])
+    expect(result).toMatchObject({ ok: true, results: [{ ok: false, items: [], error: expect.stringContaining("4000004") }] })
+  }, 12_000)
 })
 
 describe("第十二轮审查修复回归", () => {
+  it("装箱仅有 HTTP 429 时保留防重记录，再次提交同一发货单不会发出请求", async () => {
+    mockSession.userId = ownerId
+    mockSession.appKey = randomUUID()
+    const fn = vi.fn(async () => new Response("Too many requests", { status: 429 }))
+    vi.stubGlobal("fetch", fn)
+    const input = {
+      store: storeId, deliveryOrderSns: ["FH-NO-RECEIPT-429"], deliveryAddressId: 101, skipInventory: true,
+      payload: { deliverMethod: 3, expressCompanyId: 44, expressCompanyName: "物流商",
+        expressDeliverySn: "TRACK-429", expressPackageNum: 1 },
+    }
+    expect(await sendPackingAction(input)).toMatchObject({ ok: false, uncertain: true, error: expect.stringContaining("HTTP 429") })
+    expect(await sendPackingAction(input)).toMatchObject({ ok: false, code: "shipment_already_submitted" })
+    expect(fn).toHaveBeenCalledOnce()
+  }, 12_000)
+
   it(
     "装箱发货 45 个单号的官方回查按 20 分批：3 次调用片长 20/20/5 且顺序首尾相接（R-3-1）",
     { timeout: 30_000 },
@@ -2093,7 +2135,7 @@ describe("第十二轮审查修复回归", () => {
         return {
           ...actual,
           getTemuAppCredential: async () => ({
-            appKey: "test-app-key",
+            appKey: mockSession.appKey,
             appSecret: "test-app-secret",
             source: "test",
           }),

@@ -182,11 +182,9 @@ export async function getTemuPurchaseOrdersAction(input: {
     const guard = await requireTemuStore(q.store, "temu_purchase")
     if (!guard.ok) return guard
     const { store } = guard
-    return temuCached(`${store.enterpriseId}:purchase:${store.id}:${q.status}:${businessDay}:${q.batchPage}`, () =>
-      loadPurchaseOrders(store, q.status, q.batchPage),
-    )
+    return cachedPurchaseOrders(store, q.status, q.batchPage, businessDay)
   }
-  // 全部店铺：企业鉴权 → 启用店铺逐店串行扇出（共用 3qps 限速闸门），
+  // 全部店铺：企业鉴权 → 启用店铺逐店读取（共用应用和店铺额度），
   // 个别店铺失败不阻断整体（收集 errors），合并后按 purchaseTime 重排
   let ctx
   try {
@@ -198,29 +196,35 @@ export async function getTemuPurchaseOrdersAction(input: {
     }
   }
   const { enterpriseId } = getCurrentEnterpriseScope(ctx)
-  return temuCached(`${enterpriseId}:purchase:all:${q.app ?? "all"}:${q.status}:${businessDay}:${q.batchPage}`, async () => {
-    const storeConds = [eq(temuStores.enterpriseId, enterpriseId), eq(temuStores.enabled, true)]
-    if (q.app) storeConds.push(eq(temuStores.appId, q.app))
-    const storeRows = await db
-      .select()
-      .from(temuStores)
-      .where(and(...storeConds))
-      .orderBy(asc(temuStores.sortOrder), asc(temuStores.createdAt))
-    const rows: TemuPurchaseOrderRow[] = []
-    const errors: Array<{ store: string; error: string }> = []
-    let total = 0
-    for (const store of storeRows) {
-      const r = await loadPurchaseOrders(store, q.status, q.batchPage)
-      if (r.ok) {
-        rows.push(...r.rows)
-        total += r.total
-      } else {
-        errors.push({ store: store.name, error: r.error })
-      }
+  const storeConds = [eq(temuStores.enterpriseId, enterpriseId), eq(temuStores.enabled, true)]
+  if (q.app) storeConds.push(eq(temuStores.appId, q.app))
+  const storeRows = await db
+    .select()
+    .from(temuStores)
+    .where(and(...storeConds))
+    .orderBy(asc(temuStores.sortOrder), asc(temuStores.createdAt))
+  const rows: TemuPurchaseOrderRow[] = []
+  const errors: Array<{ store: string; error: string }> = []
+  let total = 0
+  for (const store of storeRows) {
+    const r = await cachedPurchaseOrders(store, q.status, q.batchPage, businessDay)
+    if (r.ok) {
+      rows.push(...r.rows)
+      total += r.total
+    } else {
+      errors.push({ store: store.name, error: r.error })
     }
-    rows.sort((a, b) => (b.purchaseTime ?? 0) - (a.purchaseTime ?? 0))
-    return { ok: true as const, rows, total, ...(errors.length ? { errors } : {}) }
-  })
+  }
+  rows.sort((a, b) => (b.purchaseTime ?? 0) - (a.purchaseTime ?? 0))
+  return { ok: true as const, rows, total, ...(errors.length ? { errors } : {}) }
+}
+
+// 单店、全店、按主体和开放查询共用单店读取。只缓存完整成功的结果，允许局部失败后单独重试。
+function cachedPurchaseOrders(store: StoreRow, status: string, batchPage: number, day: string) {
+  return temuCached(
+    `${store.enterpriseId}:purchase:${store.id}:${status}:${day}:${batchPage}`,
+    () => loadPurchaseOrders(store, status, batchPage),
+  )
 }
 
 async function loadPurchaseOrders(
@@ -248,11 +252,15 @@ async function loadPurchaseOrders(
         subOrderForSupplierList?: unknown
       }>("bg.glo.purchaseorder.get", { ...params, pageNo }, built)
       sourceTotal = num(envelope.result?.total) ?? sourceTotal
-      const pageRows = asList(envelope.result?.subOrderForSupplierList)
+      const raw = envelope.result?.subOrderForSupplierList ?? (sourceTotal === 0 ? [] : null)
+      const pageRows = asList(raw)
+      if (!Array.isArray(raw) || pageRows.length !== raw.length) {
+        return { ok: false, error: `TEMU 备货单第 ${pageNo} 页未返回有效列表，请重新查询` }
+      }
       hasMore = sourceTotal === null ? pageRows.length === pageSize : pageNo * pageSize < sourceTotal
       for (const it of pageRows) {
         const sn = str(it.subPurchaseOrderSn, 64)
-        if (!sn) continue
+        if (!sn) return { ok: false, error: `TEMU 备货单第 ${pageNo} 页缺少子单号，请重新查询` }
         const skuRows: TemuPurchaseSkuRow[] = asList(it.skuQuantityDetailList)
           .map((s) => ({
             productSkuId: idStr(s.productSkuId, 32) ?? "",
@@ -509,7 +517,7 @@ export interface TemuStockApplyBatchResult {
 }
 
 /**
- * 批量申报备货（逐项串行调 bg.glo.purchaseorder.apply，3qps 令牌桶控频）。
+ * 批量申报备货（逐项串行调 bg.glo.purchaseorder.apply，共用客户端限流）。
  * 数量/商品限制以官方错误原样透传（apply 上限官方未文档化——定制品 3002、
  * 非本店商品 2000000 已实测；量上限首次真实申报确认）。
  */

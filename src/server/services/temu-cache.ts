@@ -38,22 +38,24 @@ function prune(): void {
 export async function temuCached<T>(
   key: string,
   load: () => Promise<T>,
-  opts?: { ttlMs?: number },
+  opts?: { ttlMs?: number; shouldCache?: (value: T) => boolean },
 ): Promise<T> {
   const hit = cache.get(key)
   if (hit && hit.expiresAt > Date.now()) return hit.value as T
   const pending = inflight.get(key) as Promise<T> | undefined
   if (pending) return pending
-  const p = (async () => {
-    try {
-      const value = await load()
+  const p = Promise.resolve().then(load).then(value => {
+    // 写后失效时，较早发出的查询可能随后才完成，不允许覆盖新查询。
+    // 多数 Action 将异常转换成 { ok: false }，与抛错一样不能缓存到下一次刷新。
+    const failed = typeof value === "object" && value !== null && "ok" in value && value.ok === false
+    if (inflight.get(key) === p && !failed && (opts?.shouldCache?.(value) ?? true)) {
       cache.set(key, { expiresAt: Date.now() + (opts?.ttlMs ?? TEMU_CACHE_TTL_MS), value })
       if (cache.size > MAX_ENTRIES) prune()
-      return value
-    } finally {
-      inflight.delete(key)
     }
-  })()
+    return value
+  }).finally(() => {
+    if (inflight.get(key) === p) inflight.delete(key)
+  })
   inflight.set(key, p)
   return p
 }
@@ -64,9 +66,10 @@ export async function temuCached<T>(
  *  写后全店视图逐店重拉 detail.query 可达分钟级 */
 export function invalidateTemuCache(enterpriseId: string, storeId?: string): void {
   const prefix = `${enterpriseId}:`
-  for (const key of [...cache.keys()]) {
+  for (const key of new Set([...cache.keys(), ...inflight.keys()])) {
     if (!key.startsWith(prefix)) continue
     if (storeId != null && key.slice(prefix.length).split(":")[1] !== storeId) continue
     cache.delete(key)
+    inflight.delete(key)
   }
 }

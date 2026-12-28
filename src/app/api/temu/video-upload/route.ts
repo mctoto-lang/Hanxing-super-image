@@ -3,6 +3,7 @@ import { NextResponse } from "next/server"
 import { requireTemuStore } from "@/server/services/temu-access"
 import { apiError, withRouteHandler } from "@/lib/api/route-helpers"
 import { callTemuApi, type TemuCallContext } from "@/lib/temu-api/client"
+import { fetchTemuDirect, hasTemuLimitCode } from "@/lib/temu-api/rate-limit"
 import { getTemuCallContext } from "@/server/services/temu-sync"
 
 /**
@@ -49,13 +50,14 @@ async function fetchUploadSign(ctx: TemuCallContext) {
  * supported，仅 application/json 被接受；part 的 part_file 是 File 字段收 multipart）。
  * 官方错误体也是 JSON，透传给前端定位 */
 async function postGalerie(
+  ctx: TemuCallContext,
   path: string,
   body: FormData | string,
   contentType?: string,
 ): Promise<Record<string, unknown>> {
   const headers: Record<string, string> = {}
   if (contentType) headers["content-type"] = contentType
-  const res = await fetch(`${GALERIE_BASE}${path}`, { method: "POST", headers, body })
+  const res = await fetchTemuDirect(ctx, "galerie", `${GALERIE_BASE}${path}`, { method: "POST", headers, body })
   const text = await res.text()
   let json: Record<string, unknown> = {}
   try {
@@ -63,9 +65,12 @@ async function postGalerie(
   } catch {
     throw new Error(`官方上传端点返回非 JSON（HTTP ${res.status}）：${text.slice(0, 200)}`)
   }
-  if (!res.ok || json.error_code != null) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) throw new Error("官方上传端点未返回有效回执")
+  const code = hasTemuLimitCode(json) ? 4000004 : json.error_code ?? json.errorCode
+  if (!res.ok || code != null || json.success === false) {
+    const message = json.error_msg ?? json.errorMsg ?? "未提供错误说明"
     throw new Error(
-      `官方上传端点失败（HTTP ${res.status}${json.error_code != null ? ` ${json.error_code}` : ""}）：${String(json.error_msg ?? text).slice(0, 200)}`,
+      `官方上传端点失败（HTTP ${res.status}${code != null ? ` ${code}` : ""}）：${String(message).slice(0, 200)}`,
     )
   }
   return json
@@ -96,8 +101,9 @@ export const POST = withRouteHandler(async (request: Request) => {
     }
   }
 
-  const ctx = await getTemuCallContext(store)
-  if ("error" in ctx) return apiError(ctx.error, 400)
+  const built = await getTemuCallContext(store)
+  if ("error" in built) return apiError(built.error, 400)
+  const ctx = { ...built, signal: request.signal }
 
   try {
     if (op === "single") {
@@ -112,7 +118,7 @@ export const POST = withRouteHandler(async (request: Request) => {
       fd.append("sign", sign)
       const md5 = form.get("contentMd5")
       if (typeof md5 === "string" && md5) fd.append("content_md5", md5)
-      const json = await postGalerie("/v1/store_video", fd)
+      const json = await postGalerie(ctx, "/v1/store_video", fd)
       const vid = typeof json.vid === "string" ? json.vid : ""
       if (!vid) return apiError(`官方未返回 vid：${JSON.stringify(json).slice(0, 200)}`, 502)
       return NextResponse.json({ ok: true, vid, url: typeof json.url === "string" ? json.url : "" })
@@ -123,6 +129,7 @@ export const POST = withRouteHandler(async (request: Request) => {
       if (!contentType.startsWith("video/")) return apiError("仅支持视频文件", 415)
       const sign = await fetchUploadSign(ctx)
       const json = await postGalerie(
+        ctx,
         "/large_file/v1/video/upload_init",
         JSON.stringify({ create_media: true, content_type: contentType, sign }),
         "application/json",
@@ -135,9 +142,12 @@ export const POST = withRouteHandler(async (request: Request) => {
     if (op === "part") {
       const uploadSign = String(form.get("uploadSign") ?? "")
       const partNum = String(form.get("partNum") ?? "")
-      if (!uploadSign || !partNum) return apiError("缺少分片上传 sign 或分片编号", 400)
+      if (!uploadSign || !/^[1-9]\d*$/.test(partNum) || !Number.isSafeInteger(Number(partNum))) {
+        return apiError("分片上传 sign 或分片编号无效", 400)
+      }
       const file = form.get("file")
       if (!(file instanceof File)) return apiError("缺少分片文件", 400)
+      if (file.size === 0) return apiError("分片文件为空", 400)
       if (file.size > MAX_PART_BYTES) return apiError("分片超过 20MB 上限（须为 5MB 整数倍）", 413)
       const fd = new FormData()
       fd.append("part_file", file, `part-${partNum}`)
@@ -145,8 +155,12 @@ export const POST = withRouteHandler(async (request: Request) => {
       fd.append("sign", uploadSign)
       const md5 = form.get("contentMd5")
       if (typeof md5 === "string" && md5) fd.append("content_md5", md5)
-      const json = await postGalerie("/large_file/v1/video/upload_part", fd)
-      return NextResponse.json({ ok: true, uploadedPartNum: json.uploaded_part_num })
+      const json = await postGalerie(ctx, "/large_file/v1/video/upload_part", fd)
+      const uploaded = json.uploaded_part_num
+      if (uploaded !== Number(partNum) && uploaded !== partNum) {
+        return apiError(`官方未确认本次上传的分片编号 ${partNum}`, 502)
+      }
+      return NextResponse.json({ ok: true, uploadedPartNum: Number(uploaded) })
     }
 
     if (op === "complete") {
@@ -156,6 +170,7 @@ export const POST = withRouteHandler(async (request: Request) => {
       const payload: Record<string, unknown> = { sign: uploadSign }
       if (typeof md5 === "string" && md5) payload.content_md5 = md5
       const json = await postGalerie(
+        ctx,
         "/large_file/v1/video/upload_complete",
         JSON.stringify(payload),
         "application/json",

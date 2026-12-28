@@ -1,4 +1,5 @@
 import { signTemuRequest } from "./sign"
+import { fetchTemuDirect, waitForTemu, withTemuTraffic } from "./rate-limit"
 import { DEMO_APP_KEY, demoApiEnvelope } from "./demo-api"
 
 /**
@@ -155,6 +156,7 @@ export function gatewayUrl(gateway: TemuGateway): string {
 
 export class TemuApiError extends Error {
   readonly errorCode?: number
+  readonly httpStatus?: number
   /** 官方原始错误文案（不含本地格式化包装——错误码钓鱼解析用这个） */
   readonly errorMsg?: string
   readonly requestId?: string
@@ -165,6 +167,7 @@ export class TemuApiError extends Error {
     message: string,
     opts: {
       errorCode?: number
+      httpStatus?: number
       errorMsg?: string
       requestId?: string
       apiType: string
@@ -174,6 +177,7 @@ export class TemuApiError extends Error {
     super(message)
     this.name = "TemuApiError"
     this.errorCode = opts.errorCode
+    this.httpStatus = opts.httpStatus
     this.errorMsg = opts.errorMsg
     this.requestId = opts.requestId
     this.apiType = opts.apiType
@@ -204,6 +208,10 @@ export function isTemuNetworkError(err: unknown): err is TemuNetworkError {
   return err instanceof TemuNetworkError
 }
 
+export function isTemuRateLimited(err: unknown): boolean {
+  return err instanceof TemuApiError && (err.httpStatus === 429 || err.errorCode === 4000004)
+}
+
 export function isTemuTokenExpired(err: unknown): err is TemuTokenExpiredError {
   return err instanceof TemuApiError && err.errorCode === 7000007
 }
@@ -214,121 +222,6 @@ export function isTemuPermissionError(err: unknown): err is TemuApiError {
     err instanceof TemuApiError &&
     (err.errorCode === 7000019 || err.errorCode === 7000022 || err.errorCode === 7000005)
   )
-}
-
-/* ------------------------------------------------------------------ */
-/* 频控（每店铺令牌桶；官方大多接口 3~5 qps/店铺）                       */
-/* ------------------------------------------------------------------ */
-
-class TokenBucket {
-  private tokens: number
-  private lastRefillMs: number
-
-  constructor(
-    readonly capacity: number,
-    private readonly refillPerSec: number,
-  ) {
-    this.tokens = capacity
-    this.lastRefillMs = Date.now()
-  }
-
-  private refill(): void {
-    const now = Date.now()
-    const add = ((now - this.lastRefillMs) / 1000) * this.refillPerSec
-    if (add > 0) {
-      this.tokens = Math.min(this.capacity, this.tokens + add)
-      this.lastRefillMs = now
-    }
-  }
-
-  async take(): Promise<void> {
-    // 上限 30s 防死循环（外部 signal 取消时由 fetch 阶段抛出）
-    for (let waited = 0; waited < 30_000; ) {
-      this.refill()
-      if (this.tokens >= 1) {
-        this.tokens -= 1
-        return
-      }
-      const deficitMs = ((1 - this.tokens) / this.refillPerSec) * 1000
-      const sleepMs = Math.max(20, Math.ceil(deficitMs))
-      await new Promise((r) => setTimeout(r, sleepMs))
-      waited += sleepMs
-    }
-    throw new Error("TEMU API 频控等待超时（30s）")
-  }
-}
-
-const rateBuckets = new Map<string, TokenBucket>()
-
-/* 跨进程最小间隔闸门（Redis）：worker 与 Web 进程各持进程内令牌桶，同店
- * 叠加可达 2×qps 超官方限制；此闸门用 Redis 服务器时间戳保证同店相邻两次
- * 调用跨进程间隔 ≥1000/qps ms。Redis 不可用时一次性降级（warn 后本进程
- * 直接放行），行为回到进程内桶 + 瞬时错误重试兜底。 */
-const RATE_GATE_LUA = `
-local last = redis.call('GET', KEYS[1])
-local t = redis.call('TIME')
-local now = t[1] * 1000 + math.floor(t[2] / 1000)
-if last then
-  local wait = tonumber(ARGV[1]) - (now - tonumber(last))
-  if wait > 0 then return wait end
-end
-redis.call('SET', KEYS[1], tostring(now), 'PX', 5000)
-return 0`
-
-/** 等待累计上限：重度竞争时放行退化为进程内桶行为，不与令牌桶的 30s 叠加 */
-const RATE_GATE_MAX_WAIT_MS = 5_000
-
-let redisGateImport: Promise<typeof import("../redis")> | null = null
-let redisGateDisabled = false
-let redisGateWarned = false
-
-function disableRedisGate(): void {
-  redisGateDisabled = true
-  if (!redisGateWarned) {
-    redisGateWarned = true
-    console.warn("[temu-rate-gate] Redis 不可用，跨进程限速降级为进程内令牌桶 + 瞬时错误重试")
-  }
-}
-
-async function crossProcessRateGate(key: string, qps: number): Promise<void> {
-  if (redisGateDisabled) return
-  try {
-    redisGateImport ??= import("../redis")
-    const { redis } = await redisGateImport
-    const redisKey = `hanxing:temu:rate-gate:${key}`
-    const minIntervalMs = Math.ceil(1000 / qps)
-    for (let waited = 0; waited < RATE_GATE_MAX_WAIT_MS; ) {
-      let waitMs: number
-      try {
-        waitMs = Number(await redis.eval(RATE_GATE_LUA, 1, redisKey, minIntervalMs)) || 0
-      } catch {
-        disableRedisGate()
-        return
-      }
-      if (waitMs <= 0) return
-      const sleepMs = Math.min(waitMs, 500)
-      await new Promise((r) => setTimeout(r, sleepMs))
-      waited += sleepMs
-    }
-  } catch {
-    disableRedisGate()
-  }
-}
-
-/** 仅测试用：复位跨进程闸门状态 */
-export function resetTemuRateGateForTest(): void {
-  redisGateImport = null
-  redisGateDisabled = false
-  redisGateWarned = false
-}
-
-function takeRateToken(key: string, qps: number): Promise<void> {
-  let bucket = rateBuckets.get(key)
-  if (!bucket || bucket.capacity !== qps) {
-    bucket = new TokenBucket(qps, qps)
-    rateBuckets.set(key, bucket)
-  }
-  return bucket.take().then(() => crossProcessRateGate(key, qps))
 }
 
 /* ------------------------------------------------------------------ */
@@ -357,7 +250,8 @@ function unwrapNestedEnvelope<T>(
   envelope: TemuEnvelope<T>,
   type: string,
 ): TemuEnvelope<T> {
-  if (!type.startsWith("bg.glo.searchrec.ad.")) return envelope
+  if (!type.startsWith("bg.glo.searchrec.ad.") || envelope?.success !== true ||
+    String(envelope.errorCode) === "4000004") return envelope
   const inner = envelope.result as unknown
   if (
     typeof inner === "object" &&
@@ -366,7 +260,8 @@ function unwrapNestedEnvelope<T>(
     "success" in inner &&
     ("result" in inner || "errorCode" in inner)
   ) {
-    return { ...(inner as object), requestId: envelope.requestId } as TemuEnvelope<T>
+    const nested = inner as TemuEnvelope<T>
+    return { ...nested, requestId: envelope.requestId ?? nested.requestId }
   }
   return envelope
 }
@@ -375,9 +270,9 @@ export interface TemuCallContext {
   appKey: string
   appSecret: string
   accessToken: string
-  /** 频控维度（默认 accessToken，即每店铺一个桶） */
+  /** 店铺稳定标识。应用级和令牌级额度始终独立校验。 */
   rateKey?: string
-  /** 每秒请求上限，默认 3（官方大多接口 3~5 qps/店铺） */
+  /** 允许对单店进一步降低请求频率。 */
   qps?: number
   timeoutMs?: number
   signal?: AbortSignal
@@ -404,21 +299,33 @@ function buildBody(
   ctx: TemuCallContext,
 ): Record<string, unknown> {
   const body: Record<string, unknown> = {
+    ...params,
     type,
     timestamp: Math.floor(Date.now() / 1000),
     app_key: ctx.appKey,
     data_type: "JSON",
     access_token: ctx.accessToken,
-    ...params,
   }
   body.sign = signTemuRequest(body, ctx.appSecret)
   return body
+}
+
+/** 仅供网关对照脚本使用，排队后再生成时间戳和签名。保留原始响应且不重试。 */
+export function fetchTemuGatewayProbe(
+  ctx: TemuCallContext, type: string, url: string, params: Record<string, unknown>,
+) {
+  return fetchTemuDirect(ctx, type, url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: () => JSON.stringify(buildBody(type, params, ctx)),
+  })
 }
 
 function toApiError(
   envelope: TemuEnvelope,
   apiType: string,
   gateway: TemuGateway,
+  httpStatus: number,
 ): TemuApiError {
   if (envelope.errorCode === 7000007) {
     return new TemuTokenExpiredError({
@@ -432,6 +339,7 @@ function toApiError(
     `TEMU 接口 ${apiType} 返回失败${codeText}：${envelope.errorMsg ?? "未知错误"}`,
     {
       errorCode: envelope.errorCode,
+      httpStatus,
       errorMsg: envelope.errorMsg,
       requestId: envelope.requestId,
       apiType,
@@ -444,7 +352,7 @@ async function postOnce<T>(
   type: string,
   body: Record<string, unknown>,
   ctx: TemuCallContext,
-): Promise<{ envelope: TemuEnvelope<T>; gateway: TemuGateway }> {
+): Promise<{ envelope: TemuEnvelope<T>; httpStatus: number }> {
   // 外部取消信号已处于 aborted 时立即失败：对已 abort 的 signal 注册
   // addEventListener 永不回调，fetch 会一直跑到超时——取消语义失效。
   // 抛 AbortError（非 TemuNetworkError，不走 1.5s 延迟重试）
@@ -466,6 +374,7 @@ async function postOnce<T>(
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
+        redirect: "error",
         signal: controller.signal,
       })
     } catch (err) {
@@ -480,14 +389,24 @@ async function postOnce<T>(
         { apiType: type, gateway },
       )
     }
+    if (res.status === 429) {
+      // 代理也可能返回 429。只据此冷却，缺少官方失败回执时不能解开发货防重。
+      const reply = await res.json().catch(() => null) as TemuEnvelope<T> | null
+      return { httpStatus: res.status, envelope: {
+        result: reply?.result as T, success: false,
+        errorCode: reply?.success === false && String(reply.errorCode) === "4000004" ? 4000004 : undefined,
+        errorMsg: reply?.errorMsg ? `HTTP 429：${reply.errorMsg}` : "HTTP 429", requestId: reply?.requestId,
+      } }
+    }
     if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined)
       throw new TemuApiError(
         `TEMU 接口 ${type} HTTP ${res.status}（${gateway} 网关）`,
-        { apiType: type, gateway },
+        { apiType: type, gateway, httpStatus: res.status },
       )
     }
     const envelope = (await res.json()) as TemuEnvelope<T>
-    return { envelope, gateway }
+    return { envelope, httpStatus: res.status }
   } finally {
     clearTimeout(timer)
     ctx.signal?.removeEventListener("abort", onAbort)
@@ -506,13 +425,31 @@ const RETRYABLE_ERROR_CODES = new Set<number>([
   5000000,
 ])
 
-// 仅对履约查询吸收一次限频。打印箱唛虽然叫 get，首次请求就会锁定件数。
-const FULFILLMENT_READS = new Set([
+// 限频仅自动重试明确的只读接口。打印箱唛虽然叫 get，首次请求就会锁定件数。
+const RATE_RETRY_READS = new Set([
   "bg.glo.purchaseorder.get", "bg.glo.goods.sales.get", "bg.mall.address.get",
   "bg.shiporderv2.get", "bg.shiporder.staging.get", "bg.shiporder.package.get",
   "bg.shiporder.receiveaddressv2.get", "bg.shiporder.packing.match",
   "bg.predict.volume.get", "bg.shiporderv3.logisticsmatch.get",
+  "bg.shiporder.logistics.get", "bg.shiporder.express.note.get", "bg.shiporder.logisticsorder.match",
+  "bg.glo.goods.list.get", "bg.glo.goods.detail.get", "bg.glo.goods.topselling.soldout.get",
+  "bg.glo.product.search", "bg.goods.salesv2.get", "bg.glo.goods.price.list.get",
+  "bg.glo.goods.cats.get", "bg.glo.goods.attrs.get", "bg.glo.goods.parentspec.get",
+  "bg.glo.full.adjust.price.page.query", "bg.price.review.page.query",
+  "bg.goods.qualityinspection.get", "bg.goods.qualityinspectiondetail.get",
+  "bg.refund.returnpackage.get", "bg.refund.returnpackagedetail.get", "bg.refund.returnpackagelist.get",
+  "bg.mall.info.get", "bg.open.accesstoken.info.get.global", "bg.goods.big.video.upload.result.get.global",
 ])
+
+// 网络断开时无法得知写入是否生效。只对已确认的查询补试，广告限频由上层单独退避。
+const TRANSIENT_RETRY_READS = new Set([
+  ...RATE_RETRY_READS,
+  "bg.compliancepicture.get.global", "bg.algo.dimension.image.check.result",
+  "bg.glo.goods.category.match", "bg.glo.picturecompression.get", "bg.goods.video.upload.sign.get.global",
+  "bg.glo.searchrec.ad.detail.query", "bg.glo.searchrec.ad.goods.create.query", "bg.glo.searchrec.ad.log.query",
+  "bg.glo.searchrec.ad.reports.mall.query", "bg.glo.searchrec.ad.reports.goods.query", "bg.glo.searchrec.ad.roas.pred",
+])
+
 const FULFILLMENT_WRITES = new Set([
   "bg.glo.purchaseorder.apply", "bg.glo.purchaseorder.cancel", "bg.glo.purchaseorder.edit",
   "bg.glo.shiporder.staging.add", "bg.shiporderv3.create", "bg.shiporder.cancel",
@@ -548,11 +485,14 @@ export function fulfillmentErrorHint(err: unknown): string | null {
     /(?:未打印|先打印|请打印).{0,10}(?:条码|条形码)|(?:条码|条形码).{0,10}未打印/.test(errorMsg ?? "")) {
     return `TEMU 要求打印商品条码。请在待装箱发货中核对对应 SKU，使用「打印商品条码」后重新核对。原回执：${detail}`
   }
-  if (errorCode !== 4000 && errorCode !== 4000000 && errorCode !== 4000004 &&
+  const limited = isTemuRateLimited(err)
+  if (errorCode !== 4000 && errorCode !== 4000000 && !limited &&
     !(writing && err instanceof TemuNetworkError)) return null
-  const reason = errorCode === 4000004 ? "TEMU 请求过于频繁" :
+  const reason = limited ? "TEMU 请求过于频繁" :
     errorCode === 4000000 ? "TEMU 网关返回系统异常" : "TEMU 未返回可确认的结果"
-  const next = writing ? "操作结果待核实，请先核对平台记录，避免重复提交" : "请稍后重新查询"
+  const next = !writing ? "请稍后重新查询"
+    : isDefiniteTemuRejection(err) ? "平台已拒绝本次请求，请稍后手动重试"
+    : "操作结果待核实，请先核对平台记录，避免重复提交"
   return `${reason}，${next}。${detail}${requestId ? `（请求号 ${String(requestId).slice(0, 80)}）` : ""}`
 }
 
@@ -587,32 +527,43 @@ export async function callTemuApi<T = unknown>(
 
   let attempt = 0
   // 写入可能已生效。丢失响应后重发会让第二次的拒绝掩盖首次受理。
-  const canRetry = !ctx.disableRetries && !monitor && !FULFILLMENT_WRITES.has(type)
+  const canRetry = !ctx.disableRetries && !monitor && TRANSIENT_RETRY_READS.has(type)
   for (;;) {
     attempt += 1
-    await takeRateToken(ctx.rateKey ?? ctx.accessToken, ctx.qps ?? 3)
-    const body = buildBody(type, params, ctx)
     const gateway = gatewayForType(type)
-    await monitor?.onEvent({ state: "sending" })
-    let envelope: TemuEnvelope<T>
+    let response: { envelope: TemuEnvelope<T>; httpStatus: number }
+    let sending = false
     try {
-      envelope = (await postOnce<T>(type, body, ctx)).envelope
+      response = await withTemuTraffic(ctx, type, async limited => {
+        // 排队成功后再签名、复核写入权限并通知操作队列。
+        const body = buildBody(type, params, ctx)
+        if (monitor) await monitor.onEvent({ state: "sending" })
+        sending = true
+        const { envelope, httpStatus } = await postOnce<T>(type, body, ctx)
+        let reply = unwrapNestedEnvelope(envelope, type)
+        if (typeof reply?.errorCode === "string" && /^\d+$/.test(reply.errorCode)) {
+          reply = { ...reply, errorCode: Number(reply.errorCode) }
+        }
+        if (httpStatus === 429 || reply?.errorCode === 4000004) limited(reply?.requestId)
+        if (typeof reply?.success !== "boolean" || (reply.success && reply.errorCode === 4000004)) {
+          throw new TemuApiError(`TEMU 接口 ${type} 返回的业务状态不明确，请先核对平台记录`, {
+            apiType: type, gateway, httpStatus, requestId: reply?.requestId,
+          })
+        }
+        return { envelope: reply, httpStatus }
+      })
     } catch (err) {
+      if (!sending) throw err
       // 网络层失败（连接重置/DNS 抖动/超时中止）与瞬时错误码同等对待：
       // 首次延迟 1.5s 重试一次吸收瞬时网络抖动；持续断网快速失败不受影响
       if (canRetry && err instanceof TemuNetworkError && attempt === 1) {
-        await new Promise((r) => setTimeout(r, 1500))
+        await waitForTemu(1500, ctx.signal)
         continue
       }
       await recordFailure(err)
       throw err
     }
-    // 双层 envelope 解包（仅广告接口，见 unwrapNestedEnvelope 注释）后再校验/重试/抛错
-    envelope = unwrapNestedEnvelope(envelope, type)
-    // 某些网关返回字符串数字，不能因此绕过错误分类和写入保护。
-    if (typeof envelope.errorCode === "string" && /^\d+$/.test(envelope.errorCode)) {
-      envelope = { ...envelope, errorCode: Number(envelope.errorCode) }
-    }
+    const { envelope, httpStatus } = response
     if (envelope.success) {
       const issue = shipmentReceiptError(type, envelope.result)
       if (issue) {
@@ -632,20 +583,26 @@ export async function callTemuApi<T = unknown>(
       envelope.errorCode === 7000010 || envelope.errorCode === 7000011
     const transient =
       envelope.errorCode !== undefined && RETRYABLE_ERROR_CODES.has(envelope.errorCode)
-    const limited = envelope.errorCode === 4000004 && FULFILLMENT_READS.has(type)
-    if (canRetry && attempt === 1 && (drift || transient || limited)) {
-      if (!drift) await new Promise((r) => setTimeout(r, limited ? 3000 : 1500))
+    const error = toApiError(envelope, type, gateway, httpStatus)
+    const limited = isTemuRateLimited(error) && RATE_RETRY_READS.has(type)
+    const retries = type === "bg.glo.purchaseorder.get" ? 2 : 1
+    if (canRetry && limited && attempt <= retries) {
+      await waitForTemu(3000 * attempt, ctx.signal)
       continue
     }
-    const error = toApiError(envelope, type, gateway)
+    if (canRetry && attempt === 1 && (drift || transient)) {
+      if (!drift) await waitForTemu(1500, ctx.signal)
+      continue
+    }
     await recordFailure(error)
     throw error
   }
 }
 
 export function isDefiniteTemuRejection(err: unknown): boolean {
-  // 单独的 4000 无法确定业务结果，不能据此释放装箱防重记录。
-  return err instanceof TemuApiError && err.errorCode !== undefined && err.errorCode !== 4000 &&
+  // 无有效错误码或只有 4000 时无法确定业务结果，不能据此释放装箱防重记录。
+  return err instanceof TemuApiError && typeof err.errorCode === "number" &&
+    Number.isSafeInteger(err.errorCode) && err.errorCode > 0 && err.errorCode !== 4000 &&
     !RETRYABLE_ERROR_CODES.has(err.errorCode)
 }
 

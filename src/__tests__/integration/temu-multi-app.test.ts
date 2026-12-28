@@ -175,6 +175,8 @@ describe("getTemuCallContext 多应用分支", () => {
     if (!("error" in ctx)) {
       expect(ctx.appKey).toBe("test-app-key")
       expect(ctx.accessToken).toBe("tok-a")
+      const alias = await getTemuCallContext({ ...s!, mallId: "official-shop" })
+      expect(alias).toMatchObject({ rateKey: "mall:official-shop" })
     }
   })
 

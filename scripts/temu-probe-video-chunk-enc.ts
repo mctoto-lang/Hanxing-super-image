@@ -2,6 +2,8 @@
  * 验证是请求编码问题（multipart → urlencoded/JSON）还是参数问题。
  * 网关 sign 复用项目内 callTemuApi；只打 init（无文件、无挂载副作用，会话不 complete 即废弃）。
  * 运行：cmd //c pnpm tsx scripts/temu-probe-video-chunk-enc.ts */
+import { fetchTemuDirect } from "../src/lib/temu-api/rate-limit"
+
 try {
   process.loadEnvFile()
 } catch {}
@@ -33,14 +35,14 @@ async function main() {
     fd.append("create_media", "true")
     fd.append("content_type", "video/mp4")
     fd.append("sign", sign)
-    const res = await fetch(INIT_URL, { method: "POST", body: fd })
+    const res = await fetchTemuDirect(ctx, "galerie", INIT_URL, { method: "POST", body: fd })
     console.log(`[A multipart] HTTP ${res.status} → ${(await res.text()).slice(0, 200)}`)
   }
   await new Promise((s) => setTimeout(s, 1000))
   // 形态 B：application/x-www-form-urlencoded
   {
     const body = new URLSearchParams({ create_media: "true", content_type: "video/mp4", sign })
-    const res = await fetch(INIT_URL, {
+    const res = await fetchTemuDirect(ctx, "galerie", INIT_URL, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: body.toString(),
@@ -50,7 +52,7 @@ async function main() {
   await new Promise((s) => setTimeout(s, 1000))
   // 形态 C：JSON
   {
-    const res = await fetch(INIT_URL, {
+    const res = await fetchTemuDirect(ctx, "galerie", INIT_URL, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ create_media: true, content_type: "video/mp4", sign }),

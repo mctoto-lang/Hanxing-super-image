@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeAll, afterAll, vi } from "vitest"
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest"
+import { invalidateTemuCache } from "@/server/services/temu-cache"
 import { randomUUID } from "node:crypto"
 import { eq } from "drizzle-orm"
 import { db } from "@/db/client"
@@ -22,23 +23,27 @@ import {
  */
 
 const mockSession = vi.hoisted(() => ({ userId: null as string | null }))
-/** temuCached 入参键审计（「缓存键含搜索」断言用；透传不缓存） */
+/** 备货单走真实缓存，其他查询只记录键以核对搜索条件。 */
 const temuCacheKeys = vi.hoisted(() => [] as string[])
 vi.mock("@/lib/auth/config", () => ({
   auth: async () =>
     mockSession.userId ? { user: { id: mockSession.userId } } : null,
 }))
 vi.mock("next/cache", () => ({ revalidatePath: () => {} }))
-vi.mock("@/server/services/temu-cache", () => ({
-  temuCached: (key: string, load: () => Promise<unknown>) => {
-    temuCacheKeys.push(key)
-    return load()
-  },
-  invalidateTemuCache: () => {},
-}))
+vi.mock("@/server/services/temu-cache", async importOriginal => {
+  const cache = await importOriginal<typeof import("@/server/services/temu-cache")>()
+  return {
+    ...cache,
+    temuCached: (...args: Parameters<typeof cache.temuCached>) => {
+      if (args[0].includes(":purchase:")) return cache.temuCached(...args)
+      temuCacheKeys.push(args[0])
+      return args[1]()
+    },
+  }
+})
 vi.mock("@/lib/temu-api/app-config", () => ({
   getTemuAppCredential: async () => ({
-    appKey: "test-app-key",
+    appKey: "test-temu-fulfillment-app",
     appSecret: "test-app-secret",
     source: "test",
   }),
@@ -228,7 +233,37 @@ afterAll(async () => {
   vi.unstubAllGlobals()
 })
 
+afterEach(() => invalidateTemuCache(entId))
+
 describe("备货单查询", () => {
+  it("全部店铺和单店同时请求同页只拉一次，失败后立即可补查", async () => {
+    mockSession.userId = ownerId
+    const failed = mockFulfillmentFetch({}, { "bg.glo.purchaseorder.get": { errorCode: 7000019, errorMsg: "no scope" } })
+    vi.stubGlobal("fetch", failed)
+    expect((await getTemuPurchaseOrdersAction({ store: storeId, status: "todo" })).ok).toBe(false)
+    const fn = mockFulfillmentFetch()
+    vi.stubGlobal("fetch", fn)
+    const results = await Promise.all([
+      getTemuPurchaseOrdersAction({ store: storeId, status: "todo" }),
+      getTemuPurchaseOrdersAction({ status: "todo" }),
+    ])
+    expect(results.map(r => r.ok && r.rows.length)).toEqual([2, 2])
+    expect(fn).toHaveBeenCalledOnce()
+  }, 15_000)
+
+  it("异常备货页不作为零单缓存，已确认的空列表可以缓存", async () => {
+    mockSession.userId = ownerId
+    const malformed = mockFulfillmentFetch({ "bg.glo.purchaseorder.get": { total: 5 } })
+    vi.stubGlobal("fetch", malformed)
+    const get = () => getTemuPurchaseOrdersAction({ store: storeId, status: "todo" })
+    expect(await get()).toMatchObject({ ok: false, error: expect.stringContaining("有效列表") })
+    const empty = mockFulfillmentFetch({ "bg.glo.purchaseorder.get": { total: 0, subOrderForSupplierList: [] } })
+    vi.stubGlobal("fetch", empty)
+    expect(await get()).toMatchObject({ ok: true, total: 0, rows: [] })
+    expect(await get()).toMatchObject({ ok: true, total: 0, rows: [] })
+    expect(empty).toHaveBeenCalledOnce()
+  }, 12_000)
+
   it("映射状态/SKU 明细/合计/标记，statusList 预设随请求下发", async () => {
     mockSession.userId = ownerId
     const fn = mockFulfillmentFetch()

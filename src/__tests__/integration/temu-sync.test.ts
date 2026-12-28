@@ -41,7 +41,7 @@ vi.mock("@/lib/auth/session", () => ({
 vi.mock("next/cache", () => ({ revalidatePath: () => {} }))
 vi.mock("@/lib/temu-api/app-config", () => ({
   getTemuAppCredential: async () => ({
-    appKey: "test-app-key",
+    appKey: "test-temu-sync-app",
     appSecret: "test-app-secret",
     source: "test",
   }),

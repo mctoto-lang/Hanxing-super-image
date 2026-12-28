@@ -14,11 +14,12 @@ import { requireTemuStore } from "@/server/services/temu-access"
 import {
   callTemuApi,
   isTemuPermissionError,
+  isTemuRateLimited,
   isTemuTokenExpired,
   type TemuCallContext,
   type TemuEnvelope,
 } from "@/lib/temu-api/client"
-import { adsRateCtx, toAdProductIdList } from "@/lib/temu-api/ad-params"
+import { toAdProductIdList } from "@/lib/temu-api/ad-params"
 import { DEMO_APP_KEY } from "@/lib/temu-api/demo-api"
 import { getTemuCallContext } from "@/server/services/temu-sync"
 import { temuCached, invalidateTemuCache } from "@/server/services/temu-cache"
@@ -566,9 +567,6 @@ function adDetailMetric(detail: Record<string, unknown>, names: string[]): numbe
 /** 广告组频控削峰（实测背靠背两次调用即 4000004），分批 detail.query 间停顿 */
 const ADS_BATCH_SIZE = 20
 
-// 广告族限速 ctx（rateKey 按 appKey 聚合）已提取至 lib/temu-api/ad-params.ts
-// 的 adsRateCtx，与同步链路 syncAdsReports 共用同一桶
-
 /** 广告族调用 + 4000004（官方限流）退避重试：6s/12s 两轮后仍失败才抛出
  *  （对齐同步链路 pullGoodsReport 的单次退避口径，多一轮应对扇出高峰） */
 async function callAdsApiWithRetry<T>(
@@ -580,8 +578,7 @@ async function callAdsApiWithRetry<T>(
     try {
       return await callTemuApi<T>(apiType, body, ctx)
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (attempt < 2 && msg.includes("4000004")) {
+      if (attempt < 2 && isTemuRateLimited(err)) {
         await new Promise((r) => setTimeout(r, 6000 * (attempt + 1)))
         continue
       }
@@ -722,7 +719,7 @@ async function loadAdPlans(
       const envelope = await callAdsApiWithRetry<{ adsDetail?: unknown }>(
         "bg.glo.searchrec.ad.detail.query",
         { productIdList: ids.slice(i, i + ADS_BATCH_SIZE) },
-        adsRateCtx(built.ctx),
+        built.ctx,
       )
       for (const d of asList(envelope.result?.adsDetail)) {
         const pid = idStr(d.productId ?? d.goodsId, 32)
@@ -916,7 +913,7 @@ async function loadAdProducts(
       const envelope = await callAdsApiWithRetry<{ goodsInfoList?: unknown }>(
         "bg.glo.searchrec.ad.goods.create.query",
         { productIdList: allIds.slice(i, i + ADS_BATCH_SIZE) },
-        adsRateCtx(built.ctx),
+        built.ctx,
       )
       grayEntries.push(...asList(envelope.result?.goodsInfoList))
     }
@@ -987,9 +984,7 @@ export async function createTemuAdsAction(input: unknown): Promise<
           };
         }),
       },
-      // 广告族接口走 ads:${appKey} 限速桶（同 loadAdPlans/loadAdProducts，
-      // 默认 store 桶 qps=3 拦不住同应用多店扇出的跨店叠加）
-      adsRateCtx(built.ctx),
+      built.ctx,
     )
     const successIds = (Array.isArray(envelope.result?.successProductIdLists)
       ? envelope.result.successProductIdLists

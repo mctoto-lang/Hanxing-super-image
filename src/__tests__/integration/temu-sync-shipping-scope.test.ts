@@ -224,12 +224,12 @@ it("打包标签、运单标签和预约装箱只使用操作店的凭证", { ti
   ].map(order => ({ ...order, expressCompanyId: 123, status: 0, contentHash: "fixture", capturedAt: new Date() })))
   const calls: Array<{ type: string; access_token: string; deliveryOrderSnList?: string[] }> = []
   vi.stubGlobal("fetch", vi.fn(async (url, init) => {
-    if (url === "https://label.test/waybill") return new Response("test-label", { headers: { "Content-Type": "application/pdf" } })
+    if (url === "https://openapi.kuajingmaihuo.com/waybill") return new Response("test-label", { headers: { "Content-Type": "application/pdf" } })
     const body = JSON.parse(init.body)
     calls.push(body)
     const results: Record<string, unknown> = {
       "bg.logistics.boxmarkinfo.get": "mock-print-key",
-      "bg.shiporder.express.note.get": { tmsChildWaybillSnNoteDetails: [{ childWaybillSn: "child-B", childWaybillNote: "https://label.test/waybill" }] },
+      "bg.shiporder.express.note.get": { tmsChildWaybillSnNoteDetails: [{ childWaybillSn: "child-B", childWaybillNote: "https://openapi.kuajingmaihuo.com/waybill" }] },
       "bg.shiporder.packing.send": { expressBatchSn: "mock-batch" },
       "bg.shiporderv2.get": { list: [] },
     }

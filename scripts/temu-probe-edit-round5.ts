@@ -24,7 +24,7 @@ async function main() {
   const { db } = await import("../src/db/client")
   const { temuStores } = await import("../src/db/schema/temu")
   const { getTemuCallContext } = await import("../src/server/services/temu-sync")
-  const { signTemuRequest } = await import("../src/lib/temu-api/sign")
+  const { fetchTemuGatewayProbe } = await import("../src/lib/temu-api/client")
 
   const [store] = await db.select().from(temuStores).where(eq(temuStores.name, STORE_NAME)).limit(1)
   const ctx = await getTemuCallContext(store)
@@ -32,23 +32,11 @@ async function main() {
     console.log("ctx 失败:", ctx.error)
     process.exit(0)
   }
-  const c = ctx as { appKey: string; appSecret: string; accessToken: string }
   for (const [label, url] of ROUTERS) {
-    const body: Record<string, unknown> = {
-      type: TYPE,
-      timestamp: Math.floor(Date.now() / 1000),
-      app_key: c.appKey,
-      data_type: "JSON",
-      access_token: c.accessToken,
-      goodsId: PRODUCT_ID,
-      goodsBasic: { goodsName: CURRENT_NAME },
-    }
-    body.sign = signTemuRequest(body, c.appSecret)
     try {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
+      const res = await fetchTemuGatewayProbe(ctx, TYPE, url, {
+        goodsId: PRODUCT_ID,
+        goodsBasic: { goodsName: CURRENT_NAME },
       })
       const text = await res.text()
       console.log(`\n[${label}] ${url} HTTP ${res.status}\n   → ${text.slice(0, 400)}`)

@@ -21,12 +21,13 @@ import { decrypt } from "@/lib/crypto"
 import {
   callTemuApi,
   forEachTemuPage,
+  isTemuRateLimited,
   isTemuTokenExpired,
   TemuApiError,
   type TemuCallContext,
 } from "@/lib/temu-api/client"
 import { getDemoCredential, getTemuAppCredential } from "@/lib/temu-api/app-config"
-import { adsRateCtx, toAdProductIdList } from "@/lib/temu-api/ad-params"
+import { toAdProductIdList } from "@/lib/temu-api/ad-params"
 import { DEMO_APP_KEY } from "@/lib/temu-api/demo-api"
 import { getStorage } from "@/lib/storage"
 import { invalidateTemuCache } from "@/server/services/temu-cache"
@@ -37,7 +38,7 @@ import { recordSyncResult, syncErrorText } from "./temu-sync-issues"
 /**
  * TEMU 官方 API 数据同步
  *
- * 每店铺串行拉六源（3 qps 限速在 client 内）：
+ * 每店铺串行拉六源（与网页及其他 Worker 共用应用、店铺流量额度）：
  * - api-goods-list      bg.glo.goods.list.get（PA）→ temu_product 基础信息
  * - product-image-mirror 主图转存（kwcdn → 自有存储 temu/ 前缀，本地源后增量）
  * - api-lifecycle       bg.glo.product.search（PA）→ temu_product 选中状态 + SKU 映射
@@ -736,7 +737,7 @@ async function syncMallAdsReport(storeId: string, ctx: TemuCallContext, startTs:
   const mall = await callTemuApi<AdsReportResult>(
     "bg.glo.searchrec.ad.reports.mall.query",
     { startTs, endTs },
-    adsRateCtx(ctx),
+    ctx,
   )
   const mallItems = (Array.isArray(mall.result?.reportInfo?.reportsItemList)
     ? (mall.result.reportInfo.reportsItemList as Record<string, unknown>[])
@@ -803,10 +804,7 @@ async function syncProductAdsReports(storeId: string, ctx: TemuCallContext, star
     .map((r) => r.productId as string)
     .filter((v, i, a) => v && a.indexOf(v) === i)
   const AD_DETAIL_BATCH = 20
-  // 广告族接口（detail/goods.query）走 ads:${appKey} 聚合限速桶（同工作台
-  // adsRateCtx 口径）：官方频控按应用计，默认 store 桶 qps=3 拦不住同应用
-  // 多店全店扇出同步的跨店叠加
-  const adsCtx = adsRateCtx(ctx)
+  // 客户端统一对广告按应用限速，并保留当前店铺的流量约束。
   const collectActive = async (): Promise<Array<string | number>> => {
     const active: Array<string | number> = []
     // 官方 LIST<INTEGER>：非数字/形变 ID 整批报 230012000，先净化再分批
@@ -821,7 +819,7 @@ async function syncProductAdsReports(storeId: string, ctx: TemuCallContext, star
         const detail = await callTemuApi<{ adsDetail?: unknown[] }>(
           "bg.glo.searchrec.ad.detail.query",
           { productIdList: batch },
-          adsCtx,
+          ctx,
         )
         for (const d of Array.isArray(detail.result?.adsDetail) ? detail.result.adsDetail : []) {
           const pid = idStr((d as Record<string, unknown>).productId ?? (d as Record<string, unknown>).goodsId, 32)
@@ -845,8 +843,6 @@ async function syncProductAdsReports(storeId: string, ctx: TemuCallContext, star
   // 【2026-11-18 实测】广告组频控比常规组更严：逐商品连发 1.5s 间隔即 4000004
   // （requests too frequently）——停顿放大到 2.5s，且 4000004 单次退避 6s 重试；
   // 重试仍失败则跳过该商品（滚动窗口 + upsert 幂等，下轮同步自动回填）
-  const isRateLimited = (err: unknown) =>
-    err instanceof Error && err.message.includes("4000004")
   const pullGoodsReport = async (pid: string | number): Promise<Record<string, unknown>[]> => {
     // 【实测】逐商品查询时官方天级行的 productId 为 null（查询已指定不回填），
     // 本地注入查询 pid 保证落库 productId 列非空
@@ -856,18 +852,18 @@ async function syncProductAdsReports(storeId: string, ctx: TemuCallContext, star
       const goods = await callTemuApi<AdsReportResult>(
         "bg.glo.searchrec.ad.reports.goods.query",
         { startTs, endTs, productId: Number.isFinite(Number(pid)) ? Number(pid) : pid },
-        adsCtx,
+        ctx,
       )
       return Array.isArray(goods.result?.reportInfo?.reportsItemList)
         ? withPid(goods.result.reportInfo.reportsItemList as Record<string, unknown>[])
         : []
     } catch (err) {
-      if (!isRateLimited(err)) throw err
+      if (!isTemuRateLimited(err)) throw err
       await new Promise((r) => setTimeout(r, 6000))
       const retry = await callTemuApi<AdsReportResult>(
         "bg.glo.searchrec.ad.reports.goods.query",
         { startTs, endTs, productId: Number.isFinite(Number(pid)) ? Number(pid) : pid },
-        adsCtx,
+        ctx,
       )
       return Array.isArray(retry.result.reportInfo?.reportsItemList)
         ? withPid(retry.result.reportInfo.reportsItemList as Record<string, unknown>[])
@@ -960,14 +956,6 @@ export interface StoreSyncOutcome {
 }
 
 /**
- * 店铺级调用上下文（企业级凭证 + 店铺 token 解密 + 每店限速桶）。
- * sync 循环与工作台实时 action（核价/调价/备货等）共用同一构造，
- * 限速按 rateKey=storeId 合并计数：进程内令牌桶（Web 进程内 sync 与
- * 工作台 action 共桶）+ client 的 Redis 跨进程闸门（同店相邻调用跨进程
- * ≥334ms，worker 与 Web 叠加不再超官方 3qps/店；Redis 不可用降级为
- * 进程内桶，瞬时突发由 client 对 4000000 的延迟重试兜底，见 docs §5.1）。
- */
-/**
  * 店铺 → 应用凭证解析（demo 之外共用）：
  * - 店铺挂了应用 → 按应用取；应用未配置/停用 → error
  * - 店铺未挂应用（0097 前历史店铺）：企业恰有一个应用时宽容回落该应用
@@ -998,14 +986,19 @@ async function resolveStoreAppCredential(
   return { appKey: app.appKey, appSecret: app.appSecret }
 }
 
+/** 同一个官方店铺可能有多条本地记录。未验证身份的记录仍由令牌和本地店铺共同约束。 */
+function shopRateKey(store: { id: string; mallId?: string | null }) {
+  return store.mallId?.trim() ? `mall:${store.mallId.trim()}` : store.id
+}
+
 export async function getTemuCallContext(
   store: Pick<
     typeof temuStores.$inferSelect,
     "id" | "enterpriseId" | "appId" | "isDemo" | "accessTokenEncrypted"
-  >,
+  > & { mallId?: string | null },
 ): Promise<TemuCallContext | { error: string }> {
   const mutation = temuMutationMonitor(store.id)
-  // 演示店铺：直接用官方沙箱账号（app+token 配套同区），不读店铺密文与应用表
+  // 演示店铺使用内置虚拟凭证，不读店铺密文与应用表。
   if (store.isDemo) {
     const demo = getDemoCredential()
     return {
@@ -1036,7 +1029,7 @@ export async function getTemuCallContext(
     appKey: app.appKey,
     appSecret: app.appSecret,
     accessToken,
-    rateKey: store.id,
+    rateKey: shopRateKey(store),
     qps: 3,
     mutation,
   }
@@ -1469,7 +1462,7 @@ export async function probeStoreTokenIdentity(
     appKey: app.appKey,
     appSecret: app.appSecret,
     accessToken,
-    rateKey: `verify-${store.id}`,
+    rateKey: shopRateKey(store),
     qps: 3,
   }
 

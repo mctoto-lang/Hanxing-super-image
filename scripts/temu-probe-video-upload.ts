@@ -5,6 +5,9 @@
  * access_token，multipart: file+create_media+sign）→ ③ result.get.global{vid} 轮询 →
  * ④ （--submit 时）edit.pictures.submit 挂主图视频位（测试品，有副作用）。
  * 运行：cmd //c pnpm tsx scripts/temu-probe-video-upload.ts [--submit] */
+import { fetchTemuDirect } from "../src/lib/temu-api/rate-limit"
+import { fetchTemuGatewayProbe } from "../src/lib/temu-api/client"
+
 try {
   process.loadEnvFile()
 } catch {}
@@ -29,21 +32,7 @@ async function gatewayCall(
   type: string,
   data: Record<string, unknown>,
 ): Promise<ProbeJson> {
-  const { signTemuRequest } = await import("../src/lib/temu-api/sign")
-  const body: Record<string, unknown> = {
-    type,
-    timestamp: Math.floor(Date.now() / 1000),
-    app_key: c.appKey,
-    data_type: "JSON",
-    access_token: c.accessToken,
-    ...data,
-  }
-  body.sign = signTemuRequest(body, c.appSecret)
-  const res = await fetch(PA_ROUTER, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  })
+  const res = await fetchTemuGatewayProbe(c, type, PA_ROUTER, data)
   return res.json()
 }
 
@@ -79,7 +68,7 @@ async function main() {
   fd.append("file", new Blob([new Uint8Array(buf)], { type: "video/mp4" }), "probe-flower.mp4")
   fd.append("create_media", "true")
   fd.append("sign", sign)
-  const upRes = await fetch(GALERIE_SINGLE, { method: "POST", body: fd })
+  const upRes = await fetchTemuDirect(ctx, "galerie", GALERIE_SINGLE, { method: "POST", body: fd })
   const upText = await upRes.text()
   console.log(`   HTTP ${upRes.status} → ${upText.slice(0, 400)}`)
   let vid: string | undefined

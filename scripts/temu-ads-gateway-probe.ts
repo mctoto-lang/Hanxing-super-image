@@ -12,7 +12,7 @@ async function main() {
   const { db } = await import("../src/db/client")
   const { temuStores, temuProducts } = await import("../src/db/schema/temu")
   const { getTemuCallContext } = await import("../src/server/services/temu-sync")
-  const { signTemuRequest } = await import("../src/lib/temu-api/sign")
+  const { fetchTemuGatewayProbe } = await import("../src/lib/temu-api/client")
 
   const [store] = await db
     .select()
@@ -28,7 +28,6 @@ async function main() {
     console.log("ctx 失败:", built.error)
     return
   }
-  const ctx = built as { appKey: string; appSecret: string; accessToken: string }
   const onSale = (
     await db
       .select({ productId: temuProducts.productId })
@@ -43,20 +42,7 @@ async function main() {
   const CN = "https://openapi.kuajingmaihuo.com/openapi/router"
   const PA = "https://openapi-b-partner.temu.com/openapi/router"
   const post = async (url: string, type: string, params: Record<string, unknown>) => {
-    const body: Record<string, unknown> = {
-      type,
-      timestamp: Math.floor(Date.now() / 1000),
-      app_key: ctx.appKey,
-      data_type: "JSON",
-      access_token: ctx.accessToken,
-      ...params,
-    }
-    body.sign = signTemuRequest(body, ctx.appSecret)
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    })
+    const res = await fetchTemuGatewayProbe(built, type, url, params)
     return (await res.json()) as Record<string, unknown>
   }
   const brief = (env: Record<string, unknown>) => JSON.stringify(env).slice(0, 260)

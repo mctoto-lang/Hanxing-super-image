@@ -39,7 +39,7 @@ vi.mock("@/server/services/temu-cache", () => ({
 vi.mock("@/lib/temu-api/app-config", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/temu-api/app-config")>(),
   getTemuAppCredential: async () => ({
-    appKey: "test-app-key",
+    appKey: "test-temu-workbench-app",
     appSecret: "test-app-secret",
     source: "test",
   }),
