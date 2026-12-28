@@ -12,7 +12,7 @@ import {
   getShipBarcodePrintUrlAction, getShipExpressNoteAction, packingMatchAction, sendPackingAction,
 } from "@/server/actions/temu-ship"
 import { quoteReservationAction, sendReservationAction } from "@/server/actions/temu-reservation"
-import { prepareReservation } from "@/components/temu/ship-reservation-prep"
+import { prepareReservation, reservationEstimate } from "@/components/temu/ship-reservation-prep"
 import { recordSyncResult, syncErrorText } from "@/server/services/temu-sync-issues"
 import { temuDayStr } from "@/server/services/temu-time"
 
@@ -266,6 +266,89 @@ const receipt = {
 }
 const slot = { bjDate: "2099-03-01", bjStartTime: "18:30", bjEndTime: "20:00" }
 const validTime = Date.parse(slot.bjDate + "T18:30:00+08:00")
+
+it("预约核对遇到持续 4000000 只拆一次，保留同店正常单，旧快照不能放行失败单", { timeout: 18_000 }, async () => {
+  const ids = ["READ-OK", "READ-FAIL"]
+  const calls: Array<{ type: string; access_token: string; deliveryOrderSnList: string[] }> = []
+  let failing = false
+  vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+    const body = JSON.parse(init.body)
+    calls.push(body)
+    const sns: string[] = body.deliveryOrderSnList
+    if (failing && sns.includes(ids[1])) {
+      return Response.json({ success: false, errorCode: "4000000", errorMsg: "SYSTEM_EXCEPTION", requestId: "REQ-READ" })
+    }
+    return Response.json({ success: true, result: { list: sns.map(deliveryOrderSn => ({ ...receipt, deliveryOrderSn, status: 0 })) } })
+  }))
+  const input = { store: x, deliveryOrderSns: ids }
+  expect(await getReservationRowsAction(input)).toMatchObject({ ok: true, issues: [], rows: [{}, {}] })
+  calls.length = 0
+  failing = true
+  expect(await getReservationRowsAction(input)).toMatchObject({
+    ok: true, rows: [{ deliveryOrderSn: ids[0], storeId: x }], confirmedShipments: [],
+    issues: [{ deliveryOrderSn: ids[1], storeId: x, state: "skipped", reason: expect.stringMatching(/4000000.*SYSTEM_EXCEPTION.*REQ-READ/) }],
+  })
+  expect(calls.map(c => c.deliveryOrderSnList)).toEqual([ids, ids, [ids[0]], [ids[1]]])
+  expect(calls.every(c => c.type === "bg.shiporderv2.get" && c.access_token === "test-0")).toBe(true)
+})
+
+it.each([{}, { total: 1, list: [] }, { list: [{ deliveryOrderSn: "WRONG-SN", status: 0 }] }])(
+  "查单成功却缺失列表、被截断或串单时不写入无关订单，不放行预约 %o", async result => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ success: true, result })))
+    expect(await getReservationRowsAction({ store: x, deliveryOrderSns: ["EXPECTED-SN"] }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("回执不完整") })
+    const foreignRows = await db.select().from(temuShipOrders)
+      .where(and(eq(temuShipOrders.storeId, x), eq(temuShipOrders.deliveryOrderSn, "WRONG-SN")))
+    expect(foreignRows).toHaveLength(0)
+  },
+)
+
+it("单张预约查询连续两次 SYSTEM_EXCEPTION，恢复后等待箱唛同步并按装箱重量比价", { timeout: 25_000 }, async () => {
+  const sn = "READ-SINGLE"
+  const calls: Array<{ type: string; access_token: string }> = []
+  const forType = (type: string) => calls.filter(c => c.type === type)
+  vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+    const body = JSON.parse(init.body)
+    calls.push(body)
+    const lookups = forType("bg.shiporderv2.get").length
+    if (body.type === "bg.shiporderv2.get" && lookups < 3) {
+      return Response.json({ success: false, errorCode: 4000000, errorMsg: "SYSTEM_EXCEPTION" })
+    }
+    if (body.type === "bg.shiporder.packing.match" && forType(body.type).length === 1) {
+      return Response.json({ success: false, errorCode: 2000000, errorMsg: "存在未打印打包标签的发货单，请打印后重试" })
+    }
+    const results: Record<string, unknown> = {
+      "bg.mall.address.get": [{ id: 101, addressLabel: "发货点" }],
+      "bg.shiporderv2.get": { list: [{ ...receipt, deliveryOrderSn: sn, status: 0, deliverSkcNum: 20,
+        isPrintBoxMark: lookups >= 5, deliverPackageNum: lookups >= 5 ? 3 : 0 }] },
+      "bg.logistics.boxmarkinfo.get": "mock-only",
+      "bg.shiporder.package.get": { packageInfo: [1, 2, 3].map(i => ({ packageSn: "PK-READ-" + i })) },
+      "bg.shiporder.packing.match": { skuSumWeight: "5800", ableUsePlatformExpress: true },
+      "bg.predict.volume.get": { predictVolume: 0.5 },
+      "bg.shiporderv3.logisticsmatch.get": { list: [{ expressCompanyId: 123, expressCompanyName: "预约",
+        predictId: 1, channelScheduleTimeList: [slot] }] },
+    }
+    return Response.json({ success: true, result: results[body.type] })
+  }))
+  const plan = await prepareReservation([{ storeId: x, deliveryOrderSn: sn, confirmed: true }], false, new Set(), vi.fn(), () => false)
+  expect(plan.issues).toEqual([])
+  expect(plan.groups).toMatchObject([{ store: x, rows: [{ deliveryOrderSn: sn, deliverPackageNum: 3, isPrintBoxMark: true }] }])
+  const input = { store: x, deliveryOrderSns: [sn] }
+  const estimate = await reservationEstimate(input, () => true)
+  if (!estimate?.kg) throw new Error("未能回填重量")
+  expect(estimate).toMatchObject({ kg: 6, vol: "0.5" })
+  const price = await quoteReservationAction({ ...receipt, ...input, packageCounts: [3], totalPackageNum: 3,
+    predictTotalPackageWeight: estimate.kg * 1000, predictVolume: estimate.vol })
+  expect(price).toMatchObject({ ok: true })
+  expect(forType("bg.shiporderv2.get")).toHaveLength(5)
+  expect(forType("bg.logistics.boxmarkinfo.get")).toHaveLength(1)
+  expect(forType("bg.shiporder.packing.match")).toHaveLength(2)
+  expect(forType("bg.shiporderv3.logisticsmatch.get")[0]).toMatchObject({
+    deliveryOrderSns: [sn], predictVolume: "0.5", predictTotalPackageWeight: 6000, totalPackageNum: 3,
+  })
+  expect(forType("bg.shiporder.packing.send")).toHaveLength(0)
+  expect(calls.every(c => c.access_token === "test-0")).toBe(true)
+})
 
 it("多店镜像按唯一商品匹配，建单批次只关联回执店的地址、商品和包裹", async () => {
   const sn = "RESERVATION-MIRROR"

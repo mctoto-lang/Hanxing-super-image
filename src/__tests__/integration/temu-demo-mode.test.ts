@@ -219,8 +219,8 @@ describe("callTemuApi 虚拟拦截层", () => {
     const ctx = { ...demo, rateKey: "test-demo", qps: 3 }
 
     const purchase = await callTemuApi<{ total: number; subOrderForSupplierList: unknown[] }>(
-      "bg.purchaseorderv2.get",
-      { pageNo: 1, pageSize: 50, statusList: [0, 1] },
+      "bg.glo.purchaseorder.get",
+      { pageNo: 1, pageSize: 10, statusList: [0, 1] },
       ctx,
     )
     expect(purchase.success).toBe(true)

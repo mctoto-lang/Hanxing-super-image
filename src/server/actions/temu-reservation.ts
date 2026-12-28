@@ -7,6 +7,7 @@ import { db } from "@/db/client"
 import { temuShipOrders } from "@/db/schema"
 import { redis } from "@/lib/redis"
 import { parsePickupSlots, validPickup } from "@/lib/temu/pickup-windows"
+import { validVolume } from "@/lib/temu/shipping-estimates"
 import { requireTemuWriteStore } from "@/server/services/temu-access"
 import { temuShipLogisticsMatchSchema } from "@/server/schemas/temu"
 import {
@@ -52,7 +53,7 @@ export async function quoteReservationAction(input: unknown) {
   const parsed = quoteSchema.safeParse(input)
   if (!parsed.success) return { ok: false as const, error: "请核对收发地址、包裹数和重量" }
   const q = parsed.data
-  if (!q.predictVolume || !(Number(q.predictVolume) > 0) || !Number.isFinite(Number(q.predictVolume))) {
+  if (!validVolume(q.predictVolume)) {
     return { ok: false as const, error: "体积无效，请核实后重新比价" }
   }
   const guard = await requireTemuWriteStore(q.store, "temu_ship", "temu_confirm_shipment")
@@ -109,6 +110,10 @@ export async function sendReservationAction(input: unknown) {
   }
   const checked = await getReservationRowsAction({ store, deliveryOrderSns: quote.sns })
   if (!checked.ok) return checked
+  const waitingForLabels = checked.rows.filter(r => !r.isDemo && r.isPrintBoxMark !== true)
+  if (!checked.issues.length && waitingForLabels.length) {
+    return { ok: false as const, error: `TEMU 未确认 ${waitingForLabels.map(r => r.deliveryOrderSn).join("、")} 的打包标签（箱唛），本批未发货，请重新核对` }
+  }
   if (checked.issues.length || checked.rows.some(r => r.subWarehouseId !== quote.destination)) {
     // 本次没有提交整批。仅已有提交记录的单据需要回查，其余可重新选中并比价。
     const issues = new Map(checked.issues.map(issue => [issue.deliveryOrderSn, issue]))

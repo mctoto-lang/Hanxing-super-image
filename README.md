@@ -113,6 +113,26 @@ curl http://localhost:3000/api/health
 # 预期返回 {"status":"healthy","checks":{"postgres":"ok","redis":"ok"}}
 ```
 
+### 已有生产环境只更新 Web 和 Worker
+
+先检查当前线上版本与目标提交之间的差异。确认生产库已完成之前的迁移，且没有新增 SQL、数据库结构或素材清单变动后，按[第 2 步](#2-逐个构建镜像)依次构建 app 和 worker。保持原有 Compose 项目、环境文件和副本数。构建期间旧服务继续运行，两个镜像都构建成功、负载回落后再切换。
+
+```bash
+# 使用已经构建好的镜像更新两个服务
+docker compose up -d --no-build app worker
+
+# 等待启动完成，检查 Web 和每个 Worker 的运行状态
+docker compose ps app worker
+
+# 在 Web 容器内检查应用、PostgreSQL 和 Redis，不依赖宿主机映射端口
+docker compose exec -T app node -e "fetch('http://127.0.0.1:3000/api/health').then(async r => { console.log(await r.text()); process.exitCode = r.ok ? 0 : 1 })"
+
+# 检查全部 Worker 的队列心跳
+docker compose exec -T worker node --import tsx scripts/worker-health.ts --all
+```
+
+**TEMU 履约接口更新（2026-12）**　[官方 PA 迁移表](https://agentpartner.temu.com/document?cataId=875198836203&docId=929750644349)列出的本批旧接口于 2027-01-03 下线。网站和 Worker 已将采购查询、申报、取消及加入发货台切换到 PA。改量、旧版销售查询已登记 PA 路由，现用分仓销售 V2、发货单查询、装箱和更换物流继续使用 CN。上线时在[卖家中心](https://agentseller.temu.com/open/system-manage/client-manage)核对应用和店铺授权，按官方要求更新令牌。可以先用备货单查询验证读取权限，写入权限需单独核对。
+
 ### 已有生产环境更新（含视频素材）
 
 先核对本次 SQL、备份业务库并确认备份可恢复。使用原来的 Compose 项目、生产环境文件和 worker 副本数。拉取目标提交后，按[第 2 步](#2-逐个构建镜像)逐个构建 app、worker 和 migrate。三个镜像均构建成功且服务器负载回落后，进入维护窗口、排空任务并停止旧 app 和 worker，再运行一次发布命令。

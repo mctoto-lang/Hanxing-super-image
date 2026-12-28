@@ -47,6 +47,7 @@ import {
 import { PickupTimePicker, parsePickupSlots } from "@/components/temu/pickup-time-picker"
 import { ConfirmDialog } from "@/components/shared/confirm-dialog"
 import { formatDateTime } from "@/lib/datetime"
+import { DEFAULT_VOLUME_M3, logisticsBatchKg, validVolume } from "@/lib/temu/shipping-estimates"
 import { chunkSns } from "./ship-packing"
 import { pickLogisticsOption } from "./ship-logistics-select"
 
@@ -78,6 +79,7 @@ export function ChangeLogisticsDialog({
   const [confirming, setConfirming] = React.useState(false)
   const [weightKg, setWeightKg] = React.useState("")
   const [volume, setVolume] = React.useState("")
+  const [estimating, setEstimating] = React.useState(true)
   const [mallAddrs, setMallAddrs] = React.useState<Array<{ id: number; label: string; isDefault: boolean; fullText: string }>>([])
   const [addressId, setAddressId] = React.useState<number | null>(null)
   const [pkgNum, setPkgNum] = React.useState("")
@@ -107,7 +109,19 @@ export function ChangeLogisticsDialog({
   const selAddr = mallAddrs.find((a) => a.id === (addressId ?? rows[0]?.deliveryAddressId))
   const slots = React.useMemo(() => parsePickupSlots(selOption?.channelScheduleTimeList), [selOption])
 
+  const clearQuote = () => {
+    autoSelectedRef.current = false
+    setSelOption(null)
+    setLogistics(null)
+    setPickTimeMs(null)
+  }
+
   const fetchLogistics = (vol: string, kg: number, addrId: number | null, pkgCount?: number) => {
+    clearQuote()
+    if (!validVolume(vol.trim())) {
+      toast.error("请填写大于 0 的发货总体积（m³）")
+      return
+    }
     const first = rows[0]
     if (!first?.receiveAddress) {
       toast.error("发货单缺少收货地址信息，无法比价（可等同步后重试）", { duration: 8000 })
@@ -123,7 +137,7 @@ export function ChangeLogisticsDialog({
           predictTotalPackageWeight: Math.max(1, kg) * 1000,
           subWarehouseId: first.subWarehouseId ?? 0,
           totalPackageNum: pkgCount ?? Math.max(1, Math.round(Number(pkgNum)) || totalPackages),
-          predictVolume: vol.trim() || undefined,
+          predictVolume: vol.trim(),
         })
         if (r.ok) {
           setLogistics(r)
@@ -188,12 +202,13 @@ export function ChangeLogisticsDialog({
     })
     const batches = chunkSns(sns)
     Promise.all([
-      // packing.match 重量预估：待仓库收货单（已装箱）官方常不再返回，静默降级 1kg
+      // 已装箱时可能没有 SKU 总重。任一分组缺失时都不使用部分合计。
       (async (): Promise<number | null> => {
         let sum: number | null = null
         for (const b of batches) {
           const m = await packingMatchAction({ store, deliveryOrderSns: b }).catch(() => null)
-          if (m?.ok && m.skuSumWeight != null) sum = (sum ?? 0) + m.skuSumWeight
+          if (!m?.ok || !m.skuSumWeight || m.skuSumWeight < 0) return null
+          sum = (sum ?? 0) + m.skuSumWeight
         }
         return sum
       })(),
@@ -207,22 +222,22 @@ export function ChangeLogisticsDialog({
             continue
           }
           const n = v.predictVolume != null ? Number(v.predictVolume) : NaN
-          if (Number.isFinite(n)) sum = (sum ?? 0) + n
+          if (Number.isFinite(n) && n > 0) sum = (sum ?? 0) + n
           else missing = true
         }
         return missing || sum == null ? null : String(sum)
       })(),
     ]).then(([weightSum, vol]) => {
       if (cancelled) return
-      let kg = 1
-      if (weightSum != null) kg = Math.max(1, Math.ceil(weightSum / 1000))
+      setEstimating(false)
+      const estimate = logisticsBatchKg(weightSum, rows)
+      const kg = estimate ?? 1
       setWeightKg(String(kg))
       // 官方未返回体积 → 0.01 m³ 兜底（可手改）后照常自动比价
-      const volFinal = vol ?? "0.01"
+      const volFinal = validVolume(vol) ? vol : DEFAULT_VOLUME_M3
       setVolume(volFinal)
-      if (!vol) {
-        toast.info("官方未返回体积预估，已按 0.01 m³ 兜底，可手动修改后「重新比价」", { duration: 8000 })
-      }
+      const defaults = [estimate == null && "重量 1 kg", !validVolume(vol) && `体积 ${DEFAULT_VOLUME_M3} m³`].filter(Boolean)
+      if (defaults.length) toast.info(`未取得完整预估，已预填${defaults.join("、")}，请核对后再更换物流`, { duration: 8000 })
       fetchLogistics(volFinal, kg, rows[0]?.deliveryAddressId ?? null, Math.max(1, totalPackages))
     })
     return () => {
@@ -263,6 +278,7 @@ export function ChangeLogisticsDialog({
         store,
         expressBatchSn,
         deliveryAddressId: addressId ?? rows[0]?.deliveryAddressId ?? 0,
+        predictPackageVolume: volume.trim(),
         payload: {
           deliverMethod: 2,
           expressCompanyId: opt.expressCompanyId,
@@ -272,7 +288,7 @@ export function ChangeLogisticsDialog({
           pickupMethod: 0,
           predictId: opt.predictId ?? undefined,
           expressPackageNum: Math.max(1, Math.round(Number(pkgNum) || 1)),
-        } as never,
+        },
       })
       if (!r.ok) {
         toast.error(r.error, { duration: 8000 })
@@ -328,17 +344,20 @@ export function ChangeLogisticsDialog({
                 min={1}
                 step={1}
                 value={weightKg}
-                onChange={(e) => setWeightKg(e.target.value)}
+                disabled={estimating || loading || sending}
+                onChange={(e) => { setWeightKg(e.target.value); clearQuote() }}
                 placeholder="官方预估自动回填（无则默认 1）"
               />
             </div>
             <div className="space-y-1">
-              <Label className="text-xs">预估总体积（m³）</Label>
+              <Label className="text-xs"><span className="text-red-600">*</span> 预估总体积（m³）</Label>
               <Input
                 className="h-8 rounded-md text-xs tabular-nums"
                 value={volume}
-                onChange={(e) => setVolume(e.target.value)}
-                placeholder="官方预估自动回填（空按 0.01 兜底）"
+                disabled={estimating || loading || sending}
+                inputMode="decimal"
+                onChange={(e) => { setVolume(e.target.value); clearQuote() }}
+                placeholder="请填写大于 0 的总体积"
               />
             </div>
             <div className="space-y-1">
@@ -351,7 +370,8 @@ export function ChangeLogisticsDialog({
                 inputMode="numeric"
                 min={1}
                 value={pkgNum}
-                onChange={(e) => setPkgNum(e.target.value)}
+                disabled={estimating || loading || sending}
+                onChange={(e) => { setPkgNum(e.target.value); clearQuote() }}
               />
               <p className="text-[11px] text-muted-foreground">
                 预填 {totalPackages}（批次各单包裹数合计，可改）
@@ -364,12 +384,11 @@ export function ChangeLogisticsDialog({
               <Select
                 items={mallAddrs.map((a) => ({ value: String(a.id), label: a.label }))}
                 value={String(addressId ?? rows[0]?.deliveryAddressId ?? "")}
+                disabled={estimating || loading || sending}
                 onValueChange={(v) => {
                   if (!v) return
                   setAddressId(Number(v))
-                  setSelOption(null)
-                  setLogistics(null)
-                  autoSelectedRef.current = false
+                  clearQuote()
                 }}
               >
                 <SelectTrigger className="h-8 text-xs">
@@ -396,10 +415,13 @@ export function ChangeLogisticsDialog({
                 variant="outline"
                 size="sm"
                 className="h-7 text-xs"
-                disabled={loading || rows.length === 0}
+                disabled={estimating || loading || sending || rows.length === 0}
                 onClick={() => {
-                  autoSelectedRef.current = false
-                  fetchLogistics(volume, Math.max(1, Math.round(Number(weightKg) || 1)), addressId)
+                  if (![Number(weightKg), Number(pkgNum)].every(n => Number.isSafeInteger(n) && n > 0)) {
+                    toast.error("请填写整千克重量和正整数箱数")
+                    return
+                  }
+                  fetchLogistics(volume, Number(weightKg), addressId)
                 }}
               >
                 {loading ? <DashRing className="size-3.5" /> : <RefreshCw className="size-3.5" />} 重新比价
@@ -447,17 +469,21 @@ export function ChangeLogisticsDialog({
                 {logistics.list.length === 0 && (
                   <p className="text-[11px] text-muted-foreground">无推荐结果（可调整重量/体积后重新比价）</p>
                 )}
-                {logistics.list.map((opt) => {
+                {logistics.list.map((opt, i) => {
                   const inBlack = blacklist.some((b) => b.expressCompanyId === opt.expressCompanyId)
                   const rank = priority.findIndex((p) => p.expressCompanyId === opt.expressCompanyId)
                   return (
                     <button
-                      key={opt.expressCompanyId}
+                      key={i}
                       type="button"
-                      disabled={inBlack}
-                      onClick={() => setSelOption(opt)}
+                      disabled={inBlack || loading || sending}
+                      onClick={() => {
+                        if (selOption === opt) return
+                        setPickTimeMs(null)
+                        setSelOption(opt)
+                      }}
                       className={`flex w-full flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-left transition-colors disabled:opacity-50 ${
-                        selOption?.expressCompanyId === opt.expressCompanyId
+                        selOption === opt
                           ? "border-primary bg-primary/5"
                           : "hover:bg-muted/60"
                       }`}
@@ -582,9 +608,9 @@ export function ChangeLogisticsDialog({
           <section className="space-y-1.5">
             <Label className="text-xs">预约取货时间（默认今日/次日 18:00）</Label>
             <PickupTimePicker
-              key={selOption?.expressCompanyId ?? "none"}
+              key={selOption && logistics?.ok ? logistics.list.indexOf(selOption) : "none"}
               slots={slots}
-              disabled={!selOption}
+              disabled={!selOption || sending}
               autoEarliest
               onChange={setPickTimeMs}
             />
@@ -605,6 +631,8 @@ export function ChangeLogisticsDialog({
               sending ||
               loading ||
               !expressBatchSn ||
+              !validVolume(volume.trim()) ||
+              blacklist.some(b => b.expressCompanyId === selOption?.expressCompanyId) ||
               selOption?.expressCompanyId == null ||
               !selOption?.expressCompanyName
             }
@@ -620,7 +648,7 @@ export function ChangeLogisticsDialog({
           open
           onOpenChange={(v) => !v && setConfirming(false)}
           title="确认更换物流"
-          description={`将对批次 ${expressBatchSn}（${rows.length} 单）更换物流：物流 ${selOption?.expressCompanyName ?? "—"}、${Math.max(1, Math.round(Number(pkgNum) || 1))} 包、发货仓库 ${selAddr?.label ?? "—"}、预约取货 ${pickTimeMs ? formatDateTime(pickTimeMs) : "不预约"}。官方 logistics.change 成功后生效。`}
+          description={`批次 ${expressBatchSn}（${rows.length} 单）将改为 ${selOption?.expressCompanyName ?? "—"}，共 ${pkgNum} 包、${weightKg} kg、${volume.trim()} m³，发货仓库 ${selAddr?.label ?? "—"}，取货时间 ${pickTimeMs ? formatDateTime(pickTimeMs) : "不预约"}。`}
           confirmText="确认更换"
           pending={sending}
           onConfirm={() => {

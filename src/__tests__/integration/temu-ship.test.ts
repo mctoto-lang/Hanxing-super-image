@@ -659,7 +659,7 @@ function mockWizardFetch(
           },
         ],
       },
-      "bg.shiporder.staging.add": { joinErrorList: [], existJoinErrorSubPurchase: false },
+      "bg.glo.shiporder.staging.add": { joinErrorList: [], existJoinErrorSubPurchase: false },
       "bg.shiporder.receiveaddressv2.get": {
         subPurchaseReceiveAddressGroups: [
           {
@@ -774,7 +774,7 @@ describe("发货五步向导写操作", () => {
     async () => {
       mockSession.userId = ownerId
       const fn = mockWizardFetch({
-        "bg.shiporder.staging.add": {
+        "bg.glo.shiporder.staging.add": {
           joinErrorList: [
             { joinErrorSubPurchaseOrderSn: "WB-FAIL-1", errorCode: 2000000, errorMsg: "查询备货单标签信息失败" },
           ],
@@ -788,7 +788,7 @@ describe("发货五步向导写操作", () => {
       expect(r.joined).toEqual(["WB-OK-1"])
       expect(r.errors).toHaveLength(1)
       expect(r.errors[0]?.sn).toBe("WB-FAIL-1")
-      const body = bodiesOfType(fn, "bg.shiporder.staging.add")[0]!
+      const body = bodiesOfType(fn, "bg.glo.shiporder.staging.add")[0]!
       expect(body.joinInfoList).toEqual([
         { subPurchaseOrderSn: "WB-OK-1", deliveryAddressType: 4 },
         { subPurchaseOrderSn: "WB-FAIL-1", deliveryAddressType: 4 },
@@ -1028,6 +1028,23 @@ describe("发货五步向导写操作", () => {
       const changeBody = bodiesOfType(fn, "bg.shiporder.logistics.change")[0]!
       expect(changeBody.expressBatchSn).toBe("EB-NEW-1")
       expect(changeBody.deliverMethod).toBe(3)
+      const platform = {
+        store: storeId, expressBatchSn: "EB-NEW-1", deliveryAddressId: 52971147310,
+        payload: { deliverMethod: 2, expressCompanyId: 44, expressCompanyName: "承运商",
+          predictTotalPackageWeight: 6000, expressPackageNum: 3, pickupMethod: 0 },
+      }
+      for (const predictPackageVolume of [undefined, "", "0", "-1", "NaN", "Infinity", "0x10"]) {
+        expect(await changeShipLogisticsAction({ ...platform, predictPackageVolume })).toMatchObject({
+          ok: false, error: expect.stringContaining("发货总体积"),
+        })
+      }
+      expect(await changeShipLogisticsAction({ ...platform, predictPackageVolume: " 0.5 " })).toMatchObject({ ok: true })
+      const changes = bodiesOfType(fn, "bg.shiporder.logistics.change")
+      expect(changes).toHaveLength(2)
+      expect(changes[1]).toMatchObject({ predictPackageVolume: "0.5", deliverMethod: 2,
+        thirdPartyDeliveryInfo: { predictTotalPackageWeight: 6000, expressPackageNum: 3 } })
+      expect(changes[1]).not.toHaveProperty("predictVolume")
+      expect(changes[1]).not.toHaveProperty("thirdPartyDeliveryInfo.predictPackageVolume")
       vi.unstubAllGlobals()
     },
   )
@@ -1986,7 +2003,13 @@ describe("第十二轮审查修复回归", () => {
     async () => {
       mockSession.userId = ownerId
       const sns = Array.from({ length: 45 }, (_, i) => `FH-BATCH-${String(i + 1).padStart(3, "0")}`)
-      const fn = mockWizardFetch()
+      const fn = mockWizardFetch({
+        "bg.shiporderv2.get": (body: Record<string, unknown>) => {
+          const requested = body.deliveryOrderSnList as string[]
+          return { total: requested.length, list: requested.map(deliveryOrderSn =>
+            SHIP_ROW({ deliveryOrderSn, expressBatchSn: "EB-NEW-1", status: 1 })) }
+        },
+      })
       vi.stubGlobal("fetch", fn)
       // skipInventory 关闭库存联动：跳过库存硬阻断与扣减，本用例只盯回查分片
       const r = await sendPackingAction({
@@ -2007,6 +2030,7 @@ describe("第十二轮审查修复回归", () => {
       expect(r.expressBatchSn).toBe("EB-NEW-1")
       // 官方已发货成功且回查落库成功：不带善后 warning
       expect(r.warning).toBeUndefined()
+      expect(r.pendingSyncSns).toEqual([])
       // packing.send 本身一次带全量 45 个单号（分批只发生在回查）
       expect(bodiesOfType(fn, "bg.shiporder.packing.send")[0]?.deliveryOrderSnList).toEqual(sns)
       // 回查恰好 3 片：20+20+5，拼接后与入参顺序一致（防官方 3000000 上限报错）

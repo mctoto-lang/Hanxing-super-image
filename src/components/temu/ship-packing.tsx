@@ -30,13 +30,13 @@ import {
   getMallAddressesAction,
   getShipBarcodePrintUrlAction,
   getShipBoxMarkPrintUrlAction,
-  getShipPredictVolumeAction,
-  packingMatchAction,
   sendPackingAction,
   type TemuShipOrderRow,
   type TemuShipPackingMatchResult,
 } from "@/server/actions/temu-ship"
 import { TruncTip } from "@/components/temu/trunc-tip"
+import { packingBatches, reservationEstimate } from "./ship-packing-estimate"
+import { validVolume } from "@/lib/temu/shipping-estimates"
 
 /**
  * 装箱发货（官方右侧抽屉样式，对齐卖家后台）：
@@ -144,30 +144,44 @@ export async function openShipBarcodePrint(store: string, skuIds: Array<number |
 
 /* ─── 装箱发货（右侧抽屉，官方样式） ─── */
 
-/** schema deliveryOrderSns 单次上限 50：装箱链路（预检/体积/比价/发货）按 ≤50 一组循环分批
- *  （装箱抽屉与自动预约发货弹窗共用） */
-export function chunkSns(sns: string[]): string[][] {
-  const out: string[][] = []
-  for (let i = 0; i < sns.length; i += 50) out.push(sns.slice(i, i + 50))
-  return out
+export const chunkSns = packingBatches<string>
+
+type PackingProps = {
+  store: string
+  rows: TemuShipOrderRow[]
+  onOpenChange: (open: boolean) => void
+  onDone: () => void
 }
 
-/** 官方装箱发货抽屉：仅平台推荐物流（方式 2）；入口已硬拦截未打印箱唛的单，
- *  重量/体积打开时静默回填（可改），体积到达后自动比价，选公司→揽收/时段→确认发货。 */
-export function PackingDialog({
-  store,
-  rows,
-  open,
-  onOpenChange,
-  onDone,
-}: {
-  store: string
-  /** 待装箱发货单（同一收货仓、已打印箱唛；面板已拦截） */
-  rows: TemuShipOrderRow[]
-  open: boolean
-  onOpenChange: (v: boolean) => void
-  /** 提交成功后回调（面板刷新列表） */
-  onDone: () => void
+/** 每一批都使用自己的单号、重量、体积、箱数及报价。关闭时刷新已提交的批次。 */
+export function PackingDialog({ open, ...props }: PackingProps & { open: boolean }) {
+  return open && props.rows.length ? <PackingBatches {...props} /> : null
+}
+
+function PackingBatches({ store, rows, onOpenChange, onDone }: PackingProps) {
+  const batches = React.useMemo(() => packingBatches(rows), [rows])
+  const [index, setIndex] = React.useState(0)
+  const [factoryDirect, setFactoryDirect] = React.useState(false)
+  return <PackingStep key={index} store={store} rows={batches[index]!}
+    index={index} count={batches.length} factoryDirect={factoryDirect} setFactoryDirect={setFactoryDirect}
+    onOpenChange={open => {
+      if (!open && index > 0) onDone()
+      onOpenChange(open)
+    }}
+    onDone={() => {
+      if (index + 1 < batches.length) setIndex(index + 1)
+      else {
+        onDone()
+        onOpenChange(false)
+      }
+    }} />
+}
+
+function PackingStep({ store, rows, onOpenChange, onDone, index, count, factoryDirect, setFactoryDirect }: PackingProps & {
+  index: number
+  count: number
+  factoryDirect: boolean
+  setFactoryDirect: (value: boolean) => void
 }) {
   const [loading, startLoading] = React.useTransition()
   const [sending, startSending] = React.useTransition()
@@ -182,8 +196,6 @@ export function PackingDialog({
   const [pickupMethod] = React.useState(0) // 官方口径仅上门揽收（pickupMethod=0）
   /** 预约取货时间（epoch 毫秒；null=不预约）——选择器内部状态，换公司 key 重置 */
   const [pickTimeMs, setPickTimeMs] = React.useState<number | null>(null)
-  /** 库存联动（批次4）：单仓制固定主仓 + 工厂直发（跳过校验不扣库存） */
-  const [factoryDirect, setFactoryDirect] = React.useState(false)
 
   const sns = React.useMemo(() => rows.map((r) => r.deliveryOrderSn), [rows])
   /** 每单包裹数：官方应发包裹数 deliverPackageNum 优先（packageSns 服务端截断 10 个会低估；
@@ -201,193 +213,117 @@ export function PackingDialog({
   /** 所选公司可约时段（官方对象数组 → 槽位；选择器共用组件解析） */
   const slots = React.useMemo(() => parsePickupSlots(selOption?.channelScheduleTimeList), [selOption])
 
-  const fetchLogistics = (vol: string, kg: number, addrId: number | null, pkgCount?: number) => {
+  const current = React.useRef<symbol | null>(null)
+  const [notice, setNotice] = React.useState("")
+  const clearQuote = () => {
+    current.current = null
+    setSelOption(null)
+    setLogistics(null)
+    setPickTimeMs(null)
+  }
+
+  const fetchLogistics = (kg: number | undefined, vol: string | undefined, addrId: number | null, packages: number) => {
+    clearQuote()
     const first = rows[0]
     if (!first?.receiveAddress) {
       toast.error("发货单缺少收货地址信息，无法比价（可等同步后重试）", { duration: 8000 })
       return
     }
-    startLoading(async () => {
-      // schema deliveryOrderSns 单次上限 50：分批比价（报价取决于总量——重量/体积/箱数，
-      // 各批结果一致，取首个成功批；单批失败 toast 该批错误并继续其余批）
-      for (const batch of chunkSns(sns)) {
-        const r = await getLogisticsMatchAction({
-          store,
-          deliveryOrderSns: batch,
-          receiveAddressInfo: first.receiveAddress,
-          deliveryAddressId: addrId ?? first.deliveryAddressId ?? 0,
-          predictTotalPackageWeight: Math.max(1, kg) * 1000,
-          subWarehouseId: first.subWarehouseId ?? 0,
-          // effect 内的自动比价读到的 pkgNum 是旧渲染闭包（setPkgNum 尚未生效）→
-          // 由调用方显式传本轮回填的包裹数；手动比价回落当前输入（空/非法按整批数）
-          totalPackageNum: pkgCount ?? Math.max(1, Math.round(Number(pkgNum)) || totalPackages),
-          predictVolume: vol.trim() || undefined,
-        })
-        if (r.ok) {
-          setLogistics(r)
-          return
-        }
-        toast.error(r.error, { duration: 8000 })
-      }
-    })
-  }
-
-  // 打开（或换了一批单）时重置并静默回填：重量 packing.match + 体积 predict.volume.get；
-  // 两项到位后自动比价（比价必填体积）；官方未返回体积时由用户手填后点「重新比价」
-  React.useEffect(() => {
-    if (!open || rows.length === 0) return
-    setWeightKg("")
-    setVolume("")
-    setMatchInfo(null)
-    setLogistics(null)
-    setSelOption(null)
-    setPickTimeMs(null)
-    setPkgNum(String(Math.max(1, totalPackages)))
-    setAddressId(rows[0]?.deliveryAddressId ?? null)
-    let cancelled = false
-    const batches = chunkSns(rows.map((r) => r.deliveryOrderSn))
-    setFactoryDirect(false)
-    getMallAddressesAction(store).then((r) => {
-      if (!cancelled && r.ok) setMallAddrs(r.rows)
-    })
-    // schema deliveryOrderSns 单次上限 50：预检/体积分批调用后合并（重量、体积求和，
-    // 建议合并发货拼接；单批失败 toast 该批错误并继续其余批，成功批结果照常回填）
-    Promise.all([
-      (async (): Promise<TemuShipPackingMatchResult | null> => {
-        let merged: TemuShipPackingMatchResult | null = null
-        for (const b of batches) {
-          const m = await packingMatchAction({ store, deliveryOrderSns: b }).catch(() => null)
-          if (!m || !m.ok) {
-            if (!cancelled) toast.error(m && !m.ok ? m.error : "装箱预检请求失败", { duration: 8000 })
-            continue
-          }
-          if (!merged) {
-            merged = { ...m }
-            continue
-          }
-          merged.shouldAdd = [...merged.shouldAdd, ...m.shouldAdd]
-          merged.deliveryOrderSnNotPrintBox = [
-            ...merged.deliveryOrderSnNotPrintBox,
-            ...m.deliveryOrderSnNotPrintBox,
-          ]
-          // 任一批官方未返回重量则整体视为未知（避免求和漏计导致预填低估）
-          merged.skuSumWeight =
-            merged.skuSumWeight == null || m.skuSumWeight == null
-              ? null
-              : merged.skuSumWeight + m.skuSumWeight
-          merged.ableUsePlatformExpress =
-            merged.ableUsePlatformExpress === false || m.ableUsePlatformExpress === false
-              ? false
-              : (merged.ableUsePlatformExpress ?? m.ableUsePlatformExpress)
-        }
-        return merged
-      })(),
-      (async (): Promise<string | null> => {
-        let sum: number | null = null
-        let missing = false
-        for (const b of batches) {
-          const v = await getShipPredictVolumeAction({ store, deliveryOrderSns: b }).catch(() => null)
-          if (!v || !v.ok) {
-            if (!cancelled) toast.error(v && !v.ok ? v.error : "体积预估请求失败", { duration: 8000 })
-            missing = true
-            continue
-          }
-          const n = v.predictVolume != null ? Number(v.predictVolume) : NaN
-          if (Number.isFinite(n)) sum = (sum ?? 0) + n
-          else missing = true
-        }
-        return missing || sum == null ? null : String(sum)
-      })(),
-    ]).then(([m, vol]) => {
-      if (cancelled) return
-      let kg = 1
-      if (m) {
-        setMatchInfo(m)
-        if (m.skuSumWeight != null) {
-          kg = Math.max(1, Math.ceil(m.skuSumWeight / 1000))
-          setWeightKg(String(kg))
-        }
-      }
-      // 官方未返回体积（官方文档：部分场景为空）→ 按 0.01 m³ 兜底预填（可手改）并继续自动比价
-      const volFinal = vol ?? "0.01"
-      setVolume(volFinal)
-      fetchLogistics(
-        volFinal,
-        kg,
-        rows[0]?.deliveryAddressId ?? null,
-        Math.max(1, totalPackages),
-      )
-      if (!vol) {
-        toast.info("官方未返回体积预估，已按 0.01 m³ 兜底，可手动修改后「重新比价」", { duration: 8000 })
-      }
-    })
-    return () => {
-      cancelled = true
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, rows, store])
-
-  const submitPacking = () => {
-    if (selOption?.expressCompanyId == null || !selOption?.expressCompanyName) {
-      toast.error("请先比价并选择一个物流公司")
+    if ((kg != null && !(Number.isSafeInteger(kg) && kg > 0)) || !Number.isSafeInteger(packages) || packages <= 0 ||
+      (vol != null && !validVolume(vol))) {
+      toast.error("请核对整千克重量、正整数箱数和发货总体积")
       return
     }
-    doSend()
+    const request = Symbol()
+    current.current = request
+    const active = () => current.current === request
+    const input = { store, deliveryOrderSns: sns }
+    startLoading(async () => {
+      try {
+        const estimate = await reservationEstimate(input, active, kg, vol)
+        if (!estimate || !active()) return
+        if (estimate.rejected) throw new Error(`打包标签尚未确认，请重新核对 ${estimate.rejected.join("、")}`)
+        setMatchInfo(estimate.match)
+        setWeightKg(estimate.kg == null ? "" : String(estimate.kg))
+        setVolume(estimate.vol)
+        if (vol == null) setNotice(estimate.notice)
+        if (estimate.kg == null) throw new Error("未取得完整预估重量，请填写实际重量后重新比价")
+        if (!validVolume(estimate.vol)) throw new Error("未取得发货总体积，请稍后重新比价或填写实测体积")
+        const r = await getLogisticsMatchAction({
+          ...input,
+          receiveAddressInfo: first.receiveAddress!,
+          deliveryAddressId: addrId ?? first.deliveryAddressId ?? 0,
+          predictTotalPackageWeight: estimate.kg * 1000,
+          subWarehouseId: first.subWarehouseId ?? 0,
+          totalPackageNum: packages,
+          predictVolume: estimate.vol,
+        })
+        if (!active()) return
+        if (r.ok) setLogistics(r)
+        else toast.error(r.error, { duration: 8000 })
+      } catch (e) {
+        if (active()) toast.error(e instanceof Error ? e.message : "比价失败，请稍后重试", { duration: 8000 })
+      }
+    })
   }
 
-  const doSend = () => {
+  React.useEffect(() => {
+    let cancelled = false
+    const packages = Math.max(1, totalPackages)
+    const addr = rows[0]?.deliveryAddressId ?? null
+    setPkgNum(String(packages))
+    setAddressId(addr)
+    getMallAddressesAction(store).then(r => {
+      if (!cancelled && r.ok) setMallAddrs(r.rows)
+    })
+    fetchLogistics(undefined, undefined, addr, packages)
+    return () => {
+      cancelled = true
+      current.current = null
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rows, store])
+
+  const submitPacking = () => {
     const opt = selOption
-    if (!opt || opt.expressCompanyId == null || !opt.expressCompanyName) return
-    const kg = Math.max(1, Math.round(Number(weightKg) || 1))
+    if (opt?.expressCompanyId == null || !opt.expressCompanyName || !validVolume(volume.trim())) return
     startSending(async () => {
-      // schema deliveryOrderSns 单次上限 50：分批装箱发货（每批一个官方发货批次；重量/体积/箱数
-      // 为整批口径的预估）；单批失败 toast 该批错误并继续其余批
-      let sent = 0
-      const batchSns: string[] = []
-      for (const batch of chunkSns(sns)) {
-        const r = await sendPackingAction({
-          store,
-          deliveryOrderSns: batch,
-          deliveryAddressId: addressId ?? rows[0]?.deliveryAddressId ?? 0,
-          predictPackageVolume: volume.trim() || undefined,
-          factoryDirect: factoryDirect || undefined,
-          payload: {
-            deliverMethod: 2,
-            expressCompanyId: opt.expressCompanyId,
-            expressCompanyName: opt.expressCompanyName,
-            predictTotalPackageWeight: kg * 1000,
-            expectPickUpGoodsTime: pickTimeMs ?? undefined,
-            pickupMethod,
-            predictId: opt.predictId ?? undefined,
-            expressPackageNum: Math.max(1, Math.round(Number(pkgNum) || 1)),
-          } as never,
-        })
-        if (!r.ok) {
-          toast.error(r.error, { duration: 8000 })
-          continue
-        }
-        sent++
-        if (r.warning) toast.warning(r.warning, { duration: 10_000 })
-        if (r.expressBatchSn) batchSns.push(r.expressBatchSn)
+      const r = await sendPackingAction({
+        store,
+        deliveryOrderSns: sns,
+        deliveryAddressId: addressId ?? rows[0]?.deliveryAddressId ?? 0,
+        predictPackageVolume: volume.trim(),
+        factoryDirect: factoryDirect || undefined,
+        payload: {
+          deliverMethod: 2,
+          expressCompanyId: opt.expressCompanyId,
+          expressCompanyName: opt.expressCompanyName,
+          predictTotalPackageWeight: Number(weightKg) * 1000,
+          expectPickUpGoodsTime: pickTimeMs ?? undefined,
+          pickupMethod,
+          predictId: opt.predictId ?? undefined,
+          expressPackageNum: Number(pkgNum),
+        },
+      })
+      if (!r.ok) {
+        toast.error(r.error, { duration: 8000 })
+        if ("uncertain" in r && r.uncertain) clearQuote()
+        return
       }
-      if (sent === 0) return
-      toast.success(
-        `装箱发货成功${batchSns.length > 0 ? `，发货批次 ${batchSns.join("、")}` : ""}；运单标签可在「待仓库收货」列表打印，商品条码可在列表补打`,
-        { duration: 10_000 },
-      )
+      if (r.warning) toast.warning(r.warning, { duration: 10_000 })
+      toast.success(`装箱发货成功，发货批次 ${r.expressBatchSn}。可在「待仓库收货」列表打印运单标签和商品条码。`, { duration: 10_000 })
       onDone()
-      onOpenChange(false)
     })
   }
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
+    <Sheet open onOpenChange={v => { if (!sending) onOpenChange(v) }}>
       {/* 官方抽屉宽约 40% 视口；基础类 sm:max-w-sm 需带前缀覆盖 */}
       <SheetContent side="right" className="flex h-full flex-col gap-0 p-0 sm:max-w-xl">
         <SheetHeader className="border-b px-5 py-4">
-          <SheetTitle className="text-base">装箱发货</SheetTitle>
+          <SheetTitle className="text-base">装箱发货{count > 1 && ` · 第 ${index + 1} / ${count} 批`}</SheetTitle>
           <SheetDescription className="text-xs">
-            官方 packing.send · 平台推荐物流：{sns.length} 单（同一收货仓、已打印打包标签），成功后生成发货批次并转入「待仓库收货」。
+            本批 {sns.length} 单，使用平台推荐物流。{count > 1 && "每批最多 50 单，请分别核对重量、体积和报价。"}成功后转入「待仓库收货」。
           </SheetDescription>
         </SheetHeader>
 
@@ -399,6 +335,7 @@ export function PackingDialog({
               <label className="flex items-center gap-1.5">
                 <Checkbox
                   checked={factoryDirect}
+                  disabled={sending}
                   onCheckedChange={(v) => setFactoryDirect(v === true)}
                 />
                 工厂直发（跳过库存校验与扣减）
@@ -447,17 +384,19 @@ export function PackingDialog({
                   min={1}
                   step={1}
                   value={weightKg}
-                  onChange={(e) => setWeightKg(e.target.value)}
+                  disabled={loading || sending}
+                  onChange={(e) => { setWeightKg(e.target.value); clearQuote() }}
                   placeholder="系统预估自动回填"
                 />
                 <p className="text-[11px] text-muted-foreground">系统预估可修正，须为整数千克</p>
               </div>
               <div className="space-y-1">
-                <Label className="text-xs">预估总体积（m³）</Label>
+                <Label className="text-xs"><span className="text-red-600">*</span> 预估总体积（m³）</Label>
                 <Input
                   className="h-8 text-xs tabular-nums"
                   value={volume}
-                  onChange={(e) => setVolume(e.target.value)}
+                  disabled={loading || sending}
+                  onChange={(e) => { setVolume(e.target.value); setNotice(""); clearQuote() }}
                   placeholder="官方预估自动回填"
                 />
                 <p className="text-[11px] text-muted-foreground">官方预估自动回填、可修正；比价与提交自动携带</p>
@@ -472,7 +411,8 @@ export function PackingDialog({
                   inputMode="numeric"
                   min={1}
                   value={pkgNum}
-                  onChange={(e) => setPkgNum(e.target.value)}
+                  disabled={loading || sending}
+                  onChange={(e) => { setPkgNum(e.target.value); clearQuote() }}
                 />
                 <p className="text-[11px] text-muted-foreground">填写交接给快递公司的预估箱数</p>
               </div>
@@ -483,12 +423,12 @@ export function PackingDialog({
                 <Select
                   items={mallAddrs.map((a) => ({ value: String(a.id), label: a.label }))}
                   value={String(addressId ?? rows[0]?.deliveryAddressId ?? "")}
+                  disabled={loading || sending}
                   onValueChange={(v) => {
                     if (!v) return
                     setAddressId(Number(v))
                     // 仓库变化影响比价口径，清空已选公司
-                    setSelOption(null)
-                    setLogistics(null)
+                    clearQuote()
                   }}
                 >
                   <SelectTrigger className="h-8 text-xs">
@@ -507,6 +447,7 @@ export function PackingDialog({
               </div>
             </div>
 
+            {notice && <p className="text-xs text-amber-700 dark:text-amber-400">{notice}</p>}
             {matchInfo && (
               <div className="flex flex-wrap gap-x-4 gap-y-1 rounded-md bg-muted/40 px-2.5 py-2 text-[11px] text-muted-foreground">
                 {matchInfo.skuSumWeight != null && <span>SKU 总重 {matchInfo.skuSumWeight} 克（已按整千克预填）</span>}
@@ -531,8 +472,8 @@ export function PackingDialog({
                   variant="outline"
                   size="sm"
                   className="h-7 text-xs"
-                  onClick={() => fetchLogistics(volume, Math.max(1, Math.round(Number(weightKg) || 1)), addressId)}
-                  disabled={loading || rows.length === 0}
+                  onClick={() => fetchLogistics(weightKg ? Number(weightKg) : undefined, volume.trim() || undefined, addressId, Number(pkgNum))}
+                  disabled={loading || sending}
                 >
                   {loading ? <DashRing className="size-3.5" /> : <RefreshCw className="size-3.5" />} 重新比价
                 </Button>
@@ -549,16 +490,18 @@ export function PackingDialog({
                   {logistics.list.length === 0 && (
                     <p className="text-[11px] text-muted-foreground">无推荐结果（可调整重量/体积后重新比价）</p>
                   )}
-                  {logistics.list.map((opt) => (
+                  {logistics.list.map((opt, i) => (
                     <button
-                      key={opt.expressCompanyId}
+                      key={i}
                       type="button"
+                      disabled={loading || sending}
                       onClick={() => {
+                        if (selOption === opt) return
+                        setPickTimeMs(null)
                         setSelOption(opt)
-                        // 换公司后可约日期/窗口变化——PickupTimePicker 以公司 id 为 key 自行重置
                       }}
                       className={`flex w-full flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-left transition-colors ${
-                        selOption?.expressCompanyId === opt.expressCompanyId ? "border-primary bg-primary/5" : "hover:bg-muted/60"
+                        selOption === opt ? "border-primary bg-primary/5" : "hover:bg-muted/60"
                       }`}
                     >
                       <span className="text-xs font-medium">
@@ -587,9 +530,9 @@ export function PackingDialog({
             <div className="space-y-1.5">
               <Label className="text-xs">预约取货时间</Label>
               <PickupTimePicker
-                key={selOption?.expressCompanyId ?? "none"}
+                key={selOption && logistics?.ok ? logistics.list.indexOf(selOption) : "none"}
                 slots={slots}
-                disabled={!selOption}
+                disabled={!selOption || sending}
                 onChange={setPickTimeMs}
               />
             </div>
@@ -641,7 +584,7 @@ export function PackingDialog({
         </div>
 
         <SheetFooter className="gap-2 border-t px-5 py-3">
-          <Button variant="outline" size="sm" className="h-8 text-xs" onClick={() => onOpenChange(false)}>
+          <Button variant="outline" size="sm" className="h-8 text-xs" disabled={sending} onClick={() => onOpenChange(false)}>
             取消
           </Button>
           <Button

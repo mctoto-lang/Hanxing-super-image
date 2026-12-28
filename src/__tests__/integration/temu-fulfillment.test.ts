@@ -123,9 +123,9 @@ function mockFulfillmentFetch(overrides: Record<string, unknown> = {}, failTypes
     const result =
       body.type in overrides
         ? overrides[body.type]
-        : body.type === "bg.purchaseorderv2.get"
+        : body.type === "bg.glo.purchaseorder.get"
           ? PURCHASE_PAGE
-          : {}
+          : body.type === "bg.glo.purchaseorder.cancel" ? { isSuccess: true } : {}
     return {
       ok: true,
       status: 200,
@@ -257,6 +257,8 @@ describe("备货单查询", () => {
     const body = JSON.parse(String(fn.mock.calls[0]![1]!.body)) as Record<string, unknown>
     expect(body.statusList).toEqual([0, 1])
     expect(body.pageNo).toBe(1)
+    expect(body.pageSize).toBe(10)
+    expect(fn.mock.calls[0]![0]).toBe("https://openapi-b-partner.temu.com/openapi/router")
   })
 
   it("all 预设不下发 statusList", async () => {
@@ -273,7 +275,7 @@ describe("备货单查询", () => {
     mockSession.userId = ownerId
     vi.stubGlobal(
       "fetch",
-      mockFulfillmentFetch({}, { "bg.purchaseorderv2.get": { errorCode: 7000019, errorMsg: "no scope" } }),
+      mockFulfillmentFetch({}, { "bg.glo.purchaseorder.get": { errorCode: 7000019, errorMsg: "no scope" } }),
     )
     const r = await getTemuPurchaseOrdersAction({ store: storeId })
     expect(r.ok).toBe(false)
@@ -325,11 +327,11 @@ describe("备货单全部店铺视图", () => {
       // 每家有 token 店各一发查询（无 token 店在调用前被拦）
       const bodies = fn.mock.calls
         .map((c) => (c[1] && c[1]!.body ? JSON.parse(String(c[1]!.body)) : null))
-        .filter((b) => b?.type === "bg.purchaseorderv2.get")
+        .filter((b) => b?.type === "bg.glo.purchaseorder.get")
       expect(bodies).toHaveLength(2)
       await getTemuPurchaseOrdersAction({ status: "todo", batchPage: 2 })
       const secondBatch = fn.mock.calls.slice(2).map(c => JSON.parse(String(c[1]!.body)))
-      expect(secondBatch.map(body => body.pageNo)).toEqual([5, 5])
+      expect(secondBatch.map(body => body.pageNo)).toEqual([21, 21])
     },
   )
 })
@@ -338,9 +340,9 @@ describe("备货写操作（管理员）", () => {
   it("cancel：批量单号 + 官方按单失败原因透出", async () => {
     mockSession.userId = ownerId
     const fn = mockFulfillmentFetch({
-      "bg.purchaseorder.cancel": {
+      "bg.glo.purchaseorder.cancel": {
         successInfoList: ["WB2610210001"],
-        errorInfoList: [{ subPurchaseOrderSn: "WB2610210002", errorMsg: "订单状态不允许取消" }],
+        errorInfoList: [{ id: "WB2610210002", errorMsg: "订单状态不允许取消" }],
         isSuccess: false,
       },
     })
@@ -355,6 +357,16 @@ describe("备货写操作（管理员）", () => {
     const body = JSON.parse(String(fn.mock.calls[0]![1]!.body)) as Record<string, unknown>
     expect(body.subPurchaseOrderSnList).toEqual(["WB2610210001", "WB2610210002"])
   })
+
+  it.each([{}, { successInfoList: ["WB1"] }, { isSuccess: false, errorInfoList: [{ id: "WB3" }] },
+    { successInfoList: ["WB1", "WB2"], errorInfoList: [{ id: "WB2" }] }])(
+    "取消回执缺失、冲突或单号不符时不可推算成功数量 %o", async result => {
+      mockSession.userId = ownerId
+      vi.stubGlobal("fetch", mockFulfillmentFetch({ "bg.glo.purchaseorder.cancel": result }))
+      expect(await cancelTemuPurchaseOrdersAction({ store: storeId, subPurchaseOrderSns: ["WB1", "WB2"] }))
+        .toMatchObject({ ok: false, error: expect.stringContaining("核对平台状态") })
+    },
+  )
 
   it("无备货页权限的成员写操作被拒（页面权限口径）", async () => {
     mockSession.userId = memberId
@@ -447,7 +459,7 @@ describe("可申报备货商品与批量申报", () => {
 
   it("批量申报：逐项展开 purchaseDetailList，官方错误按项透出", async () => {
     mockSession.userId = ownerId
-    const fn = mockFulfillmentFetch({ "bg.purchaseorder.apply": { applyResult: true } })
+    const fn = mockFulfillmentFetch({ "bg.glo.purchaseorder.apply": { applyResult: true } })
     vi.stubGlobal("fetch", fn)
     const r = await batchApplyTemuStockingAction({
       store: storeId,
@@ -480,7 +492,7 @@ describe("可申报备货商品与批量申报", () => {
 
   it("有备货页权限的成员可批量申报（可查看页面即有按钮权限）", async () => {
     mockSession.userId = memberWithPermId
-    const fn = mockFulfillmentFetch({ "bg.purchaseorder.apply": { applyResult: true } })
+    const fn = mockFulfillmentFetch({ "bg.glo.purchaseorder.apply": { applyResult: true } })
     vi.stubGlobal("fetch", fn)
     const r = await batchApplyTemuStockingAction({
       store: storeId,
@@ -495,7 +507,7 @@ describe("可申报备货商品与批量申报", () => {
     mockSession.userId = ownerId
     vi.stubGlobal(
       "fetch",
-      mockFulfillmentFetch({}, { "bg.purchaseorder.apply": { errorCode: 3002, errorMsg: "定制品不支持(批量)备货" } }),
+      mockFulfillmentFetch({}, { "bg.glo.purchaseorder.apply": { errorCode: 3002, errorMsg: "定制品不支持(批量)备货" } }),
     )
     const r = await batchApplyTemuStockingAction({
       store: storeId,
@@ -744,7 +756,7 @@ describe("自动备货（apply 大数值钓上限）", () => {
     let applyCalls = 0
     return vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as { type: string }
-      if (body.type === "bg.purchaseorder.apply") {
+      if (body.type === "bg.glo.purchaseorder.apply") {
         applyCalls += 1
         if (applyCalls === 1) {
           return {
@@ -770,9 +782,18 @@ describe("自动备货（apply 大数值钓上限）", () => {
     fn.mock.calls
       .filter((c) => {
         const b = JSON.parse(String(c[1]?.body)) as { type: string }
-        return b.type === "bg.purchaseorder.apply"
+        return b.type === "bg.glo.purchaseorder.apply"
       })
       .map((c) => JSON.parse(String(c[1]!.body)) as Record<string, unknown>)
+
+  it.each([4000000, 4000004, 4000, 7000019])("异常 %i 的等待秒数不会被回填成申报数量", async errorCode => {
+    mockSession.userId = ownerId
+    const fn = mockFulfillmentFetch({}, { "bg.glo.purchaseorder.apply": { errorCode, errorMsg: "请求达到上限，请等待 120 秒" } })
+    vi.stubGlobal("fetch", fn)
+    const r = await autoStockingLinkAction({ store: storeId, productSkcId: 2282117255, skuIds: ["111"], minQuantity: 10 })
+    expect(r.ok).toBe(false)
+    expect(fn).toHaveBeenCalledTimes(1)
+  })
 
   it("试跑 dryRun：错误文案解析出各 SKU 上限，不申报", async () => {
     mockSession.userId = ownerId
@@ -842,11 +863,11 @@ describe("自动备货（apply 大数值钓上限）", () => {
     expect(applyBodies(fn)).toHaveLength(1)
   })
 
-  it("探测意外被官方接受：从响应提取单号自动取消回滚", async () => {
+  it.each([true, false])("探测意外被官方接受：仅凭完整取消回执判定回滚 %s", async (isSuccess) => {
     mockSession.userId = ownerId
     const fn = vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as { type: string }
-      if (body.type === "bg.purchaseorder.apply") {
+      if (body.type === "bg.glo.purchaseorder.apply") {
         return {
           ok: true,
           status: 200,
@@ -861,7 +882,7 @@ describe("自动备货（apply 大数值钓上限）", () => {
       return {
         ok: true,
         status: 200,
-        json: async () => ({ result: {}, success: true, errorCode: 1000000, errorMsg: "" }),
+        json: async () => ({ result: { isSuccess }, success: true, errorCode: 1000000, errorMsg: "" }),
       } as unknown as Response
     })
     vi.stubGlobal("fetch", fn)
@@ -873,11 +894,11 @@ describe("自动备货（apply 大数值钓上限）", () => {
     })
     expect(r.ok).toBe(true)
     if (!r.ok) return
-    expect(r.result.rolledBack).toBe(true)
+    expect(r.result.rolledBack).toBe(isSuccess)
     expect(r.result.applied).toEqual([])
     const cancel = fn.mock.calls
       .map((c) => JSON.parse(String(c[1]?.body)) as Record<string, unknown>)
-      .find((b) => b.type === "bg.purchaseorder.cancel")
+      .find((b) => b.type === "bg.glo.purchaseorder.cancel")
     expect(cancel!.subPurchaseOrderSnList).toEqual(["WB2610229999"])
   })
 })
@@ -887,7 +908,7 @@ describe("自动备货（apply 大数值钓上限）", () => {
     let applyCalls = 0
     const fn = vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as { type: string }
-      if (body.type === "bg.purchaseorder.apply") {
+      if (body.type === "bg.glo.purchaseorder.apply") {
         applyCalls += 1
         return {
           ok: true,

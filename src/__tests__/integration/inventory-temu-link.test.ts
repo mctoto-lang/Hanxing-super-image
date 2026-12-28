@@ -581,6 +581,25 @@ describe("装箱发货 × 库存联动", () => {
     }
   })
 
+  it.each([
+    { expressBatchSn: "EB-PART", createExpressErrorRequestList: [{ errorMsg: "物流单创建异常" }] },
+    { expressBatchSn: " " },
+  ])("装箱外层成功但业务回执不全时保留防重且不扣库存 %o", async result => {
+    const sn = snOf(result.expressBatchSn.trim() ? "PARTIAL" : "INCOMPLETE")
+    await insertShipRow(sn, "B9001", 1)
+    const callsBefore = packingCalls
+    vi.stubGlobal("fetch", mockLinkFetch(async () => Response.json({ success: true, result, requestId: "CHECK-RECEIPT" })))
+    try {
+      const submit = () => sendPackingAction({ store: storeId, deliveryOrderSns: [sn], ...SEND_PAYLOAD })
+      expect(await submit()).toMatchObject({ ok: false, uncertain: true, error: expect.stringContaining("CHECK-RECEIPT") })
+      expect(await submit()).toMatchObject({ ok: false, code: "shipment_already_submitted" })
+      expect(packingCalls - callsBefore).toBe(1)
+      const movements = await db.select().from(inventoryMovements)
+        .where(and(eq(inventoryMovements.enterpriseId, entId), eq(inventoryMovements.refId, sn)))
+      expect(movements).toHaveLength(0)
+    } finally { vi.stubGlobal("fetch", fetchMock) }
+  })
+
   it("跨店镜像并发或结果未知时只提交一次；冲突批次未发送的单仍可提交", async () => {
     const sn = snOf("TWOPACKS")
     const otherSn = snOf("UNCLAIMED")

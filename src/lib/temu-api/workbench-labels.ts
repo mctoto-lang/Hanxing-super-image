@@ -38,7 +38,7 @@ export const BARGAIN_REASON_TYPES: Record<number, string> = {
   8: "品牌",
 }
 
-/** 备货单状态机（purchaseorderv2.get status；temu-go StatusList 注释，官方未公开中文枚举表） */
+/** 备货单状态机（glo.purchaseorder.get status；temu-go StatusList 注释，官方未公开中文枚举表） */
 export const PURCHASE_ORDER_STATUS: Record<number, string> = {
   0: "待接单",
   1: "已接单待发货",

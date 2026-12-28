@@ -600,7 +600,7 @@ describe("企业开放平台", () => {
       session.id = owner
     }
   })
-  it("两种客户端按明确今日标记跨页筛单，按北京时间和业务单号取质检及退供详情", async () => {
+  it("两种客户端按明确今日标记跨页筛单，按北京时间和业务单号取质检及退供详情", { timeout: 45_000 }, async () => {
     session.id = admin
     await updateModulesAction({ enterpriseId: own, modules: ["open_platform", "inventory", "temu", "temu_purchase", "temu_qc", "temu_return", "temu_ship"] })
     session.id = owner
@@ -636,9 +636,9 @@ describe("企业开放平台", () => {
       const expandedReturn = body.returnSupplierPackageNo === "PKG-TEST" ||
         [body.expressDeLiverySns, body.returnSupplierPackageNos].some(v => Array.isArray(v) && (v.includes("TRACK-TEST") || v.includes("PKG-TEST")))
       const replies: Record<string, unknown> = {
-        "bg.purchaseorderv2.get": Array.isArray(body.statusList) && body.statusList.includes(2) ? { subOrderForSupplierList: [purchaseRows[0]] }
-          : Array.isArray(body.statusList) && body.statusList.includes(4) ? { total: 51, subOrderForSupplierList: page === 1 ? [] : [purchaseRows[200]] }
-          : { total: 201, subOrderForSupplierList: purchaseRows.slice((page - 1) * 50, page * 50) },
+        "bg.glo.purchaseorder.get": Array.isArray(body.statusList) && body.statusList.includes(2) ? { subOrderForSupplierList: [purchaseRows[0]] }
+          : Array.isArray(body.statusList) && body.statusList.includes(4) ? { total: 51, subOrderForSupplierList: page === 6 ? [purchaseRows[200]] : [] }
+          : { total: 201, subOrderForSupplierList: purchaseRows.slice((page - 1) * 10, page * 10) },
         "bg.goods.qualityinspection.get": exceptionList ? { total: 21, skuList: [81,81,82,83,84,null].map((qcBillId, i) =>
           ({ qcBillId, productSkuId: String(801 + i), productSkcId: "111", purchaseNo: "EXCEPTIONS" })) } : { total: 1, skuList: [{ qcBillId: 8, productSkcId: "111", productSkuId: "222", spuId: "333", spec: "蓝色" }] },
         "bg.goods.qualityinspectiondetail.get": body.qcBillId === 81 ? { historyVOS: [qcDetail(2, 1000)] } :
@@ -729,7 +729,7 @@ describe("企业开放平台", () => {
       await updateModulesAction({ enterpriseId: own, modules: ["inventory", "open_platform"] })
       session.id = owner
     }
-  }, 30_000)
+  })
   it("TEMU 写入经过真实工具入口和队列，回执、库存与授权保持一致", async () => {
     session.id = admin
     await updateModulesAction({ enterpriseId: own, modules: ["inventory", "open_platform", "temu", "temu_products", "temu_ship", "temu_purchase", "temu_publish"] })
@@ -793,8 +793,8 @@ describe("企业开放平台", () => {
       }
       const requestedShipments = Array.isArray(body.deliveryOrderSnList) ? body.deliveryOrderSnList : []
       const responses: Record<string, unknown> = {
-        "bg.purchaseorder.apply": { purchaseOrderSn: purchaseSn },
-        "bg.shiporder.staging.add": { joinErrorList: [] },
+        "bg.glo.purchaseorder.apply": { purchaseOrderSn: purchaseSn },
+        "bg.glo.shiporder.staging.add": { joinErrorList: [] },
         "bg.mall.address.get": [{ id: 101, addressLabel: "测试发货地址", isDefault: true }],
         "bg.shiporder.receiveaddressv2.get": { subPurchaseReceiveAddressGroups: [{
           subWarehouseId: 601, subPurchaseOrderSnList: [purchaseSn],
@@ -855,7 +855,7 @@ describe("企业开放平台", () => {
       expect((await submit("temu_apply_stocking", stock)).status).toBe(202)
       expect((await submit("temu_apply_stocking", { ...stock, quantity: 99 })).status).toBe(409)
       await drain(2)
-      expect(writeCount("bg.purchaseorder.apply")).toBe(1)
+      expect(writeCount("bg.glo.purchaseorder.apply")).toBe(1)
       expect((await receipt(stock.operationId)).receipt).toMatchObject({ purchaseOrderSn: purchaseSn, upstreamRequestId: upstream })
       expect((await submit("temu_apply_stocking", stock)).status).toBe(200)
       const logs = await listOpenCalls({ operationId: stock.operationId, requestId: started.requestId })
@@ -928,7 +928,7 @@ describe("企业开放平台", () => {
       expect((await submit("temu_apply_stocking", disabledJob)).status).toBe(202)
       expect(await setOpenConnectionEnabled(writer.id, false)).toEqual({ ok: true })
       await drain()
-      expect(writeCount("bg.purchaseorder.apply")).toBe(1)
+      expect(writeCount("bg.glo.purchaseorder.apply")).toBe(1)
       expect(await setOpenConnectionEnabled(writer.id, true)).toEqual({ ok: true })
       expect(await receipt(disabledJob.operationId)).toMatchObject({ state: "rejected", error: { code: "store_permission_denied" } })
 
@@ -938,7 +938,7 @@ describe("企业开放平台", () => {
         kind: "temu-app", connectionId: writer.id, appId: app!.id, action: "temu_apply_stocking", granted: false,
       }])).ok).toBe(true)
       await drain()
-      expect(writeCount("bg.purchaseorder.apply")).toBe(1)
+      expect(writeCount("bg.glo.purchaseorder.apply")).toBe(1)
       expect((await read("operations/receipt?operationId=" + stock.operationId, writer.key)).status).toBe(403)
       const [denied] = await db.select().from(openOperations).where(eq(openOperations.operationId, pending.operationId))
       expect(denied).toMatchObject({ state: "rejected", payload: null, error: { code: "store_permission_denied" } })
@@ -951,7 +951,7 @@ describe("企业开放平台", () => {
       expect((await submit("temu_apply_stocking", deletedJob)).status).toBe(202)
       expect(await deleteOpenConnection(writer.id)).toEqual({ ok: true })
       await drain()
-      expect(writeCount("bg.purchaseorder.apply")).toBe(1)
+      expect(writeCount("bg.glo.purchaseorder.apply")).toBe(1)
       const removedLogs = await listOpenCalls({ connectionId: writer.id, operationId: deletedJob.operationId })
       expect(removedLogs.rows[0]).toMatchObject({ operationState: "rejected", operationError: { code: "store_permission_denied" } })
     } finally {

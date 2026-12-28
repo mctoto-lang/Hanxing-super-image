@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { redis } from "@/lib/redis"
-import type { TemuCallContext, TemuMutationEvent } from "@/lib/temu-api/client"
+import { fulfillmentErrorHint, type TemuCallContext, type TemuMutationEvent } from "@/lib/temu-api/client"
 
 type GuardedApi = "bg.shiporderv3.create" | "bg.logistics.boxmarkinfo.get"
 const keyFor = (enterprise: string, apiType: GuardedApi, sn: string) => `temu:ship:${enterprise}:${apiType}:${sn}`
@@ -42,7 +42,7 @@ export async function guardedShipWrite<T>(
     } } })
   } catch (err) {
     if (observed.state === "sending" || observed.state === "uncertain" || observed.state === "accepted") {
-      throw new Error("请求结果待核实，请先刷新核对平台状态，避免重复操作")
+      throw new Error(fulfillmentErrorHint(err) ?? "请求结果待核实，请先刷新核对平台状态，避免重复操作")
     }
     throw err
   } finally {

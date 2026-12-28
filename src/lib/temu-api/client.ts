@@ -7,8 +7,7 @@ import { DEMO_APP_KEY, demoApiEnvelope } from "./demo-api"
  * 网关路由依据《PA网关调用说明》迁移表：凡已迁移接口
  * 用新 type 走 PA 网关，未迁移接口走 CN 网关；同一 app_key/secret/token
  * 配套同区使用。仍走 CN 网关的接口（bg.mall.info.get、bg.goods.salesv2.get、
- * 全托核价 bg.price.review 系列、备货发货
- * bg.purchaseorder 与 bg.shiporder 系列、寄样质检退货等）无需登记，默认 CN。
+ * 全托核价 bg.price.review 系列、发货单查询、装箱与改物流等）无需登记，默认 CN。
  */
 
 export const TEMU_CN_GATEWAY =
@@ -98,6 +97,13 @@ const PA_API_TYPES = new Set<string>([
   // 全托调价（旧接口于 2026-11-30 停用，需自研权限及店铺重新授权）
   "bg.glo.full.adjust.price.page.query",
   "bg.glo.full.adjust.price.batch.review",
+  // 2026-12 PA 迁移。销售分仓 salesv2 和发货台查询 staging.get 仍在 CN。
+  "bg.glo.purchaseorder.get",
+  "bg.glo.purchaseorder.edit",
+  "bg.glo.purchaseorder.cancel",
+  "bg.glo.purchaseorder.apply",
+  "bg.glo.shiporder.staging.add",
+  "bg.glo.goods.sales.get",
   // 申报价（2025-09，仅自研应用）
   "bg.glo.goods.price.list.get",
   // 活动（2025-09，仅自研应用）
@@ -375,6 +381,8 @@ export interface TemuCallContext {
   qps?: number
   timeoutMs?: number
   signal?: AbortSignal
+  /** 上层已经在分批补查时，禁止叠加客户端重试。 */
+  disableRetries?: boolean
   /** 测试注入 */
   fetchImpl?: typeof fetch
   mutation?: {
@@ -498,6 +506,56 @@ const RETRYABLE_ERROR_CODES = new Set<number>([
   5000000,
 ])
 
+// 仅对履约查询吸收一次限频。打印箱唛虽然叫 get，首次请求就会锁定件数。
+const FULFILLMENT_READS = new Set([
+  "bg.glo.purchaseorder.get", "bg.glo.goods.sales.get", "bg.mall.address.get",
+  "bg.shiporderv2.get", "bg.shiporder.staging.get", "bg.shiporder.package.get",
+  "bg.shiporder.receiveaddressv2.get", "bg.shiporder.packing.match",
+  "bg.predict.volume.get", "bg.shiporderv3.logisticsmatch.get",
+])
+const FULFILLMENT_WRITES = new Set([
+  "bg.glo.purchaseorder.apply", "bg.glo.purchaseorder.cancel", "bg.glo.purchaseorder.edit",
+  "bg.glo.shiporder.staging.add", "bg.shiporderv3.create", "bg.shiporder.cancel",
+  "bg.shiporder.package.edit", "bg.logistics.boxmarkinfo.get", "bg.shiporder.packing.send",
+  "bg.shiporder.logistics.change", "bg.mall.address.add",
+])
+
+// 先验证业务回执，再通知库存和队列。部分成功或没有批次号时，不能据此扣库存或重发。
+function shipmentReceiptError(type: string, result: unknown) {
+  if (type !== "bg.shiporder.packing.send" && type !== "bg.shiporder.logistics.change") return null
+  const receipt = result as { expressBatchSn?: unknown; createExpressErrorRequestList?: unknown } | null
+  const errors = receipt?.createExpressErrorRequestList
+  if (errors != null && (!Array.isArray(errors) || errors.length)) return "物流创建存在异常"
+  const batch = receipt?.expressBatchSn
+  return typeof batch === "string" && batch.trim() && batch.length <= 64 ? null : "缺少有效发货批次号"
+}
+
+export function isBoxMarkPending(err: unknown): boolean {
+  if (!(err instanceof TemuApiError) || !["bg.shiporder.packing.match", "bg.shiporder.packing.send"].includes(err.apiType)) return false
+  return /(?:未打印|先打印|请打印|尚未生成).{0,10}(?:打包标签|箱唛)|(?:打包标签|箱唛).{0,10}(?:未打印|未生成)/.test(err.errorMsg ?? "")
+}
+
+/** 保留实际回执，区分打包标签、商品条码与网关错误。不能凭一个码推断商品或参数有误。 */
+export function fulfillmentErrorHint(err: unknown): string | null {
+  if (!(err instanceof TemuApiError)) return null
+  const { apiType, errorCode, errorMsg, requestId } = err
+  const writing = FULFILLMENT_WRITES.has(apiType)
+  const detail = err.message.slice(0, 200)
+  if (isBoxMarkPending(err)) {
+    return `TEMU 尚未确认打包标签（箱唛）。已申请请稍后重新核对，未申请请先生成打包标签。原回执：${detail}`
+  }
+  if (apiType.startsWith("bg.shiporder.packing.") &&
+    /(?:未打印|先打印|请打印).{0,10}(?:条码|条形码)|(?:条码|条形码).{0,10}未打印/.test(errorMsg ?? "")) {
+    return `TEMU 要求打印商品条码。请在待装箱发货中核对对应 SKU，使用「打印商品条码」后重新核对。原回执：${detail}`
+  }
+  if (errorCode !== 4000 && errorCode !== 4000000 && errorCode !== 4000004 &&
+    !(writing && err instanceof TemuNetworkError)) return null
+  const reason = errorCode === 4000004 ? "TEMU 请求过于频繁" :
+    errorCode === 4000000 ? "TEMU 网关返回系统异常" : "TEMU 未返回可确认的结果"
+  const next = writing ? "操作结果待核实，请先核对平台记录，避免重复提交" : "请稍后重新查询"
+  return `${reason}，${next}。${detail}${requestId ? `（请求号 ${String(requestId).slice(0, 80)}）` : ""}`
+}
+
 /**
  * 调用 TEMU 开放平台接口（自动网关路由、签名、频控、瞬时错误/时间戳漂移重试）
  *
@@ -520,8 +578,6 @@ export async function callTemuApi<T = unknown>(
     return reply
   }
 
-  await takeRateToken(ctx.rateKey ?? ctx.accessToken, ctx.qps ?? 3)
-
   async function recordFailure(err: unknown) {
     await monitor?.onEvent({
       state: isDefiniteTemuRejection(err) ? "rejected" : "uncertain",
@@ -530,10 +586,11 @@ export async function callTemuApi<T = unknown>(
   }
 
   let attempt = 0
-  // 装箱写入可能已生效。丢失响应后重发会让第二次的拒绝掩盖首次受理。
-  const packing = type === "bg.shiporder.packing.send"
+  // 写入可能已生效。丢失响应后重发会让第二次的拒绝掩盖首次受理。
+  const canRetry = !ctx.disableRetries && !monitor && !FULFILLMENT_WRITES.has(type)
   for (;;) {
     attempt += 1
+    await takeRateToken(ctx.rateKey ?? ctx.accessToken, ctx.qps ?? 3)
     const body = buildBody(type, params, ctx)
     const gateway = gatewayForType(type)
     await monitor?.onEvent({ state: "sending" })
@@ -543,7 +600,7 @@ export async function callTemuApi<T = unknown>(
     } catch (err) {
       // 网络层失败（连接重置/DNS 抖动/超时中止）与瞬时错误码同等对待：
       // 首次延迟 1.5s 重试一次吸收瞬时网络抖动；持续断网快速失败不受影响
-      if (!monitor && !packing && err instanceof TemuNetworkError && attempt === 1) {
+      if (canRetry && err instanceof TemuNetworkError && attempt === 1) {
         await new Promise((r) => setTimeout(r, 1500))
         continue
       }
@@ -552,7 +609,20 @@ export async function callTemuApi<T = unknown>(
     }
     // 双层 envelope 解包（仅广告接口，见 unwrapNestedEnvelope 注释）后再校验/重试/抛错
     envelope = unwrapNestedEnvelope(envelope, type)
+    // 某些网关返回字符串数字，不能因此绕过错误分类和写入保护。
+    if (typeof envelope.errorCode === "string" && /^\d+$/.test(envelope.errorCode)) {
+      envelope = { ...envelope, errorCode: Number(envelope.errorCode) }
+    }
     if (envelope.success) {
+      const issue = shipmentReceiptError(type, envelope.result)
+      if (issue) {
+        const ref = envelope.requestId ? `（请求号 ${String(envelope.requestId).slice(0, 80)}）` : ""
+        const error = new TemuApiError(`TEMU ${issue}${ref}，请先核对平台记录，避免重复提交`, {
+          apiType: type, gateway, requestId: envelope.requestId,
+        })
+        await recordFailure(error)
+        throw error
+      }
       await monitor?.onEvent({ state: "accepted", requestId: envelope.requestId, result: envelope.result })
       return envelope
     }
@@ -562,8 +632,9 @@ export async function callTemuApi<T = unknown>(
       envelope.errorCode === 7000010 || envelope.errorCode === 7000011
     const transient =
       envelope.errorCode !== undefined && RETRYABLE_ERROR_CODES.has(envelope.errorCode)
-    if (!monitor && attempt === 1 && (drift || (transient && !packing))) {
-      if (transient && !drift) await new Promise((r) => setTimeout(r, 1500))
+    const limited = envelope.errorCode === 4000004 && FULFILLMENT_READS.has(type)
+    if (canRetry && attempt === 1 && (drift || transient || limited)) {
+      if (!drift) await new Promise((r) => setTimeout(r, limited ? 3000 : 1500))
       continue
     }
     const error = toApiError(envelope, type, gateway)
@@ -573,7 +644,9 @@ export async function callTemuApi<T = unknown>(
 }
 
 export function isDefiniteTemuRejection(err: unknown): boolean {
-  return err instanceof TemuApiError && err.errorCode !== undefined && !RETRYABLE_ERROR_CODES.has(err.errorCode)
+  // 单独的 4000 无法确定业务结果，不能据此释放装箱防重记录。
+  return err instanceof TemuApiError && err.errorCode !== undefined && err.errorCode !== 4000 &&
+    !RETRYABLE_ERROR_CODES.has(err.errorCode)
 }
 
 /**

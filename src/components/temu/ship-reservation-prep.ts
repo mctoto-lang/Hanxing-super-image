@@ -10,6 +10,7 @@ import {
 import { chunk, projectStock } from "./ship-auto-ship-plan"
 import type { InvRef } from "./ship-auto-ship-shared"
 import { requestShipBoxMarkQuiet } from "./ship-packing"
+export { reservationEstimate } from "./ship-packing-estimate"
 
 function byStore<T extends ShipTarget>(orders: T[]) {
   const groups = new Map<string, T[]>()
@@ -22,6 +23,51 @@ function byStore<T extends ShipTarget>(orders: T[]) {
 }
 
 const numbers = (rows: ShipTarget[]) => rows.map(r => r.deliveryOrderSn)
+
+// 箱唛请求返回 dataKey 和包裹号生成都可能早于官方打印标记。只回查仍在等待的单据。
+async function confirmLabels(
+  store: string, orders: ReservationRow[], check: () => void, progress: (message: string) => void,
+  reasons: Map<string, string>,
+) {
+  const confirmed = new Map<string, ReservationRow>()
+  let pending: ReservationRow[] = []
+  for (const row of orders) {
+    if (row.isPrintBoxMark === true || (row.isDemo && !reasons.has(row.deliveryOrderSn))) {
+      confirmed.set(row.deliveryOrderSn, row)
+    } else pending.push(row)
+  }
+  for (const wait of [0, 600, 1400]) {
+    if (!pending.length) break
+    if (wait) await new Promise(resolve => setTimeout(resolve, wait))
+    const next: ReservationRow[] = []
+    for (const part of chunk(pending, 20)) {
+      check()
+      progress(`核实 TEMU 打包标签 · 等待 ${pending.length} 单`)
+      const response = await getReservationRowsAction({ store, deliveryOrderSns: numbers(part) }).catch(() => null)
+      check()
+      for (const row of part) {
+        const sn = row.deliveryOrderSn
+        if (!response?.ok) {
+          reasons.set(sn, response?.error ?? "查询打包标签状态失败，请重新核对")
+          continue
+        }
+        const fresh = response.rows.find(r => r.storeId === store && r.deliveryOrderSn === sn)
+        if (!fresh) {
+          reasons.set(sn, response.issues.find(i => i.deliveryOrderSn === sn)?.reason ?? "发货单已变化，请重新核对")
+        } else if (fresh.deliverSkcNum !== row.deliverSkcNum || fresh.skcExtCode !== row.skcExtCode ||
+          fresh.productSkcId !== row.productSkcId || fresh.subWarehouseId !== row.subWarehouseId ||
+          (fresh.deliveryAddressId != null && fresh.deliveryAddressId !== row.deliveryAddressId)) {
+          reasons.set(sn, "商品、数量或仓库已变化，请重新核对库存和发货信息")
+        } else if (fresh.isPrintBoxMark === true) {
+          reasons.delete(sn)
+          confirmed.set(sn, { ...fresh, deliveryAddressId: fresh.deliveryAddressId ?? row.deliveryAddressId })
+        } else if (!reasons.has(sn)) next.push(row)
+      }
+    }
+    pending = next
+  }
+  return confirmed
+}
 
 export async function prepareReservation(
   targets: ShipTarget[],
@@ -100,17 +146,29 @@ export async function prepareReservation(
         else reasons.set(sn, r.error)
       }
     }
-    // 无论标签回执是否及时到达都按操作店读取真实包裹。查空时只重查包裹，不重发申请。
-    for (const part of chunk(orders, 4)) {
+    const confirmed = await confirmLabels(store, orders, check, progress, reasons)
+    const printed: ReservationRow[] = []
+    for (const row of orders) {
+      const sn = row.deliveryOrderSn
+      const fresh = confirmed.get(sn)
+      if (fresh) {
+        locked.add(sn)
+        printed.push(fresh)
+      } else skip({ ...row, confirmed: true }, reasons.get(sn) ??
+        "TEMU 尚未确认打包标签（箱唛），请稍后点「重新核对」，无需重复申请")
+    }
+    // 只对已确认标签的单据查包裹。查空才轮询，接口已报错的单不重复施压。
+    for (const part of chunk(printed, 4)) {
+      const failed = new Set<string>()
       for (let retry = 0; retry < 3; retry++) {
-        const sns = numbers(part).filter(sn => !pkgInfo[sn])
+        const sns = numbers(part).filter(sn => !pkgInfo[sn] && !failed.has(sn))
         if (!sns.length) break
         if (retry) await new Promise(resolve => setTimeout(resolve, 450 * retry))
         check()
         progress(`核对包裹号 · ${ready.length} / ${eligible.length} 单`)
         const found = await readReservationPackagesAction({ store, sns }).catch(() => [])
         for (const { sn, result } of found) {
-          if (!result.ok) { reasons.set(sn, result.error); continue }
+          if (!result.ok) { failed.add(sn); reasons.set(sn, result.error); continue }
           const packages = [...new Map(result.rows.filter(p => p.packageSn?.trim()).map(p => [p.packageSn, p])).values()]
           const expected = part.find(r => r.deliveryOrderSn === sn)?.deliverPackageNum
           if (!packages.length) continue
@@ -118,7 +176,6 @@ export async function prepareReservation(
             reasons.set(sn, `发货单应有 ${expected} 包，当前查到 ${packages.length} 包，请核实后重试`)
             continue
           }
-          locked.add(sn)
           pkgInfo[sn] = packages
         }
       }
@@ -127,7 +184,7 @@ export async function prepareReservation(
         const packages = pkgInfo[sn]
         if (!packages) skip({ ...row, confirmed: true }, reasons.get(sn) ??
           (row.labelRequested ? "已申请打包标签，包裹号待回传，请稍后重查" : "包裹号尚未完整回传，请稍后重查"))
-        else ready.push({ ...row, isPrintBoxMark: true, packageSns: packages.map(p => p.packageSn),
+        else ready.push({ ...row, packageSns: packages.map(p => p.packageSn),
           deliverPackageNum: packages.length })
       }
     }

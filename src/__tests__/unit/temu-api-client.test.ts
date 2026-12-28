@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   callTemuApi,
   forEachTemuPage,
+  fulfillmentErrorHint,
+  isBoxMarkPending,
+  isDefiniteTemuRejection,
   gatewayForType,
   gatewayUrl,
   isTemuNetworkError,
@@ -57,6 +60,17 @@ function errEnvelope(errorCode: number, errorMsg: string) {
 }
 
 describe("gatewayForType", () => {
+  it("十二月仅切换已迁移的备货、加入发货台和销售接口", () => {
+    for (const type of [
+      "bg.glo.purchaseorder.get", "bg.glo.purchaseorder.apply", "bg.glo.purchaseorder.edit",
+      "bg.glo.purchaseorder.cancel", "bg.glo.shiporder.staging.add", "bg.glo.goods.sales.get",
+    ]) expect(gatewayForType(type)).toBe("PA")
+    for (const type of [
+      "bg.goods.salesv2.get", "bg.shiporder.staging.get", "bg.shiporderv2.get",
+      "bg.shiporder.packing.match", "bg.shiporder.packing.send", "bg.shiporder.logistics.change",
+    ]) expect(gatewayForType(type)).toBe("CN")
+  })
+
   it("已迁移接口走 PA 网关", () => {
     expect(gatewayForType("bg.glo.goods.list.get")).toBe("PA")
     expect(gatewayForType("bg.glo.product.search")).toBe("PA")
@@ -73,6 +87,78 @@ describe("gatewayForType", () => {
 })
 
 describe("callTemuApi", () => {
+  it("履约查询遇限频先退避，再按同一店的频控重新请求一次", async () => {
+    vi.useFakeTimers()
+    try {
+      const fetchImpl = vi.fn().mockResolvedValueOnce(Response.json({ success: false, errorCode: "4000004" }))
+        .mockResolvedValueOnce(okEnvelope({ skuSumWeight: 5000 }))
+      const request = callTemuApi("bg.shiporder.packing.match", {}, { ...CTX, fetchImpl, rateKey: "limited-read" })
+      await vi.advanceTimersByTimeAsync(2999)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect((await request).result).toEqual({ skuSumWeight: 5000 })
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+      expect(gate.calls.filter(item => item.key.endsWith(":limited-read"))).toHaveLength(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(["bg.shiporder.logistics.change", "bg.shiporder.packing.send", "bg.logistics.boxmarkinfo.get",
+    "bg.glo.shiporder.staging.add", "bg.glo.purchaseorder.apply", "bg.glo.purchaseorder.cancel"])(
+    "%s 遇系统异常、限频或网络中断时不自动重发", async type => {
+      const fetchImpl = vi.fn().mockResolvedValueOnce(errEnvelope(4000000, "SYSTEM_EXCEPTION"))
+        .mockResolvedValueOnce(errEnvelope(4000004, "requests too frequently"))
+        .mockRejectedValueOnce(new Error("timeout"))
+      const send = () => callTemuApi(type, {}, { ...CTX, fetchImpl, rateKey: type })
+      await expect(send()).rejects.toMatchObject({ errorCode: 4000000 })
+      await expect(send()).rejects.toMatchObject({ errorCode: 4000004 })
+      await expect(send()).rejects.toSatisfy(isTemuNetworkError)
+      expect(fetchImpl).toHaveBeenCalledTimes(3)
+    },
+  )
+
+  it.each(["bg.shiporder.packing.send", "bg.shiporder.logistics.change"])(
+    "%s 物流异常回执只能通知队列待核实，禁止提前发送成功事件", async apiType => {
+      const events: string[] = []
+      const fetchImpl = vi.fn().mockResolvedValue(okEnvelope({
+        expressBatchSn: "BATCH", createExpressErrorRequestList: [{ errorMsg: "物流异常" }],
+      }))
+      await expect(callTemuApi(apiType, {}, { ...CTX, fetchImpl, rateKey: apiType,
+        mutation: { apiType, onEvent: async e => { events.push(e.state) } },
+      })).rejects.toThrow("物流创建存在异常")
+      expect(events).toEqual(["sending", "uncertain"])
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it("只有 4000 时不推断限频或释放防重，保留请求号与真实回执", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(errEnvelope(4000, "未知业务回执"))
+    const events: string[] = []
+    const apiType = "bg.shiporder.packing.send"
+    const failure = await callTemuApi(apiType, {}, {
+      ...CTX, fetchImpl, rateKey: "unconfirmed", mutation: { apiType, onEvent: async e => { events.push(e.state) } },
+    }).catch(e => e)
+    expect(isDefiniteTemuRejection(failure)).toBe(false)
+    expect(events).toEqual(["sending", "uncertain"])
+    expect(fulfillmentErrorHint(failure)).toMatch(/待核实.*4000.*未知业务回执.*req-1/)
+    expect(fulfillmentErrorHint(failure)).not.toContain("频繁")
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it("按装箱原文区分未打包标签、未打印商品条码和其他 2000000", () => {
+    const error = (errorMsg: string) => new TemuApiError(errorMsg, {
+      errorMsg, errorCode: 2000000, apiType: "bg.shiporder.packing.match", gateway: "CN",
+    })
+    const box = error("存在未打印打包标签的发货单，请打印后重试")
+    expect(isBoxMarkPending(box)).toBe(true)
+    expect(fulfillmentErrorHint(box)).toContain("箱唛")
+    const sku = error("请先打印条码")
+    expect(isBoxMarkPending(sku)).toBe(false)
+    expect(fulfillmentErrorHint(sku)).toContain("打印商品条码")
+    expect(fulfillmentErrorHint(error("请填写发货总体积后重试"))).toBeNull()
+  })
+
   it("组装公共参数并附带与签名函数一致的 sign", async () => {
     const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>

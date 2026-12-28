@@ -4,6 +4,7 @@ import { z } from "zod"
 import { db } from "@/db/client"
 import { temuLogisticsConfig, temuStores } from "@/db/schema/temu"
 import { redis } from "@/lib/redis"
+import { DEFAULT_VOLUME_M3, logisticsBatchKg } from "@/lib/temu/shipping-estimates"
 import {
   logisticsBatch, logisticsChoice, logisticsPreviewInput, logisticsSlot, previewLogistics,
   type ChangeInput, type PreviewInput, type PreviewResult,
@@ -94,18 +95,13 @@ async function quote(store: LogisticsStore, input: PreviewInput) {
     if (Number.isFinite(v) && v > 0) volume += v
     else missingVolume = true
   }
-  // shiporderv2 can repeat the total batch weight on every line. Never sum it per order.
-  if (missingWeight && first.predictTotalPackageWeight && first.predictTotalPackageWeight > 0 &&
-    orders.every(o => o.predictTotalPackageWeight === first.predictTotalPackageWeight)) {
-    grams = first.predictTotalPackageWeight
-    missingWeight = false
-  }
-  const weightKg = missingWeight ? 1 : Math.max(1, Math.ceil(grams / 1000))
-  const volumeM3 = missingVolume ? 0.01 : Number(volume.toFixed(8))
+  const estimate = logisticsBatchKg(missingWeight ? null : grams, orders)
+  const weightKg = estimate ?? 1
+  const volumeM3 = missingVolume ? Number(DEFAULT_VOLUME_M3) : Number(volume.toFixed(8))
   const current = { expressCompanyId: first.expressCompanyId, expressCompanyName: first.expressCompany,
     pickupAt: first.expectPickUpGoodsTime ? bjTime(first.expectPickUpGoodsTime) : null }
   const batch = logisticsBatch.parse({ expressBatchSn: first.expressBatchSn, deliveryOrderSns: sns, packageCount,
-    current, weightKg, volumeM3, defaultWeight: missingWeight, defaultVolume: missingVolume })
+    current, weightKg, volumeM3, defaultWeight: estimate == null, defaultVolume: missingVolume })
   base.batch = batch
   const target = input.pickupAt ? Date.parse(input.pickupAt) : first.expectPickUpGoodsTime ?? 0
   let choices: ReturnType<typeof optionsFor> | undefined
@@ -192,6 +188,7 @@ export async function executeLogisticsChange(store: LogisticsStore, owner: Owner
   if (!fresh.revision || saved.revision !== fresh.revision || saved.expiresAt <= Date.now() || Date.parse(selected.pickupAt) <= Date.now()) changed()
   const response = await changeShipLogisticsAction({
     store: store.id, expressBatchSn: batch.expressBatchSn, deliveryAddressId: fresh.deliveryAddressId,
+    predictPackageVolume: String(batch.volumeM3),
     payload: { deliverMethod: 2, pickupMethod: 0, expressCompanyId: selected.expressCompanyId,
       expressCompanyName: selected.expressCompanyName, expectPickUpGoodsTime: Date.parse(selected.pickupAt),
       predictTotalPackageWeight: batch.weightKg * 1000, predictId: fresh.predictId ?? undefined,

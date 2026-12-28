@@ -58,7 +58,7 @@ import { ConfirmDialog } from "@/components/shared/confirm-dialog"
 import { formatDateTime as fmtTs } from "@/lib/datetime"
 
 /**
- * 备货工作台（官方 bg.purchaseorderv2.get / purchaseorder.cancel 实时拉取）：
+ * 备货工作台（官方 bg.glo.purchaseorder.get / bg.glo.purchaseorder.cancel 实时拉取）：
  * - 列表：状态预设筛选（默认待办=待接单+已接单待发货）、货号、SKU 建议量/下单量、时效与标记
  * - 取消（仅早期状态，二次确认）；「自动操作」双弹窗（VMI 申报探测 / 一键创建发货单，均库存联动）
  * 写操作限企业管理员（action 内强制），取消走二次确认。
@@ -78,7 +78,7 @@ const STOCKING_TYPE_OPTIONS = [
   { value: "1", label: "海外备货" },
 ]
 
-/** 共享搜索条可搜索项（官方 purchaseorderv2.get 无关键词入参，客户端过滤已加载行） */
+/** 共享搜索条可搜索项（官方 glo.purchaseorder.get 无关键词入参，客户端过滤已加载行） */
 const PURCHASE_SEARCH_FIELDS: SearchBarField[] = [
   { value: "all", label: "全部", placeholder: "子单号 / 货号 / 商品名" },
   { value: "sn", label: "子单号", placeholder: "输入备货单子单号" },

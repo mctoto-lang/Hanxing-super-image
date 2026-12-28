@@ -18,7 +18,7 @@ interface ProbeDef {
 const PROBES: ProbeDef[] = [
   { name: "店铺信息", type: "bg.mall.info.get", params: {}, listKey: "" },
   { name: "销售/商品(同步主源)", type: "bg.goods.salesv2.get", params: { pageNo: 1, pageSize: 50 }, listKey: "subOrderList" },
-  { name: "备货单", type: "bg.purchaseorderv2.get", params: { pageNo: 1, pageSize: 50, statusList: [0, 1] }, listKey: "subOrderForSupplierList" },
+  { name: "备货单", type: "bg.glo.purchaseorder.get", params: { pageNo: 1, pageSize: 10, statusList: [0, 1] }, listKey: "subOrderForSupplierList" },
   { name: "核价", type: "bg.price.review.page.query", params: { pageNo: 1, pageSize: 20 }, listKey: "reviewSamplePriceList" },
   { name: "发货单", type: "bg.shiporderv2.get", params: { pageNo: 1, pageSize: 20 }, listKey: "shipOrderList" },
   { name: "质检", type: "bg.goods.qualityinspection.get", params: { pageNo: 1, pageSize: 20 }, listKey: "qualityInspectionList" },

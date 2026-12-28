@@ -438,6 +438,14 @@ export function AutoApplyDialog({
             error: err instanceof Error ? err.message : String(err),
           }
         }
+        if (next[rowKey(row)]?.error) {
+          // 重查失败时不能沿用上次的勾选状态申报。
+          setSelected(prev => {
+            const selection = new Set(prev)
+            selection.delete(rowKey(row))
+            return selection
+          })
+        }
         setLimits({ ...next })
         done++
         setProgress({ done, total: probeTargets.length })

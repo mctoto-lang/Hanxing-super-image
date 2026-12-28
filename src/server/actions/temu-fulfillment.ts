@@ -9,6 +9,8 @@ import { requireTemuContext, requireTemuStore, requireTemuWriteStore } from "@/s
 import { bjDayRangeToInclusiveMs, toBjDay } from "@/lib/temu-bj-day"
 import {
   callTemuApi,
+  fulfillmentErrorHint,
+  isDefiniteTemuRejection,
   isTemuPermissionError,
   isTemuTokenExpired,
   TemuApiError,
@@ -33,7 +35,7 @@ import {
  * 与核价调价工作台同模式：实时拉取不落库（备货单时效强、状态随发货推进，
  * 落库反而陈旧），读走 temu-cache 30s 短缓存；写操作校验备货页 tab 模块
  * 权限（页面可见即可用按钮，2026-10-22 口径）。
- * 接口口径 docs §8.13：purchaseorderv2.get 分页 + statusList 过滤、
+ * 接口口径 docs §8.13：glo.purchaseorder.get 分页 + statusList 过滤、
  * cancel 结构来自 temu-go SDK 并经实测推进验证（单条 apply/edit 与条码
  * labelv2 入口 2026-10-22 随备货单 UI 收敛移除，批量申报仍走 apply）。
  */
@@ -41,7 +43,7 @@ import {
 /* ─── 状态预设（statusList 组合；状态字典 PURCHASE_ORDER_STATUS 在 workbench-labels） ─── */
 
 /** 状态预设 → statusList（官方口径只有 statusList 有效，purchaseOrderStatus/status 被忽略）。
- *  closed 不含 10：官方入参枚举止于 9-已超时（doc-bg.purchaseorderv2.get.json），
+ *  closed 不含 10：官方入参枚举止于 9-已超时，
  *  10-已取消为 temu-go 口径、未经官方文档确认，混入或致整组校验失败 */
 const STATUS_PRESET: Record<string, number[] | undefined> = {
   todo: [0, 1],
@@ -64,9 +66,12 @@ async function toWorkbenchError(storeId: string, err: unknown): Promise<string> 
     return "access_token 已过期，请在店铺管理重新录入"
   }
   if (isTemuPermissionError(err)) {
+    if (err.apiType.startsWith("bg.glo.purchaseorder.")) {
+      return `店铺未授权 PA 备货接口 ${err.apiType}（${err.errorCode}），请在 TEMU 卖家中心重新授权并更新本站店铺令牌`
+    }
     return "店铺 token 未授权该接口组（卖家中心授权勾选或自研专属接口未开通）"
   }
-  return message.slice(0, 300) || "官方接口调用失败"
+  return fulfillmentErrorHint(err) ?? (message.slice(0, 300) || "官方接口调用失败")
 }
 
 function num(v: unknown): number | null {
@@ -151,7 +156,7 @@ export interface TemuPurchaseOrderRow {
   deliverTotal: number
 }
 
-/** 备货单列表（bg.purchaseorderv2.get，实时 + 30s 缓存；默认待办=待接单+已接单待发货） */
+/** 备货单列表（bg.glo.purchaseorder.get，实时 + 30s 缓存；默认待办=待接单+已接单待发货） */
 export async function getTemuPurchaseOrdersAction(input: {
   store?: string
   status?: string
@@ -226,22 +231,25 @@ async function loadPurchaseOrders(
   const built = await getTemuCallContext(store)
   if ("error" in built) return { ok: false, error: built.error }
   const statusList = STATUS_PRESET[status]
-  const params: Record<string, unknown> = { pageNo: 1, pageSize: 50 }
+  // PA 只列出 pageSize=10。网站和开放查询仍以每批 200 单为边界。
+  const pageSize = 10
+  const pagesPerBatch = 200 / pageSize
+  const params: Record<string, unknown> = { pageSize }
   if (statusList) params.statusList = statusList
   const rows: TemuPurchaseOrderRow[] = []
   let sourceTotal: number | null = null
-  const firstPage = (batchPage - 1) * 4 + 1
+  const firstPage = (batchPage - 1) * pagesPerBatch + 1
   let hasMore = false
   const observedAt = new Date().toISOString()
   try {
-    for (let pageNo = firstPage; pageNo < firstPage + 4; pageNo += 1) {
+    for (let pageNo = firstPage; pageNo < firstPage + pagesPerBatch; pageNo += 1) {
       const envelope = await callTemuApi<{
         total?: number
         subOrderForSupplierList?: unknown
-      }>("bg.purchaseorderv2.get", { ...params, pageNo }, built)
+      }>("bg.glo.purchaseorder.get", { ...params, pageNo }, built)
       sourceTotal = num(envelope.result?.total) ?? sourceTotal
       const pageRows = asList(envelope.result?.subOrderForSupplierList)
-      hasMore = sourceTotal === null ? pageRows.length === 50 : pageNo * 50 < sourceTotal
+      hasMore = sourceTotal === null ? pageRows.length === pageSize : pageNo * pageSize < sourceTotal
       for (const it of pageRows) {
         const sn = str(it.subPurchaseOrderSn, 64)
         if (!sn) continue
@@ -278,7 +286,7 @@ async function loadPurchaseOrders(
           todayCanDeliver: typeof it.todayCanDeliver === "boolean" ? it.todayCanDeliver : null,
           supportIncreaseNum: it.supportIncreaseNum === true,
           isCanJoinDeliverPlatform: it.isCanJoinDeliverPlatform === true,
-          lackTag: asList(it.lackOrSoldoutTagList).some((t) => t.isLack === true),
+          lackTag: asList(it.lackOrSoldOutTagList ?? it.lackOrSoldoutTagList).some((t) => t.isLack === true),
           purchaseTime: num(it.purchaseTime),
           expectLatestDeliverTime: num(
             deliverInfo.expectLatestDeliverTimeOrDefault ?? it.expectLatestDeliverTimeOrDefault,
@@ -299,12 +307,37 @@ async function loadPurchaseOrders(
     return { ok: false, error: await toWorkbenchError(store.id, err) }
   }
   rows.sort((a, b) => (b.purchaseTime ?? 0) - (a.purchaseTime ?? 0))
-  return { ok: true, rows, total: sourceTotal ?? 0, sourceTotal, hasMore, observedAt }
+  return { ok: true, rows, total: sourceTotal ?? rows.length, sourceTotal, hasMore, observedAt }
 }
 
 /* ─── 写操作（需备货页 tab 权限） ─── */
 
-/** 批量取消备货单（bg.purchaseorder.cancel；仅待接单等早期状态，官方按单返回成败） */
+type CancellationReceipt = { successInfoList?: unknown; errorInfoList?: unknown; isSuccess?: boolean }
+
+/** 整批成功可只给 isSuccess。返回逐单明细时，不能把未提及的单当成取消成功。 */
+function cancellationFailures(result: CancellationReceipt | null | undefined, sns: string[]) {
+  if (!result) return null
+  const errors = asList(result.errorInfoList)
+  if (result.errorInfoList != null && (!Array.isArray(result.errorInfoList) || errors.length !== result.errorInfoList.length)) return null
+  const failed = errors.map(e => ({
+    sn: idStr(e.id ?? e.subPurchaseOrderSn, 64) ?? "",
+    reason: str(e.errorMsg ?? e.reason ?? e.failReason, 200) ?? "官方未返回原因",
+  }))
+  const failedIds = new Set(failed.map(f => f.sn))
+  if (failedIds.size !== failed.length || failed.some(f => !sns.includes(f.sn))) return null
+  if (result.isSuccess === false && !failed.length) return null
+  if (result.successInfoList != null) {
+    if (!Array.isArray(result.successInfoList)) return null
+    const succeeded = new Set(result.successInfoList.map(item =>
+      idStr(isRecord(item) ? item.id ?? item.subPurchaseOrderSn : item, 64)))
+    for (const sn of sns) {
+      if (failedIds.has(sn) === succeeded.has(sn)) return null
+    }
+  } else if (result.isSuccess !== true && sns.some(sn => !failedIds.has(sn))) return null
+  return failed
+}
+
+/** 批量取消备货单（bg.glo.purchaseorder.cancel；仅待接单等早期状态，官方按单返回成败） */
 export async function cancelTemuPurchaseOrdersAction(
   input: unknown,
 ): Promise<{ ok: true; failed: Array<{ sn: string; reason: string }> } | { ok: false; error: string }> {
@@ -313,25 +346,16 @@ export async function cancelTemuPurchaseOrdersAction(
   if (!guard.ok) return { ok: false, error: guard.error }
   const built = await getTemuCallContext(guard.store)
   if ("error" in built) return { ok: false, error: built.error }
-  let envelope: {
-    result?: { successInfoList?: unknown; errorInfoList?: unknown; isSuccess?: boolean }
-  }
+  let envelope: { result?: CancellationReceipt }
   try {
-    envelope = await callTemuApi("bg.purchaseorder.cancel", { subPurchaseOrderSnList: q.subPurchaseOrderSns }, built)
+    envelope = await callTemuApi("bg.glo.purchaseorder.cancel", { subPurchaseOrderSnList: q.subPurchaseOrderSns }, built)
   } catch (err) {
     return { ok: false, error: await toWorkbenchError(guard.store.id, err) }
   }
-  // 官方按单返回成败（isSuccess=false 时 errorInfoList 列失败单原因）
-  const failed = asList(envelope.result?.errorInfoList).map((e) => ({
-    sn: str(e.subPurchaseOrderSn, 64) ?? "",
-    reason: str(e.errorMsg ?? e.reason ?? e.failReason, 200) ?? "官方未返回原因",
-  }))
-  if (failed.length > 0 && failed.every((f) => !f.sn)) {
-    return { ok: false, error: "官方拒绝了取消请求（单据状态或权限不满足）" }
-  }
-  // 取消落定后失效面板缓存：30s 内备货单待办不再把已取消单当待办
-  // （与工作台写路径「直连后失效」口径一致）
+  // 可能只取消了部分单据。回执不完整时也应让面板重新读取。
   invalidateTemuCache(guard.store.enterpriseId)
+  const failed = cancellationFailures(envelope.result, q.subPurchaseOrderSns)
+  if (!failed) return { ok: false, error: "取消回执不完整，请刷新备货单并核对平台状态，避免重复取消" }
   return { ok: true, failed }
 }
 
@@ -485,7 +509,7 @@ export interface TemuStockApplyBatchResult {
 }
 
 /**
- * 批量申报备货（逐项串行调 bg.purchaseorder.apply，3qps 令牌桶控频）。
+ * 批量申报备货（逐项串行调 bg.glo.purchaseorder.apply，3qps 令牌桶控频）。
  * 数量/商品限制以官方错误原样透传（apply 上限官方未文档化——定制品 3002、
  * 非本店商品 2000000 已实测；量上限首次真实申报确认）。
  */
@@ -502,7 +526,7 @@ export async function batchApplyTemuStockingAction(
   for (const item of q.items) {
     try {
       await callTemuApi(
-        "bg.purchaseorder.apply",
+        "bg.glo.purchaseorder.apply",
         {
           productSkcId: item.productSkcId,
           purchaseDetailList: item.skuIds.map((id) => ({
@@ -963,7 +987,7 @@ export async function autoStockingLinkAction(
   let probeRaw = ""
   try {
     const env = await callTemuApi<Record<string, unknown>>(
-      "bg.purchaseorder.apply",
+      "bg.glo.purchaseorder.apply",
       {
         productSkcId: q.productSkcId,
         purchaseDetailList: q.skuIds.map((id) => ({
@@ -977,11 +1001,15 @@ export async function autoStockingLinkAction(
     probeRaw = JSON.stringify(env.result ?? env)
   } catch (err) {
     rawError = await toWorkbenchError(guard.store.id, err)
-    // 解析只认官方原始文案——格式化文案带「返回失败（1006）：」会污染数字
-    if (err instanceof TemuApiError) {
-      officialMsg = err.errorMsg ?? null
-      errCode = err.errorCode
+    if (isTemuPermissionError(err) || isTemuTokenExpired(err)) return { ok: false, error: rawError }
+    // 系统异常、限频或权限错误中的等待秒数、请求号等数字均不能作为申报上限。
+    if (!(err instanceof TemuApiError) || !isDefiniteTemuRejection(err) || err.errorCode === 4000004 ||
+      !err.errorMsg || !/(?:申请|申报|备货|下单|采购|数量|件数)/.test(err.errorMsg) ||
+      !/最多|最大|上限|不得超过|不能超过|不可超过|可(?:申请|申报|备货)(?:数量|量)/.test(err.errorMsg)) {
+      return { ok: false, error: rawError }
     }
+    officialMsg = err.errorMsg
+    errCode = err.errorCode
   }
   if (probeAccepted) {
     // 探测被官方接受（无上限拦截）：尽力回滚，绝不停留在大数值申报
@@ -996,7 +1024,12 @@ export async function autoStockingLinkAction(
     if (sns.length > 0) {
       await autoSleep(AUTO_STOCK_SLEEP_MS)
       try {
-        await callTemuApi("bg.purchaseorder.cancel", { subPurchaseOrderSnList: sns }, built)
+        const cancelled = await callTemuApi<CancellationReceipt>(
+          "bg.glo.purchaseorder.cancel", { subPurchaseOrderSnList: sns }, built,
+        )
+        if (cancellationFailures(cancelled.result, sns)?.length !== 0) {
+          throw new Error("未收到全部取消回执")
+        }
         rolledBack = true
         rollbackNote = `探测申报意外被官方接受，已自动取消回滚（${sns.length} 单）——该链接上限未知，建议人工处理`
       } catch {
@@ -1021,7 +1054,7 @@ export async function autoStockingLinkAction(
   }
 
   // 2) 解析上限（数量对齐 skuIds；单数字=各 SKU 同值；对不齐=解析失败交试跑人工确认）
-  const limits = parseLimitsFromError(officialMsg ?? rawError ?? "", q.skuIds, errCode)
+  const limits = parseLimitsFromError(officialMsg ?? "", q.skuIds, errCode)
   const skuLimits: TemuAutoStockSkuLimit[] = q.skuIds.map((id, i) => ({
     skuId: id,
     maxQuantity: limits[i] ?? null,
@@ -1051,7 +1084,7 @@ export async function autoStockingLinkAction(
   await autoSleep(AUTO_STOCK_SLEEP_MS)
   try {
     await callTemuApi(
-      "bg.purchaseorder.apply",
+      "bg.glo.purchaseorder.apply",
       {
         productSkcId: q.productSkcId,
         purchaseDetailList: qualified.map((x) => ({

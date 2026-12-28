@@ -173,7 +173,10 @@ function ProductInfoCell({ row, needBarcode }: { row: TemuShipOrderRow; needBarc
           {row.purchaseStockType === 1 && <Badge className="rounded-[4px] bg-muted px-1 text-[10px] text-muted-foreground">JIT</Badge>}
           {row.isCustomProduct && <Badge className="rounded-[4px] bg-violet-500/15 px-1 text-[10px] text-violet-700 dark:text-violet-400">定制</Badge>}
           {row.fragileTag && <Badge className="rounded-[4px] bg-orange-500/15 px-1 text-[10px] text-orange-700 dark:text-orange-400">易破损</Badge>}
-          {needBarcode && <Badge className="rounded-[4px] bg-amber-500/15 px-1 text-[10px] text-amber-700 dark:text-amber-400">需要打印条码</Badge>}
+          {needBarcode && <Badge className="rounded-[4px] bg-amber-500/15 px-1 text-[10px] text-amber-700 dark:text-amber-400"
+            title="库存档案未录入商品条码，请核对实物贴码情况。此提醒不影响自动预约，打包标签由 TEMU 另行核对。">
+            档案缺条码，请核对贴码
+          </Badge>}
         </p>
       </div>
     </div>
@@ -465,7 +468,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
   const [total, setTotal] = React.useState(0)
   const [error, setError] = React.useState<string | null>(null)
   const [loading, startLoading] = React.useTransition()
-  /** 待装箱发货单「需要打印条码」标记（含未预贴码货号=档案条码为空的单号集合） */
+  /** 库存档案条码为空的单号集合，独立于 TEMU 的箱唛打印状态。 */
   const [barcodeSns, setBarcodeSns] = React.useState<Set<string>>(new Set())
 
   // 待装箱/待仓库收货勾选批量操作
@@ -592,7 +595,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
     setPage(1)
   }, [statusPreset, store, view, focus])
 
-  // 待装箱/待仓库收货行「需要打印条码」标记：发货单含已建档且条码为空（未预贴）的货号
+  // 待装箱/待仓库收货行提醒核对贴码，档案为空并不能确定实物是否贴码。
   React.useEffect(() => {
     const sns = Array.from(
       new Set(rows.filter((r) => r.status === 0 || r.status === 1).map((r) => r.deliveryOrderSn)),

@@ -68,6 +68,8 @@
 
 仅支持待仓库收货、平台推荐物流、上门揽收。先核对实时运单全部分页与本店已同步的批次成员。若无法确认整批，请先同步本店发货单。比价排除企业黑名单，优先显示目标时间可约且符合企业偏好的公司。`defaultWeight` 或 `defaultVolume` 为 true 时分别标注默认估算 1 kg 或 0.01 m³。`minFee`、`maxFee` 单位为元，缺失时只展示已知下限或上限，均缺失时标明费用未知。
 
+预览中的 `weightKg` 和 `volumeM3` 都是整个批次的值。已装箱后，若平台未返回完整的 SKU 重量，且本批所有单据的预估总重一致，系统只取一次该总重。服务端在[比价](https://agentpartner.temu.com/document?cataId=875198836203&docId=886730016425)时传 `predictVolume`，在[更换物流](https://agentpartner.temu.com/document?cataId=875198836203&docId=877378826334)时将同一体积作为顶层 `predictPackageVolume` 提交。MCP 客户端无需另传体积。
+
 3. 用户确认后，在 10 分钟内用本连接、原店铺提交。若 `feeIncomplete=true`，必须另外取得用户对不完整费用的明确接受，并在下方参数中增加 `"acceptIncompleteFee":true`。
 
 ```json

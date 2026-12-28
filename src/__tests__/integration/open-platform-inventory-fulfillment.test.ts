@@ -429,7 +429,7 @@ describe("库存与履约的开放平台验收", () => {
     const key = (await connection(["inventory.read",productionReadScope],[{storeId:storeA,action:"temu_list_purchase_orders"}])).key
     vi.stubGlobal("fetch", async (_url: unknown, init:RequestInit) => {
       const request = JSON.parse(String(init.body))
-      expect(request.type).toBe("bg.purchaseorderv2.get")
+      expect(request.type).toBe("bg.glo.purchaseorder.get")
       expect(request.access_token).toBe(tokenA)
       return Response.json({ success:true,errorCode:1000000,result:{total:2,subOrderForSupplierList:[true,null].map((flag,i) => ({
         status:1, productSn:code, productSkcId:811,subPurchaseOrderSn:"ROLE-P-"+i,todayCanDeliver:flag,skuQuantityDetailList:[{productSkuId:812,purchaseQuantity:90,deliverQuantity:10}],
@@ -1053,7 +1053,7 @@ describe("MCP 履约工具", () => {
     await processOpenTemuQueueOnce(enterpriseId)
     expect(await receipt(op.operationId)).toMatchObject({ state: "uncertain" })
     expect(writes).toHaveLength(1)
-    expect(writes[0]).toMatchObject({ expressBatchSn: "BATCH", deliveryAddressId: 12, deliverMethod: 2,
+    expect(writes[0]).toMatchObject({ expressBatchSn: "BATCH", deliveryAddressId: 12, deliverMethod: 2, predictPackageVolume: "0.01",
       thirdPartyDeliveryInfo: { expressPackageNum: 21, predictId: 30, pickupMethod: 0, expressCompanyId: 3, expectPickUpGoodsTime: Date.parse(at(18)) } })
     expect((await mcp(mirror.key, changeLogistics, mirrorOp)).isError).toBe(true)
     changed = true

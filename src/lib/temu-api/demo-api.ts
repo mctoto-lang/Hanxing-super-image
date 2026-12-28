@@ -44,7 +44,7 @@ function inMsRange(t: number, from: number | null, to: number | null): boolean {
   return true
 }
 
-/* ─── 备货单（bg.purchaseorderv2.get） ─── */
+/* ─── 备货单（bg.glo.purchaseorder.get） ─── */
 function purchaseOrders(params: Record<string, unknown>) {
   const statusList = Array.isArray(params.statusList) ? (params.statusList as number[]) : [0, 1]
   const pageNo = Number(params.pageNo ?? 1)
@@ -650,6 +650,7 @@ function writeSuccess(type: string, params: Record<string, unknown>) {
     }
     return { expressBatchSn }
   }
+  if (type === "bg.glo.purchaseorder.cancel") return { isSuccess: true }
   if (type === "bg.glo.searchrec.ad.modify") return { adPlanId: 8001 }
   // ad.create 对齐 createTemuAdsAction 消费端：成功 ID 列表 + 成功数 + 失败明细
   if (type === "bg.glo.searchrec.ad.create") {
@@ -668,7 +669,7 @@ function writeSuccess(type: string, params: Record<string, unknown>) {
 /** 读端点分发表 */
 const READ_ROUTES: Record<string, (p: Record<string, unknown>) => unknown> = {
   "bg.mall.info.get": () => ({ semiManagedMall: false, isThriftStore: false }),
-  "bg.purchaseorderv2.get": purchaseOrders,
+  "bg.glo.purchaseorder.get": purchaseOrders,
   "bg.price.review.page.query": priceReviews,
   "bg.glo.full.adjust.price.page.query": adjustOrders,
   "bg.goods.qualityinspection.get": qualityInspections,

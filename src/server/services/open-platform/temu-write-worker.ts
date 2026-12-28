@@ -13,8 +13,8 @@ import type { OperationRow } from "./operation-receipts"
 import { applyTemuBusinessWrite } from "./temu-write-business"
 
 const upstreamMethods: Record<QueuedTemuAction, string> = {
-  temu_apply_stocking: "bg.purchaseorder.apply",
-  temu_stage_purchase_orders: "bg.shiporder.staging.add",
+  temu_apply_stocking: "bg.glo.purchaseorder.apply",
+  temu_stage_purchase_orders: "bg.glo.shiporder.staging.add",
   temu_create_ship_order: "bg.shiporderv3.create",
   temu_confirm_shipment: "bg.shiporder.packing.send",
   [changeLogistics]: "bg.shiporder.logistics.change",

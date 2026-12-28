@@ -20,13 +20,13 @@ import { ZoomableImage } from "@/components/ui/zoomable-image"
 import { PickupTimePicker, parsePickupSlots } from "@/components/temu/pickup-time-picker"
 import { cn } from "@/lib/utils"
 import {
-  getShipPredictVolumeAction,
-  packingMatchAction,
   type TemuLogisticsPrefItem,
   type TemuShipOrderRow,
   type TemuShipPackageInfo,
 } from "@/server/actions/temu-ship"
 import { defaultPickup } from "@/lib/temu/pickup-windows"
+import { validVolume } from "@/lib/temu/shipping-estimates"
+import { reservationEstimate } from "./ship-reservation-prep"
 import { quoteReservationAction } from "@/server/actions/temu-reservation"
 import { pickPriorityLogisticsOption } from "./ship-logistics-select"
 import {
@@ -112,6 +112,7 @@ function AutoShipGroupCard({
   const [matching, setMatching] = React.useState(false)
   const [weightKg, setWeightKg] = React.useState("")
   const [volume, setVolume] = React.useState("")
+  const [estimateNotice, setEstimateNotice] = React.useState("")
 
   const totalSkus = rows.reduce((acc, r) => acc + (r.deliverSkcNum ?? 0), 0)
   /** 货号 → 档案装箱数（推算/统一包裹数口径共用） */
@@ -123,25 +124,6 @@ function AutoShipGroupCard({
     0,
   )
   const slots = React.useMemo(() => parsePickupSlots(option?.channelScheduleTimeList), [option])
-
-  // 调用方已按店、发货地址、收货仓及最多 50 单切分。预估、比价与提交必须共用这份名单。
-  const loadWeightVolume = async (kg?: number, vol?: string) => {
-    const input = { store, deliveryOrderSns: rows.map(r => r.deliveryOrderSn) }
-    // 手动修改预估值后仍要检查平台是否允许发货、标签是否齐全。
-    const [weight, volume] = await Promise.all([packingMatchAction(input), vol == null ? getShipPredictVolumeAction(input) : null])
-    if (!weight.ok) throw new Error(weight.error)
-    if (weight.deliveryOrderSnNotPrintBox.length) {
-      const rejected = input.deliveryOrderSns.filter(sn => weight.deliveryOrderSnNotPrintBox.includes(sn))
-      if (!rejected.length) throw new Error("平台返回的未打印单号与本批不符，请重新核对")
-      return { rejected }
-    }
-    if (weight.ableUsePlatformExpress === false) throw new Error("该组不可使用平台推荐物流")
-    if (kg != null && vol != null) return { kg, vol }
-    if (!weight.skuSumWeight || weight.skuSumWeight < 0) throw new Error("未取得完整预估重量，请核对后重新比价")
-    if (!volume?.ok) throw new Error(volume?.error ?? "未取得有效体积，请核对后重新比价")
-    if (!volume.predictVolume || !(Number(volume.predictVolume) > 0)) throw new Error("未取得有效体积，请核对后重新比价")
-    return { kg: Math.ceil(weight.skuSumWeight / 1000), vol: volume.predictVolume }
-  }
 
   const invalidate = (patch: Partial<GroupRuntime>) => {
     setMatch(null)
@@ -158,6 +140,11 @@ function AutoShipGroupCard({
       }
       const request = Symbol()
       currentMatch.current = request
+      if (kgIn == null) setWeightKg("")
+      if (volIn == null) {
+        setVolume("")
+        setEstimateNotice("")
+      }
       setMatch(null)
       setOption(null)
       setBlocked(null)
@@ -166,33 +153,35 @@ function AutoShipGroupCard({
       // 公司清空 → 预约时间一并清空（取货时间选择器按公司 key 重建后回传新默认值）
       onRuntime(key, { loading: true, error: null, option: null, pickTimeMs: null, quoteId: null })
       try {
-        const w = await loadWeightVolume(kgIn, volIn)
-        if (request !== currentMatch.current) return
+        const input = { store, deliveryOrderSns: rows.map(r => r.deliveryOrderSn) }
+        const w = await reservationEstimate(input, () => request === currentMatch.current, kgIn, volIn)
+        if (!w || request !== currentMatch.current) return
         if (w.rejected) {
           // 原重量和体积含异常单，剔除后由新的 rows 触发整批重算。
           onExclude(key, w.rejected)
           return
         }
         const { kg, vol } = w
-        if (kgIn == null || volIn == null) {
-          setWeightKg(String(kg))
-          setVolume(vol)
-          onRuntime(key, { weightKg: String(kg), volume: vol })
-        }
-        if (!Number.isInteger(kg) || kg <= 0 || !Number.isFinite(Number(vol)) || !(Number(vol) > 0)) {
+        const weight = kg == null ? "" : String(kg)
+        setWeightKg(weight)
+        setVolume(vol)
+        if (volIn == null) setEstimateNotice(w.notice)
+        onRuntime(key, { weightKg: weight, volume: vol })
+        if (kg == null) throw new Error("TEMU 未返回有效的 SKU 总重量，请填写本批实际重量（整千克）后重新比价")
+        if (!vol) throw new Error("未取得发货总体积，请稍后重新比价或填写实测体积")
+        if (!Number.isSafeInteger(kg) || kg <= 0 || !validVolume(vol)) {
           throw new Error("请填写正整数千克和有效体积")
         }
         const packageCounts = rows.map(r => pkgInfo[r.deliveryOrderSn]?.length ?? 0)
         const m = await quoteReservationAction({
-          store,
-          deliveryOrderSns: rows.map(r => r.deliveryOrderSn),
+          ...input,
           receiveAddressInfo: first.receiveAddress,
           deliveryAddressId: addressId ?? first.deliveryAddressId ?? 0,
           predictTotalPackageWeight: kg * 1000,
           subWarehouseId: first.subWarehouseId ?? 0,
           packageCounts,
           totalPackageNum: packageCounts.reduce((sum, n) => sum + n, 0),
-          predictVolume: vol.trim() || undefined,
+          predictVolume: vol,
         })
         if (request !== currentMatch.current) return
         if (m.ok) {
@@ -310,6 +299,7 @@ function AutoShipGroupCard({
                 value={volume}
                 onChange={(e) => {
                   setVolume(e.target.value)
+                  setEstimateNotice("")
                   invalidate({ volume: e.target.value })
                 }}
               />
@@ -367,13 +357,14 @@ function AutoShipGroupCard({
               className="h-8 text-xs"
               disabled={!editable || matching || addressId == null || missingAddress}
               onClick={() =>
-                void (weightKg && volume ? runMatch(Number(weightKg), volume) : runMatch())
+                void runMatch(weightKg ? Number(weightKg) : undefined, volume.trim() || undefined)
               }
             >
               {matching ? <DashRing className="size-3.5" /> : <RefreshCw className="size-3.5" />} 重新比价
             </Button>
           </div>
 
+          {estimateNotice && <p className="text-amber-700 dark:text-amber-400">{estimateNotice}</p>}
           {matching && (
             <p className="flex items-center gap-1.5 text-muted-foreground">
               <DashRing className="size-3.5" /> 重量/体积回填与比价中…

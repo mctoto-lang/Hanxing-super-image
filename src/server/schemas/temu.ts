@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { bjDayRangeToMs, isBjDayString } from "@/lib/temu-bj-day"
+import { validVolume } from "@/lib/temu/shipping-estimates"
 
 /**
  * Temu 面板 zod schemas
@@ -424,7 +425,13 @@ export const temuShipLogisticsChangeSchema = z.object({
   store: z.string().uuid(),
   expressBatchSn: z.string().min(1).max(64),
   deliveryAddressId: z.number().int(),
+  predictPackageVolume: z.string().trim().optional(),
   payload: temuShipPackingSendSchema,
+}).superRefine((q, ctx) => {
+  if ((q.payload.deliverMethod === 2 || q.predictPackageVolume != null) && !validVolume(q.predictPackageVolume)) {
+    ctx.addIssue({ code: "custom", path: ["predictPackageVolume"],
+      message: "请填写大于 0 的发货总体积（m³）并重新比价。已填写请刷新页面后重试" })
+  }
 })
 export type TemuShipLogisticsChangeInput = z.infer<typeof temuShipLogisticsChangeSchema>
 
@@ -864,7 +871,7 @@ export const temuPurchaseQuerySchema = z.object({
   app: z.string().uuid().optional(),
 })
 
-/** 批量取消备货单（bg.purchaseorder.cancel：仅待接单等早期状态可取消） */
+/** 批量取消备货单（bg.glo.purchaseorder.cancel：仅待接单等早期状态可取消） */
 export const temuPurchaseCancelSchema = z.object({
   store: z.string().uuid(),
   subPurchaseOrderSns: z.array(z.string().min(1).max(64)).min(1).max(50),
@@ -878,7 +885,7 @@ export const temuStockableQuerySchema = z.object({
   onlyCanPurchase: z.coerce.boolean().default(true),
 })
 
-/** 批量申报备货（逐项调 bg.purchaseorder.apply；数量为每 SKU 申报量，上限以官方错误透传为准） */
+/** 批量申报备货（逐项调 bg.glo.purchaseorder.apply；数量为每 SKU 申报量，上限以官方错误透传为准） */
 export const temuStockApplyBatchSchema = z.object({
   store: z.string().uuid(),
   items: z
