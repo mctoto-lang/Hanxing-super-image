@@ -58,16 +58,20 @@ type StoreRow = typeof temuStores.$inferSelect
 
 async function toWorkbenchError(storeId: string, err: unknown): Promise<string> {
   const message = err instanceof Error ? err.message : String(err)
+  const ref = err instanceof TemuApiError && typeof err.requestId === "string" && err.requestId
+    ? `（请求号 ${err.requestId.slice(0, 80)}）` : ""
   if (isTemuTokenExpired(err)) {
     await db
       .update(temuStores)
       .set({ tokenState: "invalid", updatedAt: new Date() })
       .where(eq(temuStores.id, storeId))
-    return "access_token 已过期，请在店铺管理重新录入"
+      .catch(() => console.warn("[temu] 记录令牌过期状态失败", { storeId }))
+    return `店铺 access_token 已过期（${err.errorCode}），请在 TEMU 卖家中心重新授权，并在本站店铺管理更新令牌。${err.apiType}${ref}`
   }
   if (isTemuPermissionError(err)) {
     if (err.apiType.startsWith("bg.glo.purchaseorder.")) {
-      return `店铺未授权 PA 备货接口 ${err.apiType}（${err.errorCode}），请在 TEMU 卖家中心重新授权并更新本站店铺令牌`
+      const reason = typeof err.errorMsg === "string" ? err.errorMsg.trim().slice(0, 200) : ""
+      return `店铺未授权 PA 备货接口 ${err.apiType}（${err.errorCode}）。请先核对自研应用权限，再在 TEMU 卖家中心重新授权并更新本站店铺令牌。${reason}${ref}`
     }
     return "店铺 token 未授权该接口组（卖家中心授权勾选或自研专属接口未开通）"
   }
@@ -176,12 +180,15 @@ export async function getTemuPurchaseOrdersAction(input: {
     }
   | { ok: false; error: string }
 > {
-  const q = temuPurchaseQuerySchema.parse(input)
+  const parsed = temuPurchaseQuerySchema.safeParse(input)
+  if (!parsed.success) return { ok: false, error: "备货查询条件无效，请重新选择主体、店铺和备货状态" }
+  const q = parsed.data
   const businessDay = toBjDay(new Date())
   if (q.store) {
     const guard = await requireTemuStore(q.store, "temu_purchase")
     if (!guard.ok) return guard
     const { store } = guard
+    if (q.app && store.appId !== q.app) return { ok: false, error: "店铺不属于当前主体，请刷新后重新选择" }
     return cachedPurchaseOrders(store, q.status, q.batchPage, businessDay)
   }
   // 全部店铺：企业鉴权 → 启用店铺逐店读取（共用应用和店铺额度），

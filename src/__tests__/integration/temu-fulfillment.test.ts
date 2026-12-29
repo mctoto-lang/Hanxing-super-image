@@ -7,6 +7,7 @@ import { enterprises, permissionGroups, users } from "@/db/schema"
 import { MODULE_NAMES } from "@/db/schema/_shared"
 import { temuProducts, temuSkuMaps, temuStores, temuApps } from "@/db/schema/temu"
 import { encrypt } from "@/lib/crypto"
+import { GET as readPurchaseOrders } from "@/app/api/temu/purchase-orders/route"
 import {
   getTemuPurchaseOrdersAction,
   cancelTemuPurchaseOrdersAction,
@@ -236,6 +237,72 @@ afterAll(async () => {
 afterEach(() => invalidateTemuCache(entId))
 
 describe("备货单查询", () => {
+  it("网页查询限单店，保留企业、主体和备货权限校验，不允许空店铺查询全部", async () => {
+    const fetcher = mockFulfillmentFetch()
+    vi.stubGlobal("fetch", fetcher)
+    const read = (query: string) => readPurchaseOrders(new Request("http://localhost/api/temu/purchase-orders?" + query))
+    mockSession.userId = ownerId
+    expect((await read("status=todo")).status).toBe(400)
+    for (const query of ["store=bad", `store=${randomUUID()}`, `store=${storeId}&app=${randomUUID()}`, `store=${storeId}&status=bad`]) {
+      expect(await (await read(query)).json()).toMatchObject({ ok: false })
+    }
+    mockSession.userId = memberId
+    expect(await (await read(`store=${storeId}`)).json()).toMatchObject({ ok: false, error: expect.stringContaining("权限") })
+    expect(fetcher).not.toHaveBeenCalled()
+  })
+
+  it.each([200, 403])("TEMU HTTP %i 的权限回执原样传递原因、接口和请求号，失败不缓存", async status => {
+    mockSession.userId = ownerId
+    const fetcher = vi.fn().mockResolvedValueOnce(Response.json({
+      success: false, errorCode: "7000022", errorMsg: "no scope", requestId: "pa-scope-test",
+    }, { status })).mockResolvedValueOnce(Response.json({ success: true, result: PURCHASE_PAGE }))
+    vi.stubGlobal("fetch", fetcher)
+    const read = () => readPurchaseOrders(new Request(`http://localhost/api/temu/purchase-orders?store=${storeId}`))
+    const response = await read()
+    expect(response.headers.get("cache-control")).toContain("no-store")
+    expect(await response.json()).toMatchObject({
+      ok: false, error: expect.stringMatching(/bg\.glo\.purchaseorder\.get.*7000022.*重新授权.*no scope.*pa-scope-test/),
+    })
+    expect(await (await read()).json()).toMatchObject({ ok: true, total: 2 })
+    expect(await (await read()).json()).toMatchObject({ ok: true, total: 2 })
+    expect(fetcher).toHaveBeenCalledTimes(2)
+  }, 12_000)
+
+  it("备货页连续收到 4000000 时保留平台原因和最后请求号", async () => {
+    mockSession.userId = ownerId
+    let attempt = 0
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      success: false, errorCode: 4000000, errorMsg: "批量查询店铺状态失败", requestId: "pa-test-" + ++attempt,
+    })))
+    const response = await readPurchaseOrders(new Request(`http://localhost/api/temu/purchase-orders?store=${storeId}`))
+    expect(await response.json()).toMatchObject({
+      ok: false, error: expect.stringMatching(/4000000.*批量查询店铺状态失败.*pa-test-2/),
+    })
+    expect(attempt).toBe(2)
+  }, 12_000)
+
+  it("代理错误页不改变店铺令牌状态，只有明确的 7000007 才提示过期并标记", async () => {
+    mockSession.userId = ownerId
+    const read = () => readPurchaseOrders(new Request(`http://localhost/api/temu/purchase-orders?store=${storeId}`))
+    const state = async () => (await db.select({ state: temuStores.tokenState }).from(temuStores)
+      .where(eq(temuStores.id, storeId)))[0]?.state
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(new Response("<html>proxy denied</html>", { status: 403 }))
+      .mockResolvedValueOnce(Response.json({ success: false, errorCode: 7000007, requestId: "pa-expired" }, { status: 401 }))
+    vi.stubGlobal("fetch", fetcher)
+    try {
+      const proxy = await (await read()).json()
+      expect(proxy.error).toContain("HTTP 403")
+      expect(proxy.error).not.toMatch(/重新授权|过期|proxy denied/)
+      expect(await state()).toBe("active")
+      const expired = await (await read()).json()
+      expect(expired.error).toMatch(/过期.*7000007.*重新授权.*bg\.glo\.purchaseorder\.get.*pa-expired/)
+      expect(await state()).toBe("invalid")
+    } finally {
+      await db.update(temuStores).set({ tokenState: "active" }).where(eq(temuStores.id, storeId))
+    }
+  }, 12_000)
+
   it("全部店铺和单店同时请求同页只拉一次，失败后立即可补查", async () => {
     mockSession.userId = ownerId
     const failed = mockFulfillmentFetch({}, { "bg.glo.purchaseorder.get": { errorCode: 7000019, errorMsg: "no scope" } })

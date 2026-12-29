@@ -41,7 +41,6 @@ import {
 } from "@/components/ui/tooltip"
 import {
   getStockableProductsAction,
-  getTemuPurchaseOrdersAction,
   batchApplyTemuStockingAction,
   autoStockingLinkAction,
   type TemuStockableRow,
@@ -50,6 +49,7 @@ import {
 } from "@/server/actions/temu-fulfillment"
 import { addShipStagingAction, getShipInventoryRefAction } from "@/server/actions/temu-ship"
 import { getStopReplenishLinksAction } from "@/server/actions/temu"
+import { loadPurchaseView, purchaseRequestError } from "./purchase-query"
 import { EmptyHint } from "@/components/temu/products-table"
 import { TruncTip } from "@/components/temu/trunc-tip"
 import { TableSkeletonRows } from "@/components/temu/table-skeleton"
@@ -101,7 +101,8 @@ async function loadInvRef(store: string | undefined, codes: Array<string | null 
   const map: InvRef = {}
   for (let i = 0; i < list.length; i += 200) {
     const r = await getShipInventoryRefAction({ ...(store ? { store } : {}), codes: list.slice(i, i + 200) })
-    if (r.ok) Object.assign(map, r.rows)
+    if (!r.ok) throw new Error(r.error)
+    Object.assign(map, r.rows)
   }
   return map
 }
@@ -251,7 +252,11 @@ export function AutoApplyDialog({
           all.push(...r.rows.map((x) => ({ ...x, storeId: store, storeName: name })))
         } else {
           const results = await Promise.all(
-            stores.map(async (s) => ({ s, r: await getStockableProductsAction({ store: s.id, onlyCanPurchase: false }) })),
+            stores.map(async (s) => ({
+              s,
+              r: await getStockableProductsAction({ store: s.id, onlyCanPurchase: false })
+                .catch(err => ({ ok: false as const, error: purchaseRequestError(err) })),
+            })),
           )
           for (const { s, r } of results) {
             if (!r.ok) partials.push({ store: s.name, error: r.error })
@@ -272,11 +277,21 @@ export function AutoApplyDialog({
           }
         }
         const deduped = [...freshest.values()]
-        const ref = await loadInvRef(store, deduped.map((x) => x.productSn))
+        setPartialErrors(partials)
+        if (partials.length && partials.length === stores.length) {
+          setError("在售链接加载失败，请根据上方提示处理后重试")
+          return
+        }
+        const [ref, stopped] = await Promise.all([
+          loadInvRef(store, deduped.map((x) => x.productSn)),
+          getStopReplenishLinksAction(),
+        ])
         if (cancelled) return
+        setStoppedSkcs(new Set(stopped.skcIds))
         setRows(deduped)
         setInvMap(ref)
-        setPartialErrors(partials)
+      } catch (err) {
+        if (!cancelled) setError(purchaseRequestError(err))
       } finally {
         if (!cancelled) setLoading(false)
       }
@@ -286,17 +301,6 @@ export function AutoApplyDialog({
       abortedRef.current = true
     }
   }, [store, stores])
-
-  // 停止补货标记与企业店铺视图无关（集合含全部店），进弹窗拉一次
-  React.useEffect(() => {
-    let cancelled = false
-    void getStopReplenishLinksAction().then((r) => {
-      if (!cancelled) setStoppedSkcs(new Set(r.skcIds))
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [])
 
   const kw = q.trim().toLowerCase()
   const visibleRows = kw
@@ -435,7 +439,7 @@ export function AutoApplyDialog({
           next[rowKey(row)] = {
             max: null,
             perSku: [],
-            error: err instanceof Error ? err.message : String(err),
+            error: purchaseRequestError(err, true),
           }
         }
         if (next[rowKey(row)]?.error) {
@@ -560,9 +564,8 @@ export function AutoApplyDialog({
           else toast.warning(`申报完成：${okCount} 成功 / ${badCount} 失败`, { duration: 8000 })
           if (okCount > 0) onApplied()
         }
-      } catch {
-        // 传输层失败（网络错/请求超限）兜底：流程走完让 applying 复位，不再卡死/未捕获
-        toast.error("网络异常，操作未完成，请稍后重试", { duration: 6000 })
+      } catch (err) {
+        toast.error(purchaseRequestError(err, true), { duration: 8000 })
       } finally {
         setProcessingSkcs(new Set())
         setApplyProgress(null)
@@ -937,11 +940,15 @@ export function AutoApplyDialog({
 
 export function AutoJoinDialog({
   store,
+  stores,
+  app,
   onClose,
   onCreated,
 }: {
-  /** 选中具体店铺；缺省=全部店铺（服务端扇出，行级店铺归属） */
+  /** 与备货列表共用所选主体的启用店铺，保留行级店铺归属。 */
   store?: string
+  stores: AutoStockStore[]
+  app?: string
   onClose: () => void
   /** 任一备货单加入成功后回调（父层刷新备货单列表） */
   onCreated: () => void
@@ -967,30 +974,34 @@ export function AutoJoinDialog({
   const abortedRef = React.useRef(false)
 
   React.useEffect(() => {
-    let cancelled = false
+    const controller = new AbortController()
+    const { signal } = controller
     void (async () => {
       try {
         // 可加入发货台 = 已接单待发货(status=1) + 官方可加入发货台标记 + 常规备货
         // （海外备货勿创建/发货——顶部红色横幅警示，弹窗备货类型筛选固定常规且海外禁选）
-        const r = await getTemuPurchaseOrdersAction({ status: "todo", ...(store ? { store } : {}) })
-        if (cancelled) return
-        if (!r.ok) {
+        const r = await loadPurchaseView({ store, stores, app, status: "todo", signal, onErrors: setPartialErrors })
+        if (signal.aborted) return
+        setPartialErrors(r.errors)
+        if (r.error) {
           setError(r.error)
           return
         }
         const candidates = r.rows.filter(
           (x) => x.status === 1 && x.isCanJoinDeliverPlatform && x.stockingType !== 1,
         )
-        const ref = await loadInvRef(store, candidates.map((x) => x.productSn))
-        if (cancelled) return
+        const [ref, stopped] = await Promise.all([
+          loadInvRef(store, candidates.map((x) => x.productSn)),
+          getStopReplenishLinksAction(),
+        ])
+        if (signal.aborted) return
+        setStoppedSkcs(new Set(stopped.skcIds))
         // 库存联动：带货号的备货单入列（本地库存=0 与停止补货行不隐藏——置顶禁选，
         // 库存核对列徽标提示，保证用户可见不可操作）
         const filtered = candidates.filter((x) => !!x.productSn)
         setRows(filtered)
         setInvMap(ref)
-        setPartialErrors(r.errors ?? [])
         // 默认勾选排除库存不足行（同货号合并需求口径与 shortageOf 一致）；可手动勾选/全选。
-        // 停止补货集合异步晚到时初始勾选可能误含禁选行——joinable 提交前硬过滤兜底
         const demand = new Map<string, number>()
         for (const x of filtered)
           demand.set(x.productSn!, (demand.get(x.productSn!) ?? 0) + Math.max(0, x.purchaseTotal ?? 0))
@@ -1001,26 +1012,17 @@ export function AutoJoinDialog({
         setSelected(
           new Set(filtered.filter((x) => !shortSn(x.productSn!)).map((x) => x.subPurchaseOrderSn)),
         )
+      } catch (err) {
+        if (!signal.aborted) setError(purchaseRequestError(err))
       } finally {
-        if (!cancelled) setLoading(false)
+        if (!signal.aborted) setLoading(false)
       }
     })()
     return () => {
-      cancelled = true
+      controller.abort()
       abortedRef.current = true
     }
-  }, [store])
-
-  // 停止补货标记与企业店铺视图无关（集合含全部店），进弹窗拉一次
-  React.useEffect(() => {
-    let cancelled = false
-    void getStopReplenishLinksAction().then((r) => {
-      if (!cancelled) setStoppedSkcs(new Set(r.skcIds))
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [])
+  }, [store, stores, app])
 
   /** 行禁选原因：停止补货（商品信息页本地标记）优先于本地库存=0；null=可选 */
   const blockReason = (r: TemuPurchaseOrderRow): "stopped" | "nostock" | null => {
@@ -1158,9 +1160,8 @@ export function AutoJoinDialog({
             router.push(`?${p.toString()}`)
           }
         }
-      } catch {
-        // 传输层失败（网络错/请求超限）兜底：流程走完让 applying 复位，不再卡死/未捕获
-        toast.error("网络异常，操作未完成，请稍后重试", { duration: 6000 })
+      } catch (err) {
+        toast.error(purchaseRequestError(err, true), { duration: 8000 })
       } finally {
         setProcessingSns(new Set())
         setApplyProgress(null)

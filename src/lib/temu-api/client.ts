@@ -398,6 +398,15 @@ async function postOnce<T>(
         errorMsg: reply?.errorMsg ? `HTTP 429：${reply.errorMsg}` : "HTTP 429", requestId: reply?.requestId,
       } }
     }
+    // PA 备货查询的权限回执可能随 HTTP 错误一起返回。只识别明确的授权失败，
+    // 代理的 401/403 页面或格式不明的响应不能据此判店铺令牌失效。
+    if (type === "bg.glo.purchaseorder.get" && (res.status === 401 || res.status === 403)) {
+      const reply = await res.json().catch(() => null) as TemuEnvelope<T> | null
+      if (reply?.success === false && /^\d+$/.test(String(reply.errorCode))) {
+        const err = toApiError({ ...reply, errorCode: Number(reply.errorCode) }, type, gateway, res.status)
+        if (isTemuTokenExpired(err) || isTemuPermissionError(err)) throw err
+      }
+    }
     if (!res.ok) {
       await res.body?.cancel().catch(() => undefined)
       throw new TemuApiError(

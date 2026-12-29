@@ -38,13 +38,13 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import {
-  getTemuPurchaseOrdersAction,
   cancelTemuPurchaseOrdersAction,
   type TemuPurchaseOrderRow,
 } from "@/server/actions/temu-fulfillment"
 import { addShipStagingAction, getShipInventoryRefAction } from "@/server/actions/temu-ship"
 import { getPriorityShipLinksAction, getStopReplenishLinksAction } from "@/server/actions/temu"
 import { AutoApplyDialog, AutoJoinDialog, type AutoStockStore } from "./auto-stock-dialogs"
+import { loadPurchaseView, purchaseRequestError } from "./purchase-query"
 import { ProductNameCell, EmptyHint } from "@/components/temu/products-table"
 import { TemuSearchBar, type SearchBarField } from "@/components/temu/search-bar"
 import { TruncTip } from "@/components/temu/trunc-tip"
@@ -127,7 +127,7 @@ export function TemuPurchasePanel({
 }: {
   store?: string
   /** 企业内启用店铺（全部店铺视图下自动申报弹窗逐店扇出用，page 侧透传） */
-  stores?: AutoStockStore[]
+  stores: AutoStockStore[]
   /** 应用（主体）过滤：全部店铺视图按应用切分（page 侧透传） */
   app?: string
 }) {
@@ -154,7 +154,8 @@ export function TemuPurchasePanel({
     field: PURCHASE_SEARCH_FIELDS[0]!.value,
     keyword: "",
   })
-  const [loading, startLoading] = React.useTransition()
+  const [loading, setLoading] = React.useState(true)
+  const [revision, load] = React.useReducer((n: number) => n + 1, 0)
   const [canceling, setCanceling] = React.useState<Array<{ sn: string; storeId: string }> | null>(null)
   const [joining, setJoining] = React.useState<{ sn: string; storeId: string } | null>(null)
   const [joiningPending, setJoiningPending] = React.useState(false)
@@ -162,11 +163,13 @@ export function TemuPurchasePanel({
   // 优先发货/停止补货标记与企业店铺视图无关（集合含全部店），进面板各拉一次
   React.useEffect(() => {
     let cancelled = false
-    void getPriorityShipLinksAction().then((r) => {
-      if (!cancelled) setPrioritySkcs(new Set(r.skcIds))
-    })
-    void getStopReplenishLinksAction().then((r) => {
-      if (!cancelled) setStoppedSkcs(new Set(r.skcIds))
+    void Promise.allSettled([getPriorityShipLinksAction(), getStopReplenishLinksAction()]).then(([priority, stopped]) => {
+      if (cancelled) return
+      if (priority.status === "fulfilled") setPrioritySkcs(new Set(priority.value.skcIds))
+      if (stopped.status === "fulfilled") setStoppedSkcs(new Set(stopped.value.skcIds))
+      if (priority.status === "rejected" || stopped.status === "rejected") {
+        toast.warning("部分发货或补货标记加载失败，请刷新后核对")
+      }
     })
     return () => {
       cancelled = true
@@ -194,26 +197,30 @@ export function TemuPurchasePanel({
     }
   }, [rows, store])
 
-  const load = React.useCallback(() => {
-    startLoading(async () => {
-      const r = await getTemuPurchaseOrdersAction({
-        status,
-        ...(store ? { store } : app ? { app } : {}),
-      })
-      if (r.ok) {
+  React.useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    setLoading(true)
+    setError(null)
+    setPartialErrors([])
+    setRows([])
+    setTotal(0)
+    void loadPurchaseView({ store, stores, app, status, signal, onErrors: setPartialErrors })
+      .then(r => {
+        if (signal.aborted) return
         setRows(r.rows)
         setTotal(r.total)
-        setPartialErrors(r.errors ?? [])
-        setError(null)
-      } else {
-        setRows([])
-        setPartialErrors([])
+        setPartialErrors(r.errors)
         setError(r.error)
-      }
-    })
-  }, [store, status, app])
-
-  React.useEffect(load, [load])
+      })
+      .catch(err => {
+        if (!signal.aborted) setError(purchaseRequestError(err))
+      })
+      .finally(() => {
+        if (!signal.aborted) setLoading(false)
+      })
+    return () => controller.abort()
+  }, [store, stores, status, app, revision])
 
   /** 备货类型 + 共享搜索条筛选只作用于展示（拉取仍按状态预设整页取；
    *  不区分大小写包含匹配，空关键词=全部） */
@@ -247,7 +254,7 @@ export function TemuPurchasePanel({
         toast.success(`已加入发货台，可在「发货」页向导继续创建发货单`)
       }
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "操作失败", { duration: 6000 })
+      toast.error(purchaseRequestError(e, true), { duration: 8000 })
     } finally {
       setJoiningPending(false)
       setJoining(null)
@@ -286,7 +293,7 @@ export function TemuPurchasePanel({
     } catch (e) {
       // action 内权限校验等以 throw 结束（不走 {ok:false} 分支）：提示错误并
       // 复位——确认弹窗随之关闭，pending 不再永久卡死
-      toast.error(e instanceof Error ? e.message : "操作失败", { duration: 6000 })
+      toast.error(purchaseRequestError(e, true), { duration: 8000 })
     } finally {
       setCanceling(null)
       load()
@@ -371,9 +378,9 @@ export function TemuPurchasePanel({
         </CardHeader>
         <CardContent className="min-h-0 flex-1 overflow-auto scrollbar-hide">
         {partialErrors.length > 0 && (
-          <p className="mb-2 rounded-md bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-400">
-            部分店铺加载失败：{partialErrors.map((e) => `${e.store}（${e.error}）`).join("；")}
-          </p>
+          <ul role="alert" className="mb-2 space-y-1 rounded-md bg-amber-500/10 px-3 py-1.5 text-xs break-words text-amber-700 dark:text-amber-400">
+            {partialErrors.map((e, i) => <li key={i}>{e.store} · {e.error}</li>)}
+          </ul>
         )}
         {error ? (
             <p className="py-8 text-center text-sm text-red-600 dark:text-red-400">{error}</p>
@@ -417,7 +424,7 @@ export function TemuPurchasePanel({
                 )}
                 {visibleRows.map((r) => {
                   return (
-                    <TableRow key={r.subPurchaseOrderSn}>
+                    <TableRow key={`${r.storeId}:${r.subPurchaseOrderSn}`}>
                       <TableCell>
                         {r.productPicture ? (
                           <ZoomableImage src={r.productPicture} className="size-10 rounded object-cover" />
@@ -593,13 +600,13 @@ export function TemuPurchasePanel({
       {autoDlg === "apply" && (
         <AutoApplyDialog
           store={store}
-          stores={stores ?? []}
+          stores={stores}
           onClose={() => setAutoDlg(null)}
           onApplied={load}
         />
       )}
       {autoDlg === "create" && (
-        <AutoJoinDialog store={store} onClose={() => setAutoDlg(null)} onCreated={load} />
+        <AutoJoinDialog store={store} stores={stores} app={app} onClose={() => setAutoDlg(null)} onCreated={load} />
       )}
 
       {/* 加入发货台二次确认（官方无移出发货台接口，需确认） */}
