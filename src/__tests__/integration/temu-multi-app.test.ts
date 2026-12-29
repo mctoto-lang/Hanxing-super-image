@@ -4,7 +4,7 @@ import { eq, inArray } from "drizzle-orm"
 import { db } from "@/db/client"
 import { enterprises, permissionGroups, users, type ModuleName, MODULE_NAMES } from "@/db/schema"
 // 新表直接从模块文件导入：turbopack 对 * barrel 的陈旧缓存会解析为 undefined
-import { temuApps, temuStores, temuProducts, temuSalesOverviews } from "@/db/schema/temu"
+import { temuApps, temuStores, temuProducts, temuSalesOverviews, temuStopReplenishLinks } from "@/db/schema/temu"
 import { encrypt } from "@/lib/crypto"
 import { getTemuCallContext } from "@/server/services/temu-sync"
 import {
@@ -13,7 +13,11 @@ import {
   deleteTemuStoreAction,
   listTemuAppsBriefAction,
   getTemuProductsPageAction,
+  setStopReplenishAction,
+  unsetStopReplenishAction,
 } from "@/server/actions/temu"
+import { temuListQuerySchema } from "@/server/schemas/temu"
+import { temuCached } from "@/server/services/temu-cache"
 
 /**
  * TEMU 多应用（多主体，0097）集成测试：
@@ -32,10 +36,6 @@ vi.mock("@/lib/auth/config", () => ({
     mockSession.userId ? { user: { id: mockSession.userId } } : null,
 }))
 vi.mock("next/cache", () => ({ revalidatePath: () => {} }))
-vi.mock("@/server/services/temu-cache", () => ({
-  temuCached: (_key: string, load: () => Promise<unknown>) => load(),
-  invalidateTemuCache: () => {},
-}))
 // 仅替换凭证获取（app 维度真实走库）；其余（MAX_STORES_PER_APP 等）用真实现
 vi.mock("@/lib/temu-api/app-config", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/temu-api/app-config")>()
@@ -262,5 +262,71 @@ describe("聚合查询 app 维度过滤", () => {
     const snsA = onlyA.rows.map((r) => r.productSn)
     expect(snsA).toContain("B7001")
     expect(snsA).not.toContain("B7002")
+  })
+})
+
+describe("商品信息停止补货筛选", () => {
+  it("URL 缺省和无效状态回落在售，全部状态与停止补货分别保留", () => {
+    const parse = (sale?: string) => temuListQuerySchema.parse({ tab: "products", sale }).sale
+    expect(parse()).toBe("on")
+    expect(parse("invalid")).toBe("on")
+    expect(parse("all")).toBeUndefined()
+    for (const value of ["on", "off", "hot", "stagnant", "stopped"]) expect(parse(value)).toBe(value)
+  })
+
+  it("同 SKC 只标记所属店铺，设置和取消后立即刷新单店、主体和全部店铺的结果", async () => {
+    const productSkcId = "shared-stop"
+    await db.insert(temuProducts).values([storeA, storeB].map((storeId, index) => ({
+      storeId, productSkcId, lastSeenAt: new Date(Date.UTC(2026, 10, 1 + index)), skcStatus: 0,
+    })))
+    const link = { storeId: storeA, productSkcId }
+    const stopped = (store?: string, app?: string) =>
+      getTemuProductsPageAction(store, productSkcId, "stopped", 1, "sn", "skc", app)
+    const all = () => getTemuProductsPageAction(undefined, productSkcId, undefined, 1, "sn", "skc")
+    const unrelatedKey = `${entId}:ads:${storeA}:test`
+    await temuCached(unrelatedKey, async () => "keep")
+    expect((await stopped(storeA)).total).toBe(0)
+    expect((await stopped(undefined, appA)).total).toBe(0)
+    expect((await stopped()).total).toBe(0)
+    expect(await setStopReplenishAction(link)).toEqual({ ok: true })
+    expect((await stopped(storeA)).rows).toMatchObject([{ ...link, replenishmentStopped: true }])
+    expect((await stopped(undefined, appA)).total).toBe(1)
+    expect((await stopped(storeA, appB)).total).toBe(0)
+    expect((await stopped(undefined, otherEntApp)).total).toBe(0)
+    // 全店沿用最新镜像去重，旧店的标记不会套到新店。
+    expect((await all()).rows).toMatchObject([{ storeId: storeB, replenishmentStopped: false }])
+    expect((await stopped()).total).toBe(0)
+    expect(await setStopReplenishAction({ storeId: storeB, productSkcId })).toEqual({ ok: true })
+    expect((await stopped()).total).toBe(1)
+    expect((await all()).rows[0].replenishmentStopped).toBe(true)
+    expect(await unsetStopReplenishAction(link)).toEqual({ ok: true })
+    expect((await stopped(storeA)).total).toBe(0)
+    expect((await stopped(undefined, appA)).total).toBe(0)
+    expect((await stopped()).total).toBe(1)
+    expect(await unsetStopReplenishAction({ storeId: storeB, productSkcId })).toEqual({ ok: true })
+    expect((await stopped()).total).toBe(0)
+    expect((await all()).rows[0].replenishmentStopped).toBe(false)
+    expect(await temuCached(unrelatedKey, async () => "miss")).toBe("keep")
+  })
+
+  it("先筛选再排序分页，取消第一页标记后末页补位且总数同步", async () => {
+    const products = Array.from({ length: 23 }, (_, i) => ({
+      storeId: storeA, productSkcId: `stop-page-${i}`, productName: "停补分页",
+      productSn: `B${9000 + i}`, skcStatus: i % 2,
+    }))
+    await db.insert(temuProducts).values(products)
+    await db.insert(temuStopReplenishLinks).values(products.slice(2).map(({ storeId, productSkcId }) =>
+      ({ enterpriseId: entId, storeId, productSkcId })))
+    const page = (n: number) => getTemuProductsPageAction(undefined, "停补分页", "stopped", n, "sn", "name", appA)
+    const first = await page(1)
+    expect(first.total).toBe(21)
+    expect(first.rows.map(row => row.productSn)).toEqual(products.slice(2, 22).map(row => row.productSn))
+    expect(first.rows.every(row => row.replenishmentStopped)).toBe(true)
+    expect((await page(2)).rows).toMatchObject([{ productSn: "B9022" }])
+    expect(await unsetStopReplenishAction({ storeId: storeA, productSkcId: "stop-page-2" })).toEqual({ ok: true })
+    const refreshed = await page(1)
+    expect(refreshed.total).toBe(20)
+    expect(refreshed.rows.map(row => row.productSn)).toEqual(products.slice(3).map(row => row.productSn))
+    expect((await page(2)).rows).toEqual([])
   })
 })

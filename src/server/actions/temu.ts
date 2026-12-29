@@ -44,6 +44,7 @@ import {
   toggleTemuStoreSyncSchema,
   deleteTemuStoreSchema,
   temuProductFiltersSchema,
+  type TemuListQuery,
 } from "@/server/schemas/temu"
 import { temuCached, invalidateTemuCache } from "@/server/services/temu-cache"
 import { ensureDemoStores } from "@/server/services/temu-demo"
@@ -429,6 +430,7 @@ export interface TemuProductRow {
   productSkcId: string
   goodsId: string | null
   saleStatus: "on" | "off" | "unknown"
+  replenishmentStopped: boolean
   /** 归属店铺 id（优先发货标记等链接级写操作的定位键） */
   storeId: string
   productId: string | null
@@ -467,9 +469,7 @@ export interface TemuProductPageRow extends TemuProductRow {
   warehouseStockQty?: number | null
 }
 
-/** 商品状态筛选项：on/off 官方 skcStatus 口径；hot=热销（salesv2 hotTag）；
- *  stagnant=滞销（企业级阈值：窗口天数日销量合计 ≤ 阈值件数，temu_settings 可配） */
-export type TemuSaleFilter = "on" | "off" | "hot" | "stagnant"
+export type TemuSaleFilter = NonNullable<TemuListQuery["sale"]>
 
 type ProductQueryFilters = z.infer<typeof temuProductFiltersSchema>
 
@@ -538,6 +538,13 @@ async function loadTemuProducts(
 
   const PAGE_SIZE = 20
   const conds = [inArray(temuProducts.storeId, storeIds)]
+  // 展示和筛选共用同一条链接的标记，同 SKC 的其他店铺不能代替当前店。
+  const replenishmentStopped = sql<boolean>`exists (
+    select 1 from ${temuStopReplenishLinks}
+    where ${temuStopReplenishLinks.enterpriseId} = ${enterpriseId}
+      and ${temuStopReplenishLinks.storeId} = ${temuProducts.storeId}
+      and ${temuStopReplenishLinks.productSkcId} = ${temuProducts.productSkcId}
+  )`
   const saleStatus = sql<TemuProductRow["saleStatus"]>`case
     when ${temuProducts.skcStatus} in (1, 11) then
       case when ${temuProducts.removeStatus} = 1 then 'unknown' else 'on' end
@@ -628,6 +635,8 @@ async function loadTemuProducts(
     conds.push(
       sql`(${temuProducts.skcStatus} is null or ${temuProducts.skcStatus} not in (1, 11))`,
     )
+  } else if (sale === "stopped") {
+    conds.push(replenishmentStopped)
   } else if (sale === "hot") {
     // 热销：各店每 SKC 最新销售批次 overview.hotTag='true'（口径同展开面板 🔥 标记）
     const hotSq = db
@@ -729,6 +738,7 @@ async function loadTemuProducts(
     id: temuProducts.id,
     goodsId: temuProducts.goodsId,
     saleStatus,
+    replenishmentStopped,
     productSkcId: temuProducts.productSkcId,
     storeId: temuProducts.storeId,
     productId: temuProducts.productId,
@@ -2593,7 +2603,7 @@ export async function unsetPriorityShipAction(input: {
 
 // ---------- 停止补货链接标记（本地自建，迁移 0098；官方无对应接口） ----------
 
-/** 停止补货链接集合（商品信息页设置菜单/备货页标记列/自动操作双弹窗共用） */
+/** 停止补货链接集合（备货页标记列/自动操作双弹窗共用） */
 export async function getStopReplenishLinksAction(
   storeId?: string,
 ): Promise<{ skcIds: string[] }> {
@@ -2651,6 +2661,7 @@ export async function setStopReplenishAction(input: {
         createdBy: ctx.user.id,
       },
     })
+  invalidateTemuCache(enterpriseId, undefined, "products")
   revalidatePath("/temu")
   return { ok: true }
 }
@@ -2675,6 +2686,7 @@ export async function unsetStopReplenishAction(input: {
         eq(temuStopReplenishLinks.productSkcId, skcId),
       ),
     )
+  invalidateTemuCache(enterpriseId, undefined, "products")
   revalidatePath("/temu")
   return { ok: true }
 }

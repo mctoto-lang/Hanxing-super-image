@@ -26,7 +26,7 @@ import {
   type TemuOverview,
 } from "@/server/actions/temu"
 import { getTemuShipStatsAction } from "@/server/actions/temu-ship"
-import { temuListQuerySchema } from "@/server/schemas/temu"
+import { temuListQuerySchema, type TemuListQuery } from "@/server/schemas/temu"
 import { getTemuAdPlansAction } from "@/server/actions/temu-workbench"
 import { NoPermission } from "@/components/shared/no-permission"
 import { TemuPriceReviewPanel } from "@/components/temu/price-review-panel"
@@ -106,21 +106,12 @@ export default async function TemuPage({
 
   const sp = await searchParams
   const pick = (k: string) => (Array.isArray(sp[k]) ? sp[k][0] : sp[k]) as string | undefined
-  // 在售筛选缺省"在售"；sale=all 为显式"全部"（哨兵值，避免选了全部又被缺省值覆盖）；
-  // hot/stagnant 为热销/滞销口径（服务端 loadTemuProducts 分支处理）
-  const saleRaw = pick("sale")
-  const sale =
-    saleRaw === "all"
-      ? undefined
-      : saleRaw === "off" || saleRaw === "hot" || saleRaw === "stagnant"
-        ? saleRaw
-        : "on"
   const query = temuListQuerySchema.parse({
     tab: pick("tab") ?? "overview",
     store: pick("store") || undefined,
     q: pick("q") || undefined,
     qf: pick("qf") || undefined,
-    sale,
+    sale: pick("sale"),
     page: pick("page") || 1,
     range: pick("range") || undefined,
     sort: pick("sort") || undefined,
@@ -264,7 +255,7 @@ export default async function TemuPage({
           <OverviewTab overview={overview} storeId={query.store} appId={validApp} />
         )}
         {activeTab === "products" && (
-          <ProductsTab query={{ ...query, app: validApp }} saleAll={saleRaw === "all"} />
+          <ProductsTab query={{ ...query, app: validApp }} />
         )}
         {activeTab === "publish" && (
           <TemuPublishPanel
@@ -426,15 +417,7 @@ async function OverviewTab({
 
 // ---------- 商品 ----------
 
-async function ProductsTab({
-  query,
-  saleAll,
-}: {
-  query: { store?: string; q?: string; qf?: string; page: number; sale?: 'on' | 'off' | 'hot' | 'stagnant'; sort?: string; app?: string }
-  /** URL 显式携带 sale=all（全部状态）：query.sale 为 undefined，与「URL 无
-   *  sale 参数的缺省在售」两种语义靠该标志区分，切排序/搜索时才不丢筛选 */
-  saleAll: boolean
-}) {
+async function ProductsTab({ query }: { query: TemuListQuery }) {
   // 首屏 20 条 + 对应销量/库存/趋势序列；后续页由 ProductsInfiniteTable 下滑自动加载
   const { rows, salesInfo, total } = await getTemuProductsPageAction(query.store, query.q, query.sale, 1, query.sort, query.qf, query.app)
   return (
@@ -445,8 +428,7 @@ async function ProductsTab({
         <CardTitle className="text-base">商品（{total}）</CardTitle>
         <TemuProductsSaleFilter
           app={query.app}
-          current={query.sale}
-          saleAll={saleAll}
+          current={query.sale ?? "all"}
           store={query.store}
           q={query.q}
           qf={query.qf}
@@ -458,10 +440,9 @@ async function ProductsTab({
             可视区宽才有右移余量（与表头 sticky 吸附同理）——直接挂 CardContent 下
             包含块=可视宽，横滚时按钮会随内容漂出可视区 */}
         <div className="w-max min-w-full">
-          {/* key 随筛选变：组件内部 useState(initialRows) 不随 props 重置，
-              筛选/搜索/排序/切店后必须重建才载入新数据（否则停留旧列表直到手动刷新） */}
+          {/* 筛选变化或在停止补货列表取消标记后，从新的首屏重新分页，避免偏移量变化导致漏行。 */}
           <ProductsInfiniteTable
-            key={`${query.store ?? "all"}|${query.app ?? "all"}|${query.q ?? ""}|${query.qf ?? ""}|${query.sale ?? ""}|${query.sort ?? "listed"}`}
+            key={JSON.stringify([query.store, query.app, query.q, query.qf, query.sale, query.sort, query.sale === "stopped" ? total : null])}
             store={query.store}
             q={query.q}
             qf={query.qf}

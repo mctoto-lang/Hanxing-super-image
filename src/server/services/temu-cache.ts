@@ -63,11 +63,13 @@ export async function temuCached<T>(
 /** 失效企业全部 Temu 面板缓存（ingest 写入 / 店铺管理变更后调用）。
  *  storeId 提供时收敛为只失效该店键（键约定 {enterpriseId}:{scope}:{storeId}[:后缀]，
  *  第 2 段精确匹配）：单店写操作（如广告）全企业失效会连带其他店的 5 分钟缓存，
- *  写后全店视图逐店重拉 detail.query 可达分钟级 */
-export function invalidateTemuCache(enterpriseId: string, storeId?: string): void {
+ *  写后全店视图逐店重拉 detail.query 可达分钟级。
+ *  scope 可单独失效一类查询，如商品标记同时影响单店、主体和全部店铺的商品列表。 */
+export function invalidateTemuCache(enterpriseId: string, storeId?: string, scope?: string): void {
   const prefix = `${enterpriseId}:`
   for (const key of new Set([...cache.keys(), ...inflight.keys()])) {
     if (!key.startsWith(prefix)) continue
+    if (scope != null && !key.startsWith(`${prefix}${scope}:`)) continue
     if (storeId != null && key.slice(prefix.length).split(":")[1] !== storeId) continue
     cache.delete(key)
     inflight.delete(key)

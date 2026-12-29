@@ -48,6 +48,7 @@ import {
 import {
   Select,
   SelectContent,
+  SelectField,
   SelectItem,
   SelectTrigger,
   SelectValue,
@@ -70,7 +71,6 @@ import {
   getPriorityShipLinksAction,
   setPriorityShipAction,
   unsetPriorityShipAction,
-  getStopReplenishLinksAction,
   setStopReplenishAction,
   unsetStopReplenishAction,
   getTemuSettingsAction,
@@ -326,20 +326,25 @@ function StagnantThresholdButton() {
   )
 }
 
-/** 商品信息工具行：防抖搜索（输入即搜）+ 在售/热销/滞销筛选 + 排序（URL 驱动，与切店下拉同交互） */
+const saleItems: { value: TemuSaleFilter | "all"; label: string }[] = [
+  { value: "all", label: "全部状态" },
+  { value: "on", label: "在售" },
+  { value: "off", label: "未上架" },
+  { value: "hot", label: "热销" },
+  { value: "stagnant", label: "滞销" },
+  { value: "stopped", label: "停止补货链接" },
+]
+
+/** 商品信息工具行：搜索、状态筛选和排序共用 URL 参数。 */
 export function TemuProductsSaleFilter({
   current,
-  saleAll = false,
   store,
   app,
   q,
   qf,
   sort,
 }: {
-  current?: string
-  /** URL 显式携带 sale=all（页面把 saleRaw==="all" 下传）：current 为 undefined
-   *  时区分「全部状态」与「URL 无 sale 参数的缺省在售」两种语义 */
-  saleAll?: boolean
+  current: TemuSaleFilter | "all"
   store?: string
   app?: string
   q?: string
@@ -347,15 +352,6 @@ export function TemuProductsSaleFilter({
   sort?: string
 }) {
   const router = useRouter()
-  // "全部"用哨兵 sale=all 显式携带：URL 无 sale 参数时页面缺省"在售"
-  const ALL = "all"
-  const saleItems = [
-    { value: ALL, label: "全部状态" },
-    { value: "on", label: "在售" },
-    { value: "off", label: "未上架" },
-    { value: "hot", label: "热销" },
-    { value: "stagnant", label: "滞销" },
-  ]
   const sortItems = [
     { value: "listed", label: "创建时间" },
     { value: "today", label: "今日销量" },
@@ -371,7 +367,7 @@ export function TemuProductsSaleFilter({
   const [searchKeyword, setSearchKeyword] = React.useState(q ?? "")
 
   /** 组 URL：q/qf/sale/sort 任意变化都重置回第 1 页（page 参数本就不携带） */
-  const push = (next: { q?: string; qf?: string; sale?: string; sort?: string }) => {
+  const push = (next: { q?: string; qf?: string; sale?: TemuSaleFilter | "all"; sort?: string }) => {
     const p = new URLSearchParams({ tab: "products" })
     if (app) p.set("app", app)
     if (store) p.set("store", store)
@@ -379,14 +375,7 @@ export function TemuProductsSaleFilter({
     if (qVal) p.set("q", qVal)
     const qfVal = next.qf !== undefined ? next.qf : qf
     if (qfVal && qfVal !== "all") p.set("qf", qfVal)
-    const saleVal = next.sale !== undefined ? next.sale : current
-    if (saleVal === ALL || saleVal === "on" || saleVal === "off" || saleVal === "hot" || saleVal === "stagnant") {
-      p.set("sale", saleVal)
-    }
-    // 切排序/提交搜索时 next.sale 不带、current 为 undefined：若用户显式
-    // 选过「全部状态」（URL sale=all）须保留，否则参数丢失、页面回落缺省
-    // "在售"；URL 本无 sale 参数（缺省在售）则保持缺省，不写 sale 参数
-    else if (saleVal === undefined && saleAll) p.set("sale", ALL)
+    p.set("sale", next.sale ?? current)
     const sortVal = next.sort !== undefined ? next.sort : currentSort
     p.set("sort", sortVal)
     router.push(`/temu?${p.toString()}`)
@@ -404,28 +393,13 @@ export function TemuProductsSaleFilter({
         className="w-80"
       />
       <StagnantThresholdButton />
-      <Select
+      <SelectField
+        label="状态筛选"
         items={saleItems}
-        value={
-          current === "on" || current === "off" || current === "hot" || current === "stagnant"
-            ? current
-            : ALL
-        }
-        onValueChange={(v) => {
-          if (v) push({ sale: v })
-        }}
-      >
-        <SelectTrigger className="h-8 w-28 text-xs" aria-label="状态筛选">
-          <SelectValue placeholder="全部状态" />
-        </SelectTrigger>
-        <SelectContent>
-          {saleItems.map((it) => (
-            <SelectItem key={it.value} value={it.value}>
-              {it.label}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+        value={current}
+        onValueChange={sale => push({ sale })}
+        className="h-8 w-32 text-xs"
+      />
       <Select
         items={sortItems}
         value={currentSort}
@@ -793,8 +767,6 @@ export function ProductsInfiniteTable({
   const [expanded, setExpanded] = React.useState<Set<string>>(new Set())
   /** 优先发货链接集合（temu_priority_link 本地标记；进页拉一次，set/unset 后本地增删） */
   const [prioritySkcs, setPrioritySkcs] = React.useState<Set<string>>(new Set())
-  /** 停止补货链接集合（temu_stop_replenish_link 本地标记；同优先发货口径） */
-  const [stoppedSkcs, setStoppedSkcs] = React.useState<Set<string>>(new Set())
   /** 换图片弹窗目标行（null=关） */
   const [editImagesRow, setEditImagesRow] = React.useState<TemuProductRow | null>(null)
   /** 换视频弹窗目标行（null=关） */
@@ -807,11 +779,6 @@ export function ProductsInfiniteTable({
         if (!cancelled) setPrioritySkcs(new Set(r.skcIds))
       })
       .catch(() => {}) // 网络层异常静默（标记集保持空 = 全部未标记）
-    void getStopReplenishLinksAction(store)
-      .then((r) => {
-        if (!cancelled) setStoppedSkcs(new Set(r.skcIds))
-      })
-      .catch(() => {})
     return () => {
       cancelled = true
     }
@@ -874,7 +841,7 @@ export function ProductsInfiniteTable({
   }
 
   const toggleStopped = async (r: TemuProductRow) => {
-    const isStopped = stoppedSkcs.has(r.productSkcId)
+    const isStopped = r.replenishmentStopped
     const res = isStopped
       ? await unsetStopReplenishAction({ storeId: r.storeId ?? "", productSkcId: r.productSkcId })
       : await setStopReplenishAction({
@@ -884,12 +851,9 @@ export function ProductsInfiniteTable({
           productName: r.productName,
         })
     if (res.ok) {
-      setStoppedSkcs((prev) => {
-        const next = new Set(prev)
-        if (isStopped) next.delete(r.productSkcId)
-        else next.add(r.productSkcId)
-        return next
-      })
+      setRows(prev => sale === "stopped" && isStopped
+        ? prev.filter(row => row.id !== r.id)
+        : prev.map(row => row.id === r.id ? { ...row, replenishmentStopped: !isStopped } : row))
       toast.success(
         isStopped
           ? "已取消停止补货"
@@ -1113,7 +1077,7 @@ export function ProductsInfiniteTable({
                         <TooltipContent className="text-xs">热销款（销售管理标记）</TooltipContent>
                       </Tooltip>
                     )}
-                    {stoppedSkcs.has(r.productSkcId) && (
+                    {r.replenishmentStopped && (
                       <Tooltip>
                         <TooltipTrigger className="cursor-default text-rose-500" aria-label="该链接已设置停止补货">
                           <Ban className="size-3.5" aria-hidden="true" />
@@ -1199,7 +1163,7 @@ export function ProductsInfiniteTable({
                         row={r}
                         isPriority={prioritySkcs.has(r.productSkcId)}
                         onTogglePriority={() => void togglePriority(r)}
-                        isStopped={stoppedSkcs.has(r.productSkcId)}
+                        isStopped={r.replenishmentStopped}
                         onToggleStopped={() => void toggleStopped(r)}
                         onEditImages={() => setEditImagesRow(r)}
                         onEditVideo={() => setEditVideoRow(r)}
@@ -1214,7 +1178,7 @@ export function ProductsInfiniteTable({
           {rows.length === 0 && (
             <TableRow>
               <TableCell colSpan={13} className="h-20 text-center text-muted-foreground">
-                暂无数据：店铺完成一次官方 API 同步后自动出现
+                {sale === "stopped" ? "当前筛选条件下没有停止补货链接" : "暂无数据：店铺完成一次官方 API 同步后自动出现"}
               </TableCell>
             </TableRow>
           )}
