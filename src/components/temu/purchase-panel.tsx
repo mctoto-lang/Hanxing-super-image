@@ -41,10 +41,11 @@ import {
   cancelTemuPurchaseOrdersAction,
   type TemuPurchaseOrderRow,
 } from "@/server/actions/temu-fulfillment"
-import { addShipStagingAction, getShipInventoryRefAction } from "@/server/actions/temu-ship"
+import { addShipStagingAction } from "@/server/actions/temu-ship"
 import { getPriorityShipLinksAction, getStopReplenishLinksAction } from "@/server/actions/temu"
 import { AutoApplyDialog, AutoJoinDialog, type AutoStockStore } from "./auto-stock-dialogs"
-import { loadPurchaseView, purchaseRequestError } from "./purchase-query"
+import { loadInvRef, loadPurchaseView, purchaseRequestError } from "./purchase-query"
+import { canJoinStage } from "@/lib/temu/purchase-orders"
 import { ProductNameCell, EmptyHint } from "@/components/temu/products-table"
 import { TemuSearchBar, type SearchBarField } from "@/components/temu/search-bar"
 import { TruncTip } from "@/components/temu/trunc-tip"
@@ -61,7 +62,7 @@ import { formatDateTime as fmtTs } from "@/lib/datetime"
  * 备货工作台（官方 bg.glo.purchaseorder.get / bg.glo.purchaseorder.cancel 实时拉取）：
  * - 列表：状态预设筛选（默认待办=待接单+已接单待发货）、货号、SKU 建议量/下单量、时效与标记
  * - 取消（仅早期状态，二次确认）；「自动操作」双弹窗（VMI 申报探测 / 一键创建发货单，均库存联动）
- * 写操作限企业管理员（action 内强制），取消走二次确认。
+ * 写操作复核备货页权限和行级店铺归属，取消走二次确认。
  */
 
 const STATUS_OPTIONS = [
@@ -71,8 +72,7 @@ const STATUS_OPTIONS = [
   { value: "all", label: "全部状态" },
 ]
 
-/** 备货类型筛选（客户端过滤已拉取行；stockingType 为出参，官方无入参过滤）：
- *  仅常规/海外两档切换，默认常规备货 */
+/** 每次只向 PA 请求所选类型。 */
 const STOCKING_TYPE_OPTIONS = [
   { value: "0", label: "常规备货" },
   { value: "1", label: "海外备货" },
@@ -89,13 +89,6 @@ const PURCHASE_SEARCH_FIELDS: SearchBarField[] = [
 /** 可取消状态：待接单/已接单待发货（官方业务门槛，实测送货后报 100000002） */
 function cancellable(row: TemuPurchaseOrderRow): boolean {
   return row.status === 0 || row.status === 1
-}
-
-/** 可加入发货台（创建发货单第一步）：官方标记 + 已接单状态 + 常规备货（staging.add 门槛；
- *  待接单(0) 无 API 可推进，需在卖家中心接单后才会出现按钮；海外备货(stockingType=1)
- *  勿创建发货单，与 AutoJoinDialog 过滤口径一致） */
-function canJoinStage(row: TemuPurchaseOrderRow): boolean {
-  return row.status === 1 && row.isCanJoinDeliverPlatform && row.stockingType !== 1
 }
 
 /** 取消按钮：同核价调价「拒绝」的红色描边口径（仅图标与文字着色） */
@@ -138,6 +131,8 @@ export function TemuPurchasePanel({
   const [stockType, setStockType] = React.useState("0")
   const [rows, setRows] = React.useState<TemuPurchaseOrderRow[]>([])
   const [total, setTotal] = React.useState(0)
+  const [hasMore, setHasMore] = React.useState(false)
+  const [progress, setProgress] = React.useState("")
   const [error, setError] = React.useState<string | null>(null)
   /** 全部店铺视图下个别店铺失败（未录 token 等）不阻断，展示为部分失败提示 */
   const [partialErrors, setPartialErrors] = React.useState<Array<{ store: string; error: string }>>([])
@@ -177,24 +172,18 @@ export function TemuPurchasePanel({
   }, [])
 
   React.useEffect(() => {
-    const codes = [...new Set(rows.map((r) => r.productSn).filter((c): c is string => Boolean(c)))]
-    if (codes.length === 0) {
-      setInvRef({})
-      return
-    }
-    let cancelled = false
-    // 失败（ok:false 或传输层 reject）同样清空：刷新/换状态后同货号行不残留
-    // 上一批的库存徽章；reject 静默吞掉，避免 unhandled rejection
-    void getShipInventoryRefAction({ store, codes })
-      .then((r) => {
-        if (!cancelled) setInvRef(r.ok ? r.rows : {})
+    setInvRef({})
+    if (!rows.length) return
+    const controller = new AbortController()
+    const { signal } = controller
+    void loadInvRef(store, rows.map(r => r.productSn), signal)
+      .then(ref => {
+        if (!signal.aborted) setInvRef(ref)
       })
       .catch(() => {
-        if (!cancelled) setInvRef({})
+        if (!signal.aborted) toast.warning("库存参考加载失败，请刷新后核对")
       })
-    return () => {
-      cancelled = true
-    }
+    return () => controller.abort()
   }, [rows, store])
 
   React.useEffect(() => {
@@ -205,11 +194,19 @@ export function TemuPurchasePanel({
     setPartialErrors([])
     setRows([])
     setTotal(0)
-    void loadPurchaseView({ store, stores, app, status, signal, onErrors: setPartialErrors })
+    setHasMore(false)
+    setProgress("")
+    setJoining(null)
+    setCanceling(null)
+    void loadPurchaseView({
+      store, stores, app, status, stockingType: stockType === "1" ? 1 : 0,
+      signal, onErrors: setPartialErrors, onProgress: setProgress,
+    })
       .then(r => {
         if (signal.aborted) return
         setRows(r.rows)
         setTotal(r.total)
+        setHasMore(!!r.hasMore)
         setPartialErrors(r.errors)
         setError(r.error)
       })
@@ -220,10 +217,9 @@ export function TemuPurchasePanel({
         if (!signal.aborted) setLoading(false)
       })
     return () => controller.abort()
-  }, [store, stores, status, app, revision])
+  }, [store, stores, status, stockType, app, revision])
 
-  /** 备货类型 + 共享搜索条筛选只作用于展示（拉取仍按状态预设整页取；
-   *  不区分大小写包含匹配，空关键词=全部） */
+  /** 切换类型时不显示上一批结果。关键词只筛选本次已加载的行。 */
   const searchKw = appliedSearch.keyword.trim().toLowerCase()
   const visibleRows = rows.filter(
     (r) =>
@@ -306,9 +302,14 @@ export function TemuPurchasePanel({
         <CardHeader className="flex flex-wrap items-center justify-between gap-3 space-y-0">
           <CardTitle className="text-base">
             备货单（{visibleRows.length}）
-            {total > rows.length && (
+            {loading && progress && (
+              <span role="status" className="ml-2 text-xs font-normal text-muted-foreground">{progress}</span>
+            )}
+            {!loading && (hasMore || total > rows.length) && (
               <span className="ml-1 text-xs font-normal text-muted-foreground">
-                已加载 {rows.length} / 官方共 {total}（含全部备货类型）
+                {store && total > rows.length
+                  ? `已加载 ${rows.length} / 官方共 ${total}`
+                  : `已加载 ${rows.length} 张去重子单，仍有未加载的订单`}
               </span>
             )}
           </CardTitle>
@@ -416,9 +417,7 @@ export function TemuPurchasePanel({
                     <TableCell colSpan={store ? 11 : 12} className="h-20 text-center text-muted-foreground">
                       {searchKw
                         ? "未找到匹配的备货单，可清除关键词后重试"
-                        : rows.length === 0
-                          ? "当前筛选下暂无备货单"
-                          : `当前筛选下暂无备货单（已加载 ${rows.length} 单均为${stockType === "1" ? "常规" : "海外"}备货，可切换备货类型）`}
+                        : "当前筛选下暂无备货单"}
                     </TableCell>
                   </TableRow>
                 )}

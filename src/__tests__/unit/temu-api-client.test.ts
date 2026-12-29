@@ -370,8 +370,8 @@ describe("共享限流", () => {
     expect(buy.keys[4]).toBe(ship.keys[4])
     expect(buy.keys[1]).not.toBe(ship.keys[1])
     expect(buy.keys[1]).toBe(ad.keys[1])
-    expect(buy.args.slice(1)).toEqual([3, 30_000, 360, 400, 550])
-    expect(ad.args.at(-1)).toBe(2500)
+    expect(buy.args.slice(1)).toEqual([3, 30_000, 360, 400, 550, 6300])
+    expect(ad.args.slice(-2)).toEqual([2500, 5000])
     for (const secret of [ctx.appKey, ctx.accessToken, ctx.appSecret, ctx.rateKey]) {
       expect(JSON.stringify(gate.calls)).not.toContain(secret)
     }
@@ -385,9 +385,9 @@ describe("共享限流", () => {
       .mockResolvedValueOnce(errEnvelope(4000004, "requests too frequently"))
     const promise = expect(callTemuApi("bg.glo.purchaseorder.get", {}, { ...CTX, fetchImpl }))
       .rejects.toMatchObject({ errorCode: 4000004, requestId: "req-1" })
-    await vi.advanceTimersByTimeAsync(2999)
+    await vi.advanceTimersByTimeAsync(6299)
     expect(fetchImpl).toHaveBeenCalledTimes(1)
-    await vi.advanceTimersByTimeAsync(6000)
+    await vi.advanceTimersByTimeAsync(12600)
     expect(fetchImpl).toHaveBeenCalledTimes(2)
     await vi.advanceTimersByTimeAsync(1)
     await promise
@@ -401,6 +401,53 @@ describe("共享限流", () => {
       .rejects.toMatchObject({ errorCode: 4000004 })
     expect(fetchImpl).toHaveBeenCalledOnce()
     expect(gate.releases[0][1]).toBe(1)
+  })
+
+  it.each([[4000004, 4000000], [4000000, 4000004], [4000004, 4000004, 4000000]])(
+    "备货混合限频和系统异常保留各自重试机会，成功后只返回当前页", async (...codes) => {
+      vi.useFakeTimers()
+      const fetchImpl = vi.fn()
+      for (const code of codes) fetchImpl.mockResolvedValueOnce(errEnvelope(code, "retry"))
+      fetchImpl.mockResolvedValueOnce(okEnvelope({ total: 11 }))
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+      const request = callTemuApi("bg.glo.purchaseorder.get", {
+        pageNo: 2, pageSize: 10, stockingType: 0, statusList: [0, 1],
+      }, { ...CTX, fetchImpl })
+      await vi.advanceTimersByTimeAsync(24_000)
+      await expect(request).resolves.toMatchObject({ success: true, result: { total: 11 } })
+      expect(fetchImpl).toHaveBeenCalledTimes(codes.length + 1)
+      for (const [, init] of fetchImpl.mock.calls) {
+        expect(JSON.parse(init.body)).toMatchObject({ pageNo: 2, stockingType: 0, statusList: [0, 1] })
+      }
+      expect(gate.calls.every(c => c.args.at(-2) === 6300)).toBe(true)
+      expect(warn).toHaveBeenCalledWith("[temu-purchase] 查询未完成", expect.objectContaining({
+        pageNo: 2, stockingType: 0, attempt: 1, errorCode: codes[0], requestId: "req-1",
+      }))
+      for (const secret of [CTX.appKey, CTX.appSecret, CTX.accessToken]) {
+        expect(JSON.stringify(warn.mock.calls)).not.toContain(secret)
+      }
+    },
+  )
+
+  it("备货读响应体超时、网关 504 只重试一次，取消后不再发送", async () => {
+    vi.useFakeTimers()
+    const type = "bg.glo.purchaseorder.get"
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(new Response("{", { status: 200 }))
+      .mockResolvedValueOnce(new Response(null, { status: 504 }))
+      .mockResolvedValueOnce(errEnvelope(4000004, "limited"))
+    const request = expect(callTemuApi(type, { stockingType: 1 }, { ...CTX, fetchImpl }))
+      .rejects.toMatchObject({ httpStatus: 504 })
+    await vi.advanceTimersByTimeAsync(1500)
+    await request
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    const controller = new AbortController()
+    const second = expect(callTemuApi(type, { stockingType: 1 }, { ...CTX, fetchImpl, signal: controller.signal }))
+      .rejects.toMatchObject({ name: "AbortError" })
+    await vi.advanceTimersByTimeAsync(500)
+    controller.abort()
+    await second
+    expect(fetchImpl).toHaveBeenCalledTimes(3)
   })
 
   it("只有 HTTP 429 时共享冷却，不伪造业务拒绝或解除发货防重", async () => {
@@ -511,6 +558,18 @@ describe("共享限流", () => {
     expect(gate.calls.length).toBeGreaterThan(10)
     expect(gate.releases).toHaveLength(1)
     expect(onEvent).not.toHaveBeenCalled()
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it("备货排队超过上限只返回队列超时信号，未发送请求且不会占用网关补试次数", async () => {
+    vi.useFakeTimers()
+    gate.evalImpl = async () => 6300
+    const fetchImpl = vi.fn()
+    const result = expect(callTemuApi("bg.glo.purchaseorder.get", { pageNo: 1, stockingType: 0 }, { ...CTX, fetchImpl }))
+      .rejects.toMatchObject({ name: "TemuQueueTimeoutError" })
+    await vi.advanceTimersByTimeAsync(30_100)
+    await result
+    expect(gate.releases).toHaveLength(1)
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 

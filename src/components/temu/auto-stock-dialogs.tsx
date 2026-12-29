@@ -45,11 +45,11 @@ import {
   autoStockingLinkAction,
   type TemuStockableRow,
   type TemuStockApplyBatchResult,
-  type TemuPurchaseOrderRow,
 } from "@/server/actions/temu-fulfillment"
-import { addShipStagingAction, getShipInventoryRefAction } from "@/server/actions/temu-ship"
+import { addShipStagingAction } from "@/server/actions/temu-ship"
 import { getStopReplenishLinksAction } from "@/server/actions/temu"
-import { loadPurchaseView, purchaseRequestError } from "./purchase-query"
+import { loadInvRef, loadPurchaseView, purchaseRequestError } from "./purchase-query"
+import { canJoinStage, prepareJoinRows, type PurchaseInventory } from "@/lib/temu/purchase-orders"
 import { EmptyHint } from "@/components/temu/products-table"
 import { TruncTip } from "@/components/temu/trunc-tip"
 import { TableSkeletonRows } from "@/components/temu/table-skeleton"
@@ -68,10 +68,6 @@ import { temuImageSrc } from "@/lib/temu/image"
  * 2026-11-12 口径：停止补货（商品信息页本地标记）与本地库存=0 的行不再隐藏——置顶显示、
  * 不可勾选（可申报上限/库存核对列徽标提示原因，保证用户可见不可操作），主表手动操作不受影响。
  */
-
-/** 库存参考（货号 → 库存合计 + 已创建未装箱占用；服务端归一化货号匹配；
- *  超过单次上限 200 个货号时分块串行拉取合并，避免尾部货号被静默丢弃） */
-type InvRef = Record<string, { totalQty: number; pendingUnpacked: number }>
 
 /** 店铺简要（page 侧 enabledStores 透传；全部店铺扇出用） */
 export interface AutoStockStore {
@@ -95,17 +91,6 @@ const DIALOG_SCROLL_CLS =
  *  注意直接工具类（无 [&_thead]: 变体）：本类挂在 thead 自身，变体会去找后代 thead 永不匹配。 */
 const DIALOG_HEADER_CLS = `${TEMU_TABLE_HEADER_CLASS} [&_th]:bg-muted [box-shadow:0_-12px_0_0_var(--color-muted)]`
 const DIALOG_CONTENT_CLS = "flex max-h-[85vh] flex-col overflow-y-hidden sm:max-w-3xl"
-
-async function loadInvRef(store: string | undefined, codes: Array<string | null | undefined>): Promise<InvRef> {
-  const list = [...new Set(codes.filter((c): c is string => !!c))]
-  const map: InvRef = {}
-  for (let i = 0; i < list.length; i += 200) {
-    const r = await getShipInventoryRefAction({ ...(store ? { store } : {}), codes: list.slice(i, i + 200) })
-    if (!r.ok) throw new Error(r.error)
-    Object.assign(map, r.rows)
-  }
-  return map
-}
 
 /** 表头三态全选 Checkbox（作用域=传入行键集合） */
 function SelectAllCheckbox({
@@ -198,7 +183,7 @@ export function AutoApplyDialog({
   onApplied: () => void
 }) {
   const [rows, setRows] = React.useState<StockRow[]>([])
-  const [invMap, setInvMap] = React.useState<InvRef>({})
+  const [invMap, setInvMap] = React.useState<PurchaseInventory>({})
   /** 停止补货链接集合（商品信息页设置菜单打的本地标记；集合含全部店）：行禁选+置顶 */
   const [stoppedSkcs, setStoppedSkcs] = React.useState<Set<string>>(new Set())
   const [error, setError] = React.useState<string | null>(null)
@@ -954,15 +939,16 @@ export function AutoJoinDialog({
   onCreated: () => void
 }) {
   const router = useRouter()
-  const [rows, setRows] = React.useState<TemuPurchaseOrderRow[]>([])
-  const [invMap, setInvMap] = React.useState<InvRef>({})
-  /** 停止补货链接集合（商品信息页设置菜单打的本地标记；集合含全部店）：行禁选+置顶 */
-  const [stoppedSkcs, setStoppedSkcs] = React.useState<Set<string>>(new Set())
+  const [{ rows, shortageRows }, setList] = React.useState<ReturnType<typeof prepareJoinRows>>({
+    rows: [], shortageRows: [],
+  })
   const [error, setError] = React.useState<string | null>(null)
   const [partialErrors, setPartialErrors] = React.useState<Array<{ store: string; error: string }>>([])
   const [loading, setLoading] = React.useState(true)
   /** 勾选行（子单号；初始默认全选，批量加入仅提交勾选行） */
   const [selected, setSelected] = React.useState<Set<string>>(new Set())
+  const [queryProgress, setQueryProgress] = React.useState("")
+  const [hasMore, setHasMore] = React.useState(false)
   /** 加入结果（子单号 → 成功 / 失败原因） */
   const [statusBySn, setStatusBySn] = React.useState<Record<string, { ok: boolean; deliveryOrderSn?: string; error?: string }>>({})
   const [applying, startApplying] = React.useTransition()
@@ -976,42 +962,41 @@ export function AutoJoinDialog({
   React.useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
+    // 重新查询期间和查询失败后，不允许提交上一轮的店铺或勾选项。
+    setLoading(true)
+    setList({ rows: [], shortageRows: [] })
+    setSelected(new Set())
+    setConfirming(false)
+    setStatusBySn({})
+    setPartialErrors([])
+    setError(null)
+    setQueryProgress("")
+    setHasMore(false)
     void (async () => {
       try {
         // 可加入发货台 = 已接单待发货(status=1) + 官方可加入发货台标记 + 常规备货
         // （海外备货勿创建/发货——顶部红色横幅警示，弹窗备货类型筛选固定常规且海外禁选）
-        const r = await loadPurchaseView({ store, stores, app, status: "todo", signal, onErrors: setPartialErrors })
+        const r = await loadPurchaseView({
+          store, stores, app, status: "todo", stockingType: 0, signal,
+          onErrors: setPartialErrors, onProgress: setQueryProgress,
+        })
         if (signal.aborted) return
+        setQueryProgress("")
+        setHasMore(!!r.hasMore || r.total > r.rows.length)
         setPartialErrors(r.errors)
         if (r.error) {
           setError(r.error)
           return
         }
-        const candidates = r.rows.filter(
-          (x) => x.status === 1 && x.isCanJoinDeliverPlatform && x.stockingType !== 1,
-        )
+        const candidates = r.rows.filter(canJoinStage)
         const [ref, stopped] = await Promise.all([
-          loadInvRef(store, candidates.map((x) => x.productSn)),
+          loadInvRef(store, candidates.map((x) => x.productSn), signal),
           getStopReplenishLinksAction(),
         ])
         if (signal.aborted) return
-        setStoppedSkcs(new Set(stopped.skcIds))
-        // 库存联动：带货号的备货单入列（本地库存=0 与停止补货行不隐藏——置顶禁选，
-        // 库存核对列徽标提示，保证用户可见不可操作）
-        const filtered = candidates.filter((x) => !!x.productSn)
-        setRows(filtered)
-        setInvMap(ref)
-        // 默认勾选排除库存不足行（同货号合并需求口径与 shortageOf 一致）；可手动勾选/全选。
-        const demand = new Map<string, number>()
-        for (const x of filtered)
-          demand.set(x.productSn!, (demand.get(x.productSn!) ?? 0) + Math.max(0, x.purchaseTotal ?? 0))
-        const shortSn = (sn: string) => {
-          const v = ref[sn]
-          return !!v && (demand.get(sn) ?? 0) + v.pendingUnpacked > v.totalQty
-        }
-        setSelected(
-          new Set(filtered.filter((x) => !shortSn(x.productSn!)).map((x) => x.subPurchaseOrderSn)),
-        )
+        const list = prepareJoinRows(candidates, ref, new Set(stopped.skcIds))
+        setList(list)
+        setSelected(new Set(list.rows.filter(r => !r.block && !r.shortage).map(r => r.subPurchaseOrderSn)))
       } catch (err) {
         if (!signal.aborted) setError(purchaseRequestError(err))
       } finally {
@@ -1024,64 +1009,10 @@ export function AutoJoinDialog({
     }
   }, [store, stores, app])
 
-  /** 行禁选原因：停止补货（商品信息页本地标记）优先于本地库存=0；null=可选 */
-  const blockReason = (r: TemuPurchaseOrderRow): "stopped" | "nostock" | null => {
-    if (r.productSkcId != null && stoppedSkcs.has(r.productSkcId)) return "stopped"
-    if ((invMap[r.productSn ?? ""]?.totalQty ?? 0) <= 0) return "nostock"
-    return null
-  }
-  const rankOf = (r: TemuPurchaseOrderRow) => {
-    const b = blockReason(r)
-    return b === "stopped" ? 0 : b === "nostock" ? 1 : 2
-  }
-  // 展示排序：禁选行置顶（停止补货 → 已无库存），可选行维持原序（保证可见不可操作）
+  // 禁选行置顶。中止后重新开始时，已经加入成功的子单不能再次提交。
+  const rankOf = (r: typeof rows[number]) => r.block === "stopped" ? 0 : r.block === "nostock" ? 1 : 2
   const orderedRows = [...rows].sort((a, b) => rankOf(a) - rankOf(b))
-  const checkableRows = rows.filter((r) => blockReason(r) == null)
-
-  // 初始默认勾选不读停止补货集合/禁选口径（行加载与其异步晚到无顺序保证）：禁选行
-  // 到位后修剪勾选集，消除「红徽章·不可加入 + 勾选态禁用」矛盾展示与 footer 计数
-  // 虚高（提交另有 joinable 硬过滤兜底，此处只管展示口径）
-  React.useEffect(() => {
-    setSelected((s) => {
-      if (s.size === 0) return s
-      const n = new Set(s)
-      let changed = false
-      for (const r of rows) {
-        if (n.has(r.subPurchaseOrderSn) && blockReason(r) != null) {
-          n.delete(r.subPurchaseOrderSn)
-          changed = true
-        }
-      }
-      return changed ? n : s
-    })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rows, stoppedSkcs, invMap])
-
-  /** 同货号合并需求（本弹窗各单下单量 + 已创建未装箱占用）对库存的缺口——
-   *  只累计可选行（禁选行不会提交，计入会让同货号可选行误报库存不足） */
-  const demandBySn = React.useMemo(() => {
-    const m = new Map<string, number>()
-    for (const r of checkableRows)
-      m.set(r.productSn!, (m.get(r.productSn!) ?? 0) + Math.max(0, r.purchaseTotal ?? 0))
-    return m
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rows, invMap, stoppedSkcs])
-
-  const shortageOf = (sn: string): number => {
-    const ref = invMap[sn]
-    if (!ref) return 0
-    const demand = (demandBySn.get(sn) ?? 0) + ref.pendingUnpacked
-    return demand > ref.totalQty ? demand - ref.totalQty : 0
-  }
-
-  const shortageRows = React.useMemo(
-    () => [...new Set(rows.map((r) => r.productSn!))].filter((sn) => shortageOf(sn) > 0),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rows, invMap],
-  )
-
-  // 全选/半选只作用于可选行（停止补货/本地库存=0 置顶禁选）；joinable 提交前
-  // 硬过滤可选行——停止补货集合异步晚到时初始勾选可能误含禁选行，此处兜底
+  const checkableRows = rows.filter(r => !r.block && !statusBySn[r.subPurchaseOrderSn]?.ok)
   const allChecked = checkableRows.length > 0 && checkableRows.every((r) => selected.has(r.subPurchaseOrderSn))
   const someChecked = checkableRows.some((r) => selected.has(r.subPurchaseOrderSn))
   // 部分勾选（半选「-」态）或全选时点击 = 取消全部（同 TEMU 主表/库存面板口径）
@@ -1196,7 +1127,7 @@ export function AutoJoinDialog({
         </DialogHeader>
 
         <div className="flex items-center gap-2">
-          {/* 备货类型筛选：官方无入参过滤，客户端口径固定常规；海外备货当前不可选（暂无海外备货计划） */}
+          {/* 仅请求常规备货，海外备货不参与批量加入。 */}
           <Select value="0" onValueChange={() => {}}>
             <SelectTrigger className="h-8 w-32 text-xs" aria-label="备货类型筛选">
               <SelectValue>常规备货</SelectValue>
@@ -1210,6 +1141,8 @@ export function AutoJoinDialog({
           </Select>
           <span className="text-xs text-muted-foreground">加入发货台不需要物流商/重量（创建发货单/装箱时才需要）</span>
         </div>
+        {loading && queryProgress && <p role="status" className="text-xs text-muted-foreground">{queryProgress}</p>}
+        {!loading && hasMore && <p className="text-xs text-amber-700 dark:text-amber-400">部分订单尚未加载，本次仅处理列表内勾选的常规备货单。</p>}
 
         {partialErrors.length > 0 && (
           <p className="rounded-md bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-400">
@@ -1244,11 +1177,9 @@ export function AutoJoinDialog({
                 </TableRow>
               )}
               {orderedRows.map((r) => {
-                const shortage = shortageOf(r.productSn!)
-                const snDemand = demandBySn.get(r.productSn!) ?? 0
-                const snOrders = rows.filter((x) => x.productSn === r.productSn).length
-                const snPending = invMap[r.productSn!]?.pendingUnpacked ?? 0
-                const block = blockReason(r)
+                const { shortage, snDemand, snOrders, block } = r
+                const snPending = r.ref?.pendingUnpacked ?? 0
+                const joined = statusBySn[r.subPurchaseOrderSn]?.ok
                 return (
                   <TableRow
                     key={r.subPurchaseOrderSn}
@@ -1256,8 +1187,8 @@ export function AutoJoinDialog({
                   >
                     <TableCell>
                       <Checkbox
-                        checked={selected.has(r.subPurchaseOrderSn)}
-                        disabled={applying || block != null}
+                        checked={!joined && selected.has(r.subPurchaseOrderSn)}
+                        disabled={applying || block != null || joined}
                         onCheckedChange={() =>
                           setSelected((s) => {
                             const n = new Set(s)
@@ -1290,7 +1221,7 @@ export function AutoJoinDialog({
                       <span className="text-muted-foreground"> · 下单 </span>
                       {r.purchaseTotal ?? <EmptyHint />}
                     </TableCell>
-                    <TableCell className="tabular-nums">{invMap[r.productSn!]?.totalQty ?? <EmptyHint />}</TableCell>
+                    <TableCell className="tabular-nums">{r.ref?.totalQty ?? <EmptyHint />}</TableCell>
                     <TableCell>
                       {/* 禁选行徽标提示原因（置顶展示，保证用户可见不可操作） */}
                       {block === "stopped" ? (
@@ -1327,7 +1258,7 @@ export function AutoJoinDialog({
                             </TooltipTrigger>
                             <TooltipContent className="max-w-72">
                               该货号本列表共 {snOrders} 单、合计下单 {snDemand} 件，加上已创建未装箱 {snPending} 件，共需{" "}
-                              {snDemand + snPending} 件；本地库存 {invMap[r.productSn!]?.totalQty ?? 0} 件，缺 {shortage} 件
+                              {snDemand + snPending} 件；本地库存 {r.ref?.totalQty ?? 0} 件，缺 {shortage} 件
                             </TooltipContent>
                           </Tooltip>
                         </TooltipProvider>
@@ -1361,7 +1292,7 @@ export function AutoJoinDialog({
               : rows.length > 0
                 ? shortageRows.length > 0
                   ? `已勾选 ${selected.size}/${rows.length}；${shortageRows.length} 个货号库存不足（${shortageRows.join("、")}）`
-                  : `已勾选 ${selected.size}/${rows.length}；全部货号库存充足`
+                  : `已勾选 ${selected.size}/${rows.length}，可选订单库存充足`
                 : ""}
           </span>
           <Button variant="outline" size="sm" onClick={onClose} disabled={applying}>
@@ -1383,7 +1314,7 @@ export function AutoJoinDialog({
               </Button>
             </>
           ) : (
-            <Button size="sm" disabled={joinable.length === 0} onClick={() => setConfirming(true)}>
+            <Button size="sm" disabled={loading || !!error || joinable.length === 0} onClick={() => setConfirming(true)}>
               <Truck className="size-4" />
               批量加入（{joinable.length}）
             </Button>

@@ -243,6 +243,14 @@ describe("备货单查询", () => {
     const read = (query: string) => readPurchaseOrders(new Request("http://localhost/api/temu/purchase-orders?" + query))
     mockSession.userId = ownerId
     expect((await read("status=todo")).status).toBe(400)
+    for (const query of ["stockingType=", "stockingType=2", "pageNo=1", "stockingType=0&pageNo=0",
+      "stockingType=1&pageNo=1.3", "stockingType=0&pageNo=21", "stockingType=0&stockingType=1",
+      "stockingType=0&pageNo=1&pageNo=2"]) {
+      const response = await read(`store=${storeId}&${query}`)
+      expect(response.status).toBe(400)
+      expect(await response.json()).toMatchObject({ ok: false })
+    }
+    expect(await getTemuPurchaseOrdersAction({ pageNo: 1, stockingType: 1 })).toMatchObject({ ok: false })
     for (const query of ["store=bad", `store=${randomUUID()}`, `store=${storeId}&app=${randomUUID()}`, `store=${storeId}&status=bad`]) {
       expect(await (await read(query)).json()).toMatchObject({ ok: false })
     }
@@ -331,6 +339,24 @@ describe("备货单查询", () => {
     expect(empty).toHaveBeenCalledOnce()
   }, 12_000)
 
+  it("拒绝错误总数、零单夹带明细与超长子单号，不缓存或截断后供操作", async () => {
+    mockSession.userId = ownerId
+    const row = PURCHASE_PAGE.subOrderForSupplierList[0]
+    const fetcher = vi.fn()
+    vi.stubGlobal("fetch", fetcher)
+    for (const result of [
+      { total: "invalid", subOrderForSupplierList: [] },
+      { total: 0, subOrderForSupplierList: [row] },
+      { total: 1, subOrderForSupplierList: [{ ...row, subPurchaseOrderSn: "A".repeat(65) }] },
+    ]) {
+      fetcher.mockResolvedValueOnce(Response.json({ success: true, result }))
+      expect(await getTemuPurchaseOrdersAction({ store: storeId })).toMatchObject({
+        ok: false, error: expect.stringContaining("第 1 页"),
+      })
+    }
+    expect(fetcher).toHaveBeenCalledTimes(3)
+  }, 12_000)
+
   it("映射状态/SKU 明细/合计/标记，statusList 预设随请求下发", async () => {
     mockSession.userId = ownerId
     const fn = mockFulfillmentFetch()
@@ -391,7 +417,7 @@ describe("备货单查询", () => {
 
 describe("备货单全部店铺视图", () => {
   it(
-    "逐店扇出合并 + 行级店铺归属 + 无 token 店部分失败不阻断",
+    "逐店查询保留合并发货可见范围，全店按子单号去重，无令牌店部分失败不阻断",
     { timeout: 30_000 },
     async () => {
       mockSession.userId = ownerId
@@ -400,6 +426,7 @@ describe("备货单全部店铺视图", () => {
         .values({
           enterpriseId: entId,
           name: "备货测试店铺B",
+          mallName: "Official B",
           accessTokenEncrypted: encrypt("po-test-token-b"),
           tokenState: "active",
           mallType: "full",
@@ -412,25 +439,34 @@ describe("备货单全部店铺视图", () => {
         mallType: "full",
       })
 
-      const fn = mockFulfillmentFetch()
+      const shared = { ...PURCHASE_PAGE.subOrderForSupplierList[0], supplierName: "official b" }
+      const fn = mockFulfillmentFetch({
+        "bg.glo.purchaseorder.get": { total: 2, subOrderForSupplierList: [shared, PURCHASE_PAGE.subOrderForSupplierList[1]] },
+      })
       vi.stubGlobal("fetch", fn)
       const r = await getTemuPurchaseOrdersAction({ status: "todo" })
       expect(r.ok).toBe(true)
       if (!r.ok) return
-      // 两家有 token 店各回 2 行（mock 同页）→ 合并 4 行；无 token 店进 errors 不阻断
-      expect(r.rows).toHaveLength(4)
-      expect(r.total).toBe(4)
-      expect(new Set(r.rows.map((x) => x.storeName))).toEqual(
-        new Set(["备货测试店铺", "备货测试店铺B"]),
-      )
-      expect(r.rows.every((x) => x.storeId)).toBe(true)
-      expect(r.rows.every((x) => x.storeId === storeId || x.storeId === store2!.id)).toBe(true)
+      // 同一批订单在两家店均可见。本店匹配优先，否则保留排序在前的店铺。
+      expect(r.rows).toMatchObject([
+        { subPurchaseOrderSn: shared.subPurchaseOrderSn, storeId: store2!.id, isSupplierStore: true },
+        { subPurchaseOrderSn: PURCHASE_PAGE.subOrderForSupplierList[1].subPurchaseOrderSn, storeId, isSupplierStore: false },
+      ])
+      expect(r.total).toBe(2)
       expect(r.errors).toEqual([{ store: "无令牌店铺", error: "未录入 access_token" }])
+      const single = await getTemuPurchaseOrdersAction({ store: storeId, status: "todo" })
+      expect(single).toMatchObject({ ok: true, total: 2, rows: [
+        { subPurchaseOrderSn: shared.subPurchaseOrderSn, storeId, isSupplierStore: false }, { storeId },
+      ] })
       // 每家有 token 店各一发查询（无 token 店在调用前被拦）
       const bodies = fn.mock.calls
         .map((c) => (c[1] && c[1]!.body ? JSON.parse(String(c[1]!.body)) : null))
         .filter((b) => b?.type === "bg.glo.purchaseorder.get")
       expect(bodies).toHaveLength(2)
+      for (const body of bodies) {
+        expect(body).not.toHaveProperty("supplierName")
+        expect(body).not.toHaveProperty("supplierIdList")
+      }
       await getTemuPurchaseOrdersAction({ status: "todo", batchPage: 2 })
       const secondBatch = fn.mock.calls.slice(2).map(c => JSON.parse(String(c[1]!.body)))
       expect(secondBatch.map(body => body.pageNo)).toEqual([21, 21])
@@ -1044,3 +1080,50 @@ describe("自动备货（apply 大数值钓上限）", () => {
     expect(r.result.backfillQuantity).toBeUndefined()
     expect(applyCalls).toBe(1)
   })
+
+it("备货工作台单页预算用完后停止请求，不缓存超时结果", async () => {
+  mockSession.userId = ownerId
+  const fetcher = vi.fn()
+  vi.stubGlobal("fetch", fetcher)
+  const timeout = vi.spyOn(AbortSignal, "timeout")
+    .mockReturnValueOnce(AbortSignal.abort(new DOMException("timeout", "TimeoutError")))
+  try {
+    const response = await readPurchaseOrders(new Request(
+      `http://localhost/api/temu/purchase-orders?store=${storeId}&stockingType=0&pageNo=1`,
+    ))
+    expect(await response.json()).toMatchObject({ ok: false, pageTimeout: true, error: expect.stringContaining("超时") })
+    expect(timeout).toHaveBeenCalledWith(42_000)
+    expect(fetcher).not.toHaveBeenCalled()
+  } finally {
+    timeout.mockRestore()
+  }
+})
+
+it("工作台按类型和官方页码独立去重缓存，0 不能被省略，切换类型不串单", async () => {
+  mockSession.userId = ownerId
+  const requests: Record<string, unknown>[] = []
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body))
+    requests.push(body)
+    const total = body.stockingType === 0 ? 11 : 1
+    const start = (body.pageNo - 1) * 10
+    const list = Array.from({ length: Math.min(10, total - start) }, (_, i) => ({
+      ...PURCHASE_PAGE.subOrderForSupplierList[0], stockingType: body.stockingType,
+      subPurchaseOrderSn: `WB-${body.stockingType}-${start + i}`,
+    }))
+    return Response.json({ success: true, result: { total, subOrderForSupplierList: list } })
+  }))
+  const get = async (type: number, page: number) => (await readPurchaseOrders(new Request(
+    `http://localhost/api/temu/purchase-orders?store=${storeId}&stockingType=${type}&pageNo=${page}`,
+  ))).json()
+  const [first, same] = await Promise.all([get(0, 1), get(0, 1)])
+  expect(first).toEqual(same)
+  expect(first).toMatchObject({ ok: true, total: 11, hasMore: true })
+  expect(first.rows).toHaveLength(10)
+  expect(await get(0, 2)).toMatchObject({ ok: true, hasMore: false, rows: [{ subPurchaseOrderSn: "WB-0-10", stockingType: 0 }] })
+  expect(await get(1, 1)).toMatchObject({ ok: true, total: 1, hasMore: false, rows: [{ subPurchaseOrderSn: "WB-1-0", stockingType: 1 }] })
+  expect(await get(0, 1)).toEqual(first)
+  expect(requests.map(q => [q.stockingType, q.pageNo, q.pageSize, q.statusList])).toEqual([
+    [0, 1, 10, [0, 1]], [0, 2, 10, [0, 1]], [1, 1, 10, [0, 1]],
+  ])
+}, 30_000)

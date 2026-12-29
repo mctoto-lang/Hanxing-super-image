@@ -96,6 +96,7 @@ function purchaseOrders(params: Record<string, unknown>) {
       }
     })
     .filter((row) => statusList.length === 0 || statusList.includes(row.status))
+    .filter((row) => params.stockingType == null || row.stockingType === params.stockingType)
   const start = (pageNo - 1) * pageSize
   return { total: rows.length, subOrderForSupplierList: rows.slice(start, start + pageSize) }
 }

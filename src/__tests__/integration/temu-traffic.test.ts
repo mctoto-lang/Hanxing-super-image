@@ -38,13 +38,13 @@ describe("TEMU 共享流量控制（真实 Redis，模拟网关）", () => {
     const start = Date.now()
     const [same, other] = await Promise.all([shop(ctx.appKey), shop()].map(store =>
       withTemuTraffic(store, type, async () => Date.now() - start)))
-    expect(same).toBeGreaterThanOrEqual(2900)
+    expect(same).toBeGreaterThanOrEqual(6200)
     expect(other).toBeLessThan(1500)
     expect(fetchImpl).toHaveBeenCalledOnce()
     // 退避后恢复阶段仍降低同应用备货页频率。
     const resumed = await withTemuTraffic(ctx, type, async () => Date.now() - start)
-    expect(resumed - same).toBeGreaterThanOrEqual(1050)
-  }, 12_000)
+    expect(resumed - same).toBeGreaterThanOrEqual(6200)
+  }, 20_000)
 
   it("相同令牌的不同入口与同店换令牌不会分别获取额度", async () => {
     const ctx = shop()

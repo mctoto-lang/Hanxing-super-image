@@ -1,5 +1,5 @@
 import { signTemuRequest } from "./sign"
-import { fetchTemuDirect, waitForTemu, withTemuTraffic } from "./rate-limit"
+import { fetchTemuDirect, PURCHASE_INTERVAL_MS, waitForTemu, withTemuTraffic } from "./rate-limit"
 import { DEMO_APP_KEY, demoApiEnvelope } from "./demo-api"
 
 /**
@@ -379,6 +379,9 @@ async function postOnce<T>(
       })
     } catch (err) {
       if (err instanceof TemuApiError) throw err
+      if (type === "bg.glo.purchaseorder.get" && controller.signal.aborted) {
+        throw new TemuNetworkError("TEMU 备货查询响应超时，请稍后重试", { apiType: type, gateway })
+      }
       // 网络层拒绝（undici "fetch failed"/超时中止）：底层原因在 cause（如
       // ECONNRESET），透传出来才能从同步日志定位是哪类网络问题
       const cause = err instanceof Error && err.cause instanceof Error
@@ -414,8 +417,14 @@ async function postOnce<T>(
         { apiType: type, gateway, httpStatus: res.status },
       )
     }
-    const envelope = (await res.json()) as TemuEnvelope<T>
-    return { envelope, httpStatus: res.status }
+    try {
+      const envelope = await res.json() as TemuEnvelope<T>
+      return { envelope, httpStatus: res.status }
+    } catch (err) {
+      if (type !== "bg.glo.purchaseorder.get") throw err
+      // 响应头抵达后仍可能读超时或连接中断。
+      throw new TemuNetworkError("TEMU 备货查询未收到完整响应，请稍后重试", { apiType: type, gateway })
+    }
   } finally {
     clearTimeout(timer)
     ctx.signal?.removeEventListener("abort", onAbort)
@@ -537,13 +546,54 @@ export async function callTemuApi<T = unknown>(
   let attempt = 0
   // 写入可能已生效。丢失响应后重发会让第二次的拒绝掩盖首次受理。
   const canRetry = !ctx.disableRetries && !monitor && TRANSIENT_RETRY_READS.has(type)
+  const purchase = type === "bg.glo.purchaseorder.get"
+  const traffic = purchase && (params.stockingType === 0 || params.stockingType === 1)
+    ? { ...ctx, minGroupIntervalMs: PURCHASE_INTERVAL_MS } : ctx
+  let rateRetries = 0
+  let transientRetried = false
+
+  // 备货同页最多两次限频重试、一次瞬时错误重试。交替报错不互相消耗额度。
+  // 其他只读接口仍仅允许在第一次失败时补试一次。
+  function retryDelay(err: unknown): number | null {
+    if (!canRetry || ctx.signal?.aborted || !(err instanceof TemuApiError)) return null
+    if (!purchase && attempt !== 1) return null
+    if (isTemuRateLimited(err) && RATE_RETRY_READS.has(type)) {
+      if (!purchase) return 3000
+      if (rateRetries >= 2) return null
+      rateRetries += 1
+      return PURCHASE_INTERVAL_MS * rateRetries
+    }
+    if (transientRetried) return null
+    const drift = err.errorCode === 7000010 || err.errorCode === 7000011
+    const upstream = purchase && [408, 500, 502, 503, 504].includes(err.httpStatus ?? 0)
+    if (!drift && !upstream && !(err instanceof TemuNetworkError) && !RETRYABLE_ERROR_CODES.has(err.errorCode ?? 0)) {
+      return null
+    }
+    transientRetried = true
+    return drift ? 0 : 1500
+  }
+
+  function tracePurchase(start: number, err: unknown, delay: number | null, requestId?: string) {
+    if (!purchase || (!err && attempt === 1)) return
+    const api = err instanceof TemuApiError ? err : undefined
+    const details = {
+      pageNo: params.pageNo, stockingType: params.stockingType, statusList: params.statusList,
+      attempt, elapsedMs: Date.now() - start, retryAfterMs: delay,
+      httpStatus: api?.httpStatus, errorCode: api?.errorCode, error: err instanceof Error ? err.name : undefined,
+      requestId: String(requestId ?? api?.requestId ?? "").slice(0, 80),
+    }
+    if (err) console.warn("[temu-purchase] 查询未完成", details)
+    else console.info("[temu-purchase] 重试成功", details)
+  }
+
   for (;;) {
     attempt += 1
+    const start = Date.now()
     const gateway = gatewayForType(type)
     let response: { envelope: TemuEnvelope<T>; httpStatus: number }
     let sending = false
     try {
-      response = await withTemuTraffic(ctx, type, async limited => {
+      response = await withTemuTraffic(traffic, type, async limited => {
         // 排队成功后再签名、复核写入权限并通知操作队列。
         const body = buildBody(type, params, ctx)
         if (monitor) await monitor.onEvent({ state: "sending" })
@@ -562,11 +612,11 @@ export async function callTemuApi<T = unknown>(
         return { envelope: reply, httpStatus }
       })
     } catch (err) {
+      const delay = sending && (purchase || err instanceof TemuNetworkError) ? retryDelay(err) : null
+      tracePurchase(start, err, delay)
       if (!sending) throw err
-      // 网络层失败（连接重置/DNS 抖动/超时中止）与瞬时错误码同等对待：
-      // 首次延迟 1.5s 重试一次吸收瞬时网络抖动；持续断网快速失败不受影响
-      if (canRetry && err instanceof TemuNetworkError && attempt === 1) {
-        await waitForTemu(1500, ctx.signal)
+      if (delay !== null) {
+        await waitForTemu(delay, ctx.signal)
         continue
       }
       await recordFailure(err)
@@ -584,23 +634,14 @@ export async function callTemuApi<T = unknown>(
         throw error
       }
       await monitor?.onEvent({ state: "accepted", requestId: envelope.requestId, result: envelope.result })
+      tracePurchase(start, null, null, envelope.requestId)
       return envelope
     }
-    // 7000010/11 时间戳漂移：重取时间戳重签重试一次；
-    // 瞬时错误码：延迟 1.5s 重试一次（官方口径 please try again later）
-    const drift =
-      envelope.errorCode === 7000010 || envelope.errorCode === 7000011
-    const transient =
-      envelope.errorCode !== undefined && RETRYABLE_ERROR_CODES.has(envelope.errorCode)
     const error = toApiError(envelope, type, gateway, httpStatus)
-    const limited = isTemuRateLimited(error) && RATE_RETRY_READS.has(type)
-    const retries = type === "bg.glo.purchaseorder.get" ? 2 : 1
-    if (canRetry && limited && attempt <= retries) {
-      await waitForTemu(3000 * attempt, ctx.signal)
-      continue
-    }
-    if (canRetry && attempt === 1 && (drift || transient)) {
-      if (!drift) await waitForTemu(1500, ctx.signal)
+    const delay = retryDelay(error)
+    tracePurchase(start, error, delay)
+    if (delay !== null) {
+      if (delay > 0) await waitForTemu(delay, ctx.signal)
       continue
     }
     await recordFailure(error)

@@ -2,13 +2,25 @@ import { createHash, randomUUID } from "node:crypto"
 import type { TemuCallContext } from "./client"
 import { DEMO_APP_KEY } from "./demo-api"
 
-type TrafficContext = Pick<TemuCallContext, "appKey" | "accessToken" | "rateKey" | "qps" | "signal" | "timeoutMs">
+type TrafficContext = Pick<TemuCallContext, "appKey" | "accessToken" | "rateKey" | "qps" | "signal" | "timeoutMs"> & {
+  minGroupIntervalMs?: number
+}
 
 // 下列间隔和并发上限是本站保护值。
 // 所有进程共用 Redis 时间。等待资格、占用并发位、记录发出间隔必须在一次脚本内完成。
 const MAX_WAIT_MS = 30_000
 const APP_INTERVAL_MS = 360
 const APP_CONCURRENCY = 3
+// 实测工作台按类型查询的保护间隔。仅约束备货查询组，不阻塞同一应用的普通读写。
+export const PURCHASE_INTERVAL_MS = 6300
+
+export class TemuQueueTimeoutError extends Error {
+  constructor() {
+    super("TEMU 请求排队已满 30 秒，本次未发送请求，请稍后重试")
+    this.name = "TemuQueueTimeoutError"
+  }
+}
+
 const ACQUIRE = `
 local app, shop, token, group, active, queue, seen, penalty = unpack(KEYS)
 local id = ARGV[1]
@@ -45,7 +57,7 @@ redis.call('PSETEX', app, ARGV[4], '1')
 redis.call('PSETEX', shop, ARGV[5], '1')
 redis.call('PSETEX', token, ARGV[5], '1')
 local interval = tonumber(ARGV[6])
-if redis.call('EXISTS', penalty) == 1 then interval = interval * 2 end
+if redis.call('EXISTS', penalty) == 1 then interval = tonumber(ARGV[7]) end
 redis.call('PSETEX', group, interval, '1')
 return 0`
 
@@ -60,6 +72,7 @@ if ARGV[2] == '1' then
   local hits = redis.call('INCR', penalty)
   redis.call('PEXPIRE', penalty, 60000)
   local pause = 3000 * 2 ^ math.min(hits - 1, 2)
+  if ARGV[3] == 'purchase' then pause = ${PURCHASE_INTERVAL_MS} * math.min(hits, 2) end
   if redis.call('PTTL', group) < pause then redis.call('PSETEX', group, pause, '1') end
   if ARGV[3] ~= 'ads' then redis.call('PSETEX', app, 3000, '1') end
   return pause
@@ -79,13 +92,17 @@ function trafficPlan(ctx: TrafficContext, type: string) {
     : type === "bg.glo.purchaseorder.get" || type === "bg.purchaseorderv2.get" ? "purchase" : "other"
   const group = app + ":" + family
   const qps = ctx.qps && Number.isFinite(ctx.qps) && ctx.qps > 0 ? ctx.qps : 3
+  // 工作台与开放查询共用同一组及冷却。未限频时兼容开放查询一次读取 200 单的源批次。
+  const groupMs = Math.max(ctx.minGroupIntervalMs ?? 0,
+    family === "ads" ? 2500 : family === "purchase" ? 550 : APP_INTERVAL_MS)
   return {
     family,
     // 同一店铺换令牌或同一令牌被不同入口使用，仍需遵守原有频率。Redis 不存明文凭证。
     keys: [app, prefix + "shop:" + shop, prefix + "token:" + token, group,
       app + ":active", app + ":queue", app + ":seen", group + ":penalty"],
     shopMs: Math.max(400, Math.ceil(1000 / qps)),
-    groupMs: family === "ads" ? 2500 : family === "purchase" ? 550 : APP_INTERVAL_MS,
+    groupMs,
+    recoveryMs: family === "purchase" ? Math.max(groupMs, PURCHASE_INTERVAL_MS) : groupMs * 2,
   }
 }
 
@@ -130,7 +147,7 @@ export async function withTemuTraffic<T>(
 ): Promise<T> {
   ctx.signal?.throwIfAborted()
   if (ctx.appKey === DEMO_APP_KEY) throw new Error("演示店铺不能直连 TEMU")
-  const { keys, family, shopMs, groupMs } = trafficPlan(ctx, type)
+  const { keys, family, shopMs, groupMs, recoveryMs } = trafficPlan(ctx, type)
   const id = randomUUID()
   const leaseMs = Math.max(30_000, (ctx.timeoutMs ?? 15_000) + 10_000)
   const deadline = Date.now() + MAX_WAIT_MS
@@ -144,7 +161,7 @@ export async function withTemuTraffic<T>(
       let wait: number
       try {
         const reply = await boundedEval(redis.eval(ACQUIRE, keys.length, ...keys, id, APP_CONCURRENCY, leaseMs,
-          APP_INTERVAL_MS, shopMs, groupMs), Math.min(3000, deadline - Date.now()), ctx.signal)
+          APP_INTERVAL_MS, shopMs, groupMs, recoveryMs), Math.min(3000, deadline - Date.now()), ctx.signal)
         if (typeof reply !== "number" || !Number.isFinite(reply) || reply < 0) throw new Error()
         wait = reply
       } catch {
@@ -161,7 +178,7 @@ export async function withTemuTraffic<T>(
       })
       await waitForTemu(Math.min(wait, left, 500), ctx.signal)
     }
-    throw new Error("TEMU 请求排队已满 30 秒，本次未发送请求，请稍后重试")
+    throw new TemuQueueTimeoutError()
   } finally {
     try {
       const pauseMs = await boundedEval(redis.eval(FINISH, keys.length, ...keys, id, limited ? 1 : 0, family), 1500)

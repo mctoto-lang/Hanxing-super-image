@@ -225,6 +225,9 @@ describe("callTemuApi 虚拟拦截层", () => {
     )
     expect(purchase.success).toBe(true)
     expect(purchase.result.subOrderForSupplierList.length).toBeGreaterThan(0)
+    const overseas = await callTemuApi("bg.glo.purchaseorder.get",
+      { pageNo: 1, pageSize: 10, statusList: [0, 1], stockingType: 1 }, ctx)
+    expect(overseas.result).toEqual({ total: 0, subOrderForSupplierList: [] })
 
     const review = await callTemuApi<{ total: number }>(
       "bg.price.review.page.query",

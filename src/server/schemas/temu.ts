@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { bjDayRangeToMs, isBjDayString } from "@/lib/temu-bj-day"
 import { validVolume } from "@/lib/temu/shipping-estimates"
+import { PURCHASE_PAGES_PER_BATCH } from "@/lib/temu/purchase-orders"
 
 /**
  * Temu 面板 zod schemas
@@ -867,9 +868,13 @@ export const temuPurchaseQuerySchema = z.object({
   store: z.string().uuid().optional(),
   status: temuPurchaseStatusSchema.default("todo"),
   batchPage: temuPurchaseBatchPage.default(1),
+  /** 工作台仅按单店、类型、官方页查询。开放平台沿用源批次和未筛选的总数。 */
+  stockingType: z.union([z.literal(0), z.literal(1)]).optional(),
+  pageNo: z.number().int().min(1).max(PURCHASE_PAGES_PER_BATCH).optional(),
   /** 应用（主体）过滤：全部店铺视图按应用切分 */
   app: z.string().uuid().optional(),
-})
+}).refine(q => q.pageNo === undefined && q.stockingType === undefined ||
+  !!q.store && q.batchPage === 1 && q.pageNo !== undefined && q.stockingType !== undefined)
 
 /** 批量取消备货单（bg.glo.purchaseorder.cancel：仅待接单等早期状态可取消） */
 export const temuPurchaseCancelSchema = z.object({

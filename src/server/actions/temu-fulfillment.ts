@@ -18,6 +18,10 @@ import {
 import { getTemuCallContext } from "@/server/services/temu-sync"
 import { temuCached, invalidateTemuCache } from "@/server/services/temu-cache"
 import { PURCHASE_ORDER_STATUS } from "@/lib/temu-api/workbench-labels"
+import { TemuQueueTimeoutError } from "@/lib/temu-api/rate-limit"
+import {
+  mergePurchaseOrders, PURCHASE_PAGE_BUDGET_MS, PURCHASE_PAGE_SIZE, PURCHASE_PAGES_PER_BATCH, type StockingType,
+} from "@/lib/temu/purchase-orders"
 import {
   temuPurchaseQuerySchema,
   temuPurchaseCancelSchema,
@@ -125,6 +129,8 @@ export interface TemuPurchaseOrderRow {
   /** 行级店铺归属（全部店铺视图按此分组/展示；写操作也按行级店铺发起） */
   storeId: string
   storeName: string
+  /** 官方供应商名与令牌对应店名匹配，仅作全店去重的优先依据，不限制单店可见性。 */
+  isSupplierStore: boolean
   subPurchaseOrderSn: string
   originalPurchaseOrderSn: string | null
   productSkcId: string | null
@@ -137,7 +143,7 @@ export interface TemuPurchaseOrderRow {
   statusLabel: string
   /** 备货类型（2026-11-04 官方公告新增出参）：0=常规备货 1=海外备货；旧响应无此字段按常规 */
   stockingType: number
-  /** 原始值供开放查询使用。老数据缺值时保留未知，工作台仍使用兼容值。 */
+  /** 老数据在开放查询中保留原值。按类型查询的工作台仅接受明确匹配的记录。 */
   stockingTypeRaw: number | null
   /** 定制品不可申报（官方 3002） */
   isCustomProduct: boolean
@@ -160,11 +166,15 @@ export interface TemuPurchaseOrderRow {
   deliverTotal: number
 }
 
+type PurchasePage = { stockingType: StockingType; pageNo: number }
+
 /** 备货单列表（bg.glo.purchaseorder.get，实时 + 30s 缓存；默认待办=待接单+已接单待发货） */
 export async function getTemuPurchaseOrdersAction(input: {
   store?: string
   status?: string
   batchPage?: number
+  stockingType?: StockingType
+  pageNo?: number
   /** 应用（主体）过滤：全部店铺视图按应用切分（单店时 store 已收敛） */
   app?: string
 }): Promise<
@@ -178,7 +188,7 @@ export async function getTemuPurchaseOrdersAction(input: {
       /** 全部店铺视图：个别店铺失败不阻断（未录 token/过期等），收集供 UI 提示 */
       errors?: Array<{ store: string; error: string }>
     }
-  | { ok: false; error: string }
+  | { ok: false; error: string; pageTimeout?: boolean }
 > {
   const parsed = temuPurchaseQuerySchema.safeParse(input)
   if (!parsed.success) return { ok: false, error: "备货查询条件无效，请重新选择主体、店铺和备货状态" }
@@ -189,7 +199,9 @@ export async function getTemuPurchaseOrdersAction(input: {
     if (!guard.ok) return guard
     const { store } = guard
     if (q.app && store.appId !== q.app) return { ok: false, error: "店铺不属于当前主体，请刷新后重新选择" }
-    return cachedPurchaseOrders(store, q.status, q.batchPage, businessDay)
+    const page = q.stockingType !== undefined && q.pageNo !== undefined
+      ? { stockingType: q.stockingType, pageNo: q.pageNo } : undefined
+    return cachedPurchaseOrders(store, q.status, q.batchPage, businessDay, page)
   }
   // 全部店铺：企业鉴权 → 启用店铺逐店读取（共用应用和店铺额度），
   // 个别店铺失败不阻断整体（收集 errors），合并后按 purchaseTime 重排
@@ -222,52 +234,67 @@ export async function getTemuPurchaseOrdersAction(input: {
       errors.push({ store: store.name, error: r.error })
     }
   }
-  rows.sort((a, b) => (b.purchaseTime ?? 0) - (a.purchaseTime ?? 0))
-  return { ok: true as const, rows, total, ...(errors.length ? { errors } : {}) }
+  return { ok: true as const, ...mergePurchaseOrders(rows, total), ...(errors.length ? { errors } : {}) }
 }
 
 // 单店、全店、按主体和开放查询共用单店读取。只缓存完整成功的结果，允许局部失败后单独重试。
-function cachedPurchaseOrders(store: StoreRow, status: string, batchPage: number, day: string) {
+function cachedPurchaseOrders(store: StoreRow, status: string, batchPage: number, day: string, page?: PurchasePage) {
+  const range = page ? `type:${page.stockingType}:page:${page.pageNo}` : `batch:${batchPage}`
   return temuCached(
-    `${store.enterpriseId}:purchase:${store.id}:${status}:${day}:${batchPage}`,
-    () => loadPurchaseOrders(store, status, batchPage),
+    `${store.enterpriseId}:purchase:${store.id}:${status}:${day}:${range}`,
+    () => loadPurchaseOrders(store, status, batchPage, page),
   )
 }
 
 async function loadPurchaseOrders(
   store: StoreRow,
   status: string,
-  batchPage = 1,
-): Promise<{ ok: true; rows: TemuPurchaseOrderRow[]; total: number; sourceTotal: number | null; hasMore: boolean; observedAt: string } | { ok: false; error: string }> {
+  batchPage: number,
+  page?: PurchasePage,
+): Promise<{ ok: true; rows: TemuPurchaseOrderRow[]; total: number; sourceTotal: number | null; hasMore: boolean; observedAt: string } | { ok: false; error: string; pageTimeout?: boolean }> {
   const built = await getTemuCallContext(store)
   if ("error" in built) return { ok: false, error: built.error }
   const statusList = STATUS_PRESET[status]
-  // PA 只列出 pageSize=10。网站和开放查询仍以每批 200 单为边界。
-  const pageSize = 10
-  const pagesPerBatch = 200 / pageSize
+  const mallName = store.mallName?.trim().toLowerCase()
+  // 工作台一次只拉一页，整个等待和重试共用页面预算。同页请求可共享此任务。
+  const deadline = page ? AbortSignal.timeout(PURCHASE_PAGE_BUDGET_MS) : undefined
+  const pageSize = PURCHASE_PAGE_SIZE
   const params: Record<string, unknown> = { pageSize }
   if (statusList) params.statusList = statusList
+  if (page) params.stockingType = page.stockingType
   const rows: TemuPurchaseOrderRow[] = []
   let sourceTotal: number | null = null
-  const firstPage = (batchPage - 1) * pagesPerBatch + 1
+  const firstPage = page?.pageNo ?? (batchPage - 1) * PURCHASE_PAGES_PER_BATCH + 1
+  const lastPage = page?.pageNo ?? batchPage * PURCHASE_PAGES_PER_BATCH
   let hasMore = false
   const observedAt = new Date().toISOString()
   try {
-    for (let pageNo = firstPage; pageNo < firstPage + pagesPerBatch; pageNo += 1) {
+    for (let pageNo = firstPage; pageNo <= lastPage; pageNo += 1) {
       const envelope = await callTemuApi<{
         total?: number
         subOrderForSupplierList?: unknown
-      }>("bg.glo.purchaseorder.get", { ...params, pageNo }, built)
-      sourceTotal = num(envelope.result?.total) ?? sourceTotal
+      }>("bg.glo.purchaseorder.get", { ...params, pageNo }, deadline ? { ...built, signal: deadline } : built)
+      const reportedTotal = envelope.result?.total
+      const parsedTotal = num(reportedTotal)
+      if (reportedTotal != null && (parsedTotal === null || !Number.isSafeInteger(parsedTotal) || parsedTotal < 0)) {
+        return { ok: false, error: `TEMU 备货单第 ${pageNo} 页返回的总数无效，请重新查询` }
+      }
+      sourceTotal = parsedTotal ?? sourceTotal
       const raw = envelope.result?.subOrderForSupplierList ?? (sourceTotal === 0 ? [] : null)
       const pageRows = asList(raw)
-      if (!Array.isArray(raw) || pageRows.length !== raw.length) {
+      if (!Array.isArray(raw) || pageRows.length !== raw.length || pageRows.length > pageSize ||
+        (sourceTotal === 0 && pageRows.length > 0)) {
         return { ok: false, error: `TEMU 备货单第 ${pageNo} 页未返回有效列表，请重新查询` }
       }
       hasMore = sourceTotal === null ? pageRows.length === pageSize : pageNo * pageSize < sourceTotal
       for (const it of pageRows) {
-        const sn = str(it.subPurchaseOrderSn, 64)
-        if (!sn) return { ok: false, error: `TEMU 备货单第 ${pageNo} 页缺少子单号，请重新查询` }
+        // 子单号还用于去重和提交，不能截断后把两个不同的订单合成一单。
+        const sn = typeof it.subPurchaseOrderSn === "string" ? it.subPurchaseOrderSn.trim() : ""
+        if (!sn || sn.length > 64) return { ok: false, error: `TEMU 备货单第 ${pageNo} 页子单号无效，请重新查询` }
+        const stockingTypeRaw = num(it.stockingType)
+        if (page && stockingTypeRaw !== page.stockingType) {
+          return { ok: false, error: `TEMU 备货单第 ${pageNo} 页返回的备货类型与筛选条件不符，请重新查询` }
+        }
         const skuRows: TemuPurchaseSkuRow[] = asList(it.skuQuantityDetailList)
           .map((s) => ({
             productSkuId: idStr(s.productSkuId, 32) ?? "",
@@ -285,6 +312,7 @@ async function loadPurchaseOrders(
         rows.push({
           storeId: store.id,
           storeName: store.name,
+          isSupplierStore: !!mallName && str(it.supplierName, 100)?.toLowerCase() === mallName,
           subPurchaseOrderSn: sn,
           originalPurchaseOrderSn: str(it.originalPurchaseOrderSn, 64),
           productSkcId: idStr(it.productSkcId, 32),
@@ -294,8 +322,8 @@ async function loadPurchaseOrders(
           category: str(it.category, 120),
           status: statusNum,
           statusLabel: PURCHASE_ORDER_STATUS[statusNum] ?? `未知(${it.status})`,
-          stockingType: num(it.stockingType) === 1 ? 1 : 0,
-          stockingTypeRaw: num(it.stockingType),
+          stockingType: stockingTypeRaw === 1 ? 1 : 0,
+          stockingTypeRaw,
           isCustomProduct: it.isCustomProduct === true,
           urgencyType: num(it.urgencyType),
           todayCanDeliver: typeof it.todayCanDeliver === "boolean" ? it.todayCanDeliver : null,
@@ -319,6 +347,12 @@ async function loadPurchaseOrders(
       if (!hasMore) break
     }
   } catch (err) {
+    if (page && err instanceof TemuQueueTimeoutError) {
+      return { ok: false, error: err.message, pageTimeout: true }
+    }
+    if (deadline?.aborted && !(err instanceof TemuApiError && err.errorCode)) {
+      return { ok: false, error: "本页备货查询超时，请稍后重试", pageTimeout: true }
+    }
     return { ok: false, error: await toWorkbenchError(store.id, err) }
   }
   rows.sort((a, b) => (b.purchaseTime ?? 0) - (a.purchaseTime ?? 0))
