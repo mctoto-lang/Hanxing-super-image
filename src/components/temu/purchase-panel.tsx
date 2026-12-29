@@ -598,6 +598,7 @@ export function TemuPurchasePanel({
       {/* 自动备货双弹窗（单店直查/全部店铺扇出；申报/创建成功后刷新备货单列表） */}
       {autoDlg === "apply" && (
         <AutoApplyDialog
+          key={store ?? stores.map(s => s.id).join(",")}
           store={store}
           stores={stores}
           onClose={() => setAutoDlg(null)}

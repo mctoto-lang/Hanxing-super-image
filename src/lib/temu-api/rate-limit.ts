@@ -13,6 +13,16 @@ const APP_INTERVAL_MS = 360
 const APP_CONCURRENCY = 3
 // 实测工作台按类型查询的保护间隔。仅约束备货查询组，不阻塞同一应用的普通读写。
 export const PURCHASE_INTERVAL_MS = 6300
+// 申报和大数值探测实际调用同一写接口。间隔、冷却均为本站保护值，非平台公布额度。
+const STOCK_INTERVAL_MS = 6300
+export const STOCK_COOLDOWN_MS = 60_000
+
+export class TemuStockCooldownError extends Error {
+  constructor(readonly retryAfterMs: number) {
+    super(`该应用的备货申报正在冷却，本次未发送请求，请在 ${Math.ceil(retryAfterMs / 1000)} 秒后手动继续`)
+    this.name = "TemuStockCooldownError"
+  }
+}
 
 export class TemuQueueTimeoutError extends Error {
   constructor() {
@@ -30,6 +40,12 @@ local now = math.floor(us / 1000)
 local function leave(member)
   redis.call('ZREM', queue, member)
   redis.call('ZREM', seen, member)
+end
+-- 申报独占同一应用的写入位，限频后让排队者立即返回，不能等到冷却结束后自动发送。
+if KEYS[9] then
+  local cooldown = redis.call('PTTL', KEYS[9])
+  if cooldown > 0 then leave(id) return -cooldown end
+  if redis.call('EXISTS', KEYS[10]) == 1 then leave(id) return 500 end
 end
 -- 尚在冷却的店铺/接口不占据其他店铺的队首。
 local gap = redis.call('PTTL', app)
@@ -51,6 +67,7 @@ if gap > 0 then return gap end
 if redis.call('ZCARD', active) >= tonumber(ARGV[2]) then return 100 end
 leave(id)
 local lease = tonumber(ARGV[3])
+if KEYS[10] then redis.call('PSETEX', KEYS[10], lease, id) end
 redis.call('ZADD', active, now + lease, id)
 if redis.call('PTTL', active) < lease then redis.call('PEXPIRE', active, lease) end
 redis.call('PSETEX', app, ARGV[4], '1')
@@ -68,7 +85,13 @@ local id = ARGV[1]
 redis.call('ZREM', active, id)
 redis.call('ZREM', queue, id)
 redis.call('ZREM', seen, id)
+if KEYS[10] and redis.call('GET', KEYS[10]) == id then redis.call('DEL', KEYS[10]) end
 if ARGV[2] == '1' then
+  if ARGV[3] == 'stocking' then
+    redis.call('PSETEX', KEYS[9], ${STOCK_COOLDOWN_MS}, '1')
+    redis.call('PSETEX', penalty, 180000, '1')
+    return ${STOCK_COOLDOWN_MS}
+  end
   local hits = redis.call('INCR', penalty)
   redis.call('PEXPIRE', penalty, 60000)
   local pause = 3000 * 2 ^ math.min(hits - 1, 2)
@@ -89,20 +112,23 @@ function trafficPlan(ctx: TrafficContext, type: string) {
   const token = digest(ctx.accessToken)
   const shop = ctx.rateKey ? digest(ctx.rateKey) : token
   const family = type.startsWith("bg.glo.searchrec.ad.") ? "ads"
+    : type === "bg.glo.purchaseorder.apply" ? "stocking"
     : type === "bg.glo.purchaseorder.get" || type === "bg.purchaseorderv2.get" ? "purchase" : "other"
   const group = app + ":" + family
   const qps = ctx.qps && Number.isFinite(ctx.qps) && ctx.qps > 0 ? ctx.qps : 3
   // 工作台与开放查询共用同一组及冷却。未限频时兼容开放查询一次读取 200 单的源批次。
   const groupMs = Math.max(ctx.minGroupIntervalMs ?? 0,
-    family === "ads" ? 2500 : family === "purchase" ? 550 : APP_INTERVAL_MS)
+    family === "ads" ? 2500 : family === "purchase" ? 550 : family === "stocking" ? STOCK_INTERVAL_MS : APP_INTERVAL_MS)
   return {
     family,
     // 同一店铺换令牌或同一令牌被不同入口使用，仍需遵守原有频率。Redis 不存明文凭证。
     keys: [app, prefix + "shop:" + shop, prefix + "token:" + token, group,
-      app + ":active", app + ":queue", app + ":seen", group + ":penalty"],
+      app + ":active", app + ":queue", app + ":seen", group + ":penalty",
+      ...(family === "stocking" ? [group + ":cooldown", group + ":sending"] : [])],
     shopMs: Math.max(400, Math.ceil(1000 / qps)),
     groupMs,
-    recoveryMs: family === "purchase" ? Math.max(groupMs, PURCHASE_INTERVAL_MS) : groupMs * 2,
+    recoveryMs: family === "purchase" ? Math.max(groupMs, PURCHASE_INTERVAL_MS)
+      : family === "stocking" ? Math.max(groupMs, 15_000) : groupMs * 2,
   }
 }
 
@@ -162,9 +188,13 @@ export async function withTemuTraffic<T>(
       try {
         const reply = await boundedEval(redis.eval(ACQUIRE, keys.length, ...keys, id, APP_CONCURRENCY, leaseMs,
           APP_INTERVAL_MS, shopMs, groupMs, recoveryMs), Math.min(3000, deadline - Date.now()), ctx.signal)
+        if (family === "stocking" && typeof reply === "number" && reply < 0 && Number.isFinite(reply)) {
+          throw new TemuStockCooldownError(-reply)
+        }
         if (typeof reply !== "number" || !Number.isFinite(reply) || reply < 0) throw new Error()
         wait = reply
-      } catch {
+      } catch (err) {
+        if (err instanceof TemuStockCooldownError) throw err
         ctx.signal?.throwIfAborted()
         // 故障期间不能由各个 Web / Worker 各自放行。下次调用重新尝试连接。
         throw new Error("TEMU 共享限流服务暂不可用，本次未发送请求，请稍后重试")

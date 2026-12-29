@@ -173,10 +173,7 @@ function ProductInfoCell({ row, needBarcode }: { row: TemuShipOrderRow; needBarc
           {row.purchaseStockType === 1 && <Badge className="rounded-[4px] bg-muted px-1 text-[10px] text-muted-foreground">JIT</Badge>}
           {row.isCustomProduct && <Badge className="rounded-[4px] bg-violet-500/15 px-1 text-[10px] text-violet-700 dark:text-violet-400">定制</Badge>}
           {row.fragileTag && <Badge className="rounded-[4px] bg-orange-500/15 px-1 text-[10px] text-orange-700 dark:text-orange-400">易破损</Badge>}
-          {needBarcode && <Badge className="rounded-[4px] bg-amber-500/15 px-1 text-[10px] text-amber-700 dark:text-amber-400"
-            title="库存档案未录入商品条码，请核对实物贴码情况。此提醒不影响自动预约，打包标签由 TEMU 另行核对。">
-            档案缺条码，请核对贴码
-          </Badge>}
+          {needBarcode && <Badge className="rounded-[4px] bg-amber-500/15 px-1 text-[10px] text-amber-700 dark:text-amber-400">需要打印条码</Badge>}
         </p>
       </div>
     </div>
@@ -463,12 +460,15 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
   const [warehouseOptions, setWarehouseOptions] = React.useState<Array<{ store: string; id: number; label: string }>>([])
   /** 物流商筛选（null=全部；expressCompanyId 精确）与按当前筛选上下文计数的选项 */
   const [expressCompanyId, setExpressCompanyId] = React.useState<number | null>(null)
+  const [unprinted, setUnprinted] = React.useState(false)
+  const onlyUnprinted = unprinted && statusPreset === "shipping" && !focus
+  const [printRevision, refreshPrints] = React.useReducer((n: number) => n + 1, 0)
   const [expressOptions, setExpressOptions] = React.useState<Array<{ id: number; name: string; count: number }>>([])
   const [rows, setRows] = React.useState<TemuShipOrderRow[]>([])
   const [total, setTotal] = React.useState(0)
   const [error, setError] = React.useState<string | null>(null)
   const [loading, startLoading] = React.useTransition()
-  /** 库存档案条码为空的单号集合，独立于 TEMU 的箱唛打印状态。 */
+  /** 按产品档案设置需要打印商品条码的发货单号。 */
   const [barcodeSns, setBarcodeSns] = React.useState<Set<string>>(new Set())
 
   // 待装箱/待仓库收货勾选批量操作
@@ -521,6 +521,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
             page,
             pageSize,
             statusPreset,
+            onlyUnprinted,
             skcExtCode: appliedSearch.field === "ext" && kw ? kw : undefined,
             subPurchaseOrderSn: appliedSearch.field === "subSn" && kw ? kw : undefined,
             deliveryOrderSn: appliedSearch.field === "sn" && kw ? kw : undefined,
@@ -559,6 +560,9 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
               }
               setRows(r.rows)
               setTotal(r.total)
+              if (onlyUnprinted && page > 1 && !r.rows.length) {
+                setPage(Math.max(1, Math.ceil(r.total / pageSize)))
+              }
               setError(null)
               if (r.freshStats && r.freshStats.missing > 0) {
                 toast.info(`实时核对：${r.freshStats.missing} 单官方侧已移除，本地已置为「已取消」`)
@@ -575,27 +579,31 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
         }
       })
     })
-  }, [store, ids, page, pageSize, statusPreset, appliedSearch, warehouseId, warehouseStore, expressCompanyId, pickupRange, batchOrders, focus])
+  }, [store, ids, page, pageSize, statusPreset, onlyUnprinted, appliedSearch, warehouseId, warehouseStore, expressCompanyId, pickupRange, batchOrders, focus])
 
   // 进入「发货单列表」即拉实时单（action 内：裸查最新一页落库 + 当前页单号核对；
   // 待装箱等新单无须等 15 分钟同步）；此后视图内翻页/状态筛选/仓库筛选/搜索提交与切店
   // 靠 load 身份变化触发本地重查（不打官方）。装箱/自动预约/换物流/改包裹/打印成功后的
   // 回调直调 load({ fresh: true })——等价于点「刷新」，官方侧变更即时回列表
+  const lastPrint = React.useRef(0)
   React.useEffect(() => {
     const key = ids.join(",")
     const opts = shipListLoadOpts(lastQueryRef.current === key ? "orders" : null, view)
     lastQueryRef.current = view === "orders" ? key : null
-    if (opts) void load(opts)
-  }, [load, view, ids, lastQueryRef])
+    const justPrinted = lastPrint.current !== printRevision
+    lastPrint.current = printRevision
+    if (opts) void load(justPrinted && !onlyUnprinted ? { fresh: true } : opts)
+  }, [load, view, ids, lastQueryRef, printRevision, onlyUnprinted])
 
   // 建单回执包含完整单号，不能以当前页替代本批。普通切换清空上一次勾选。
   React.useEffect(() => {
     pageTargets.current.clear()
+    setUnprinted(false)
     setSelSns(new Set())
     setPage(1)
   }, [statusPreset, store, view, focus])
 
-  // 待装箱/待仓库收货行提醒核对贴码，档案为空并不能确定实物是否贴码。
+  // 待装箱和待仓库收货共用商品条码打印提示。
   React.useEffect(() => {
     const sns = Array.from(
       new Set(rows.filter((r) => r.status === 0 || r.status === 1).map((r) => r.deliveryOrderSn)),
@@ -636,6 +644,9 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
   // 「按结果显示数量」口径，用户改筛选后徽标数随之变化）
   React.useEffect(() => {
     setExpressCompanyId(null)
+  }, [store, ids, view, statusPreset, pickupRange, warehouseId, warehouseStore, focus])
+
+  React.useEffect(() => {
     if (view !== "orders" || focus) {
       setExpressOptions([])
       return
@@ -646,6 +657,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
       stores: ids,
       warehouseStore,
       statusPreset,
+      onlyUnprinted,
       pickupFrom:
         statusPreset === "shipping" && pickupRange?.from ? toBjDay(pickupRange.from) : undefined,
       pickupTo:
@@ -659,7 +671,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
     return () => {
       cancelled = true
     }
-  }, [store, ids, view, statusPreset, pickupRange, warehouseId, warehouseStore, focus])
+  }, [store, ids, view, statusPreset, pickupRange, warehouseId, warehouseStore, focus, onlyUnprinted, printRevision])
 
 
   if (view === "staging") {
@@ -898,16 +910,15 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
     })
   }
 
-  /** 打印页成功打开后标记「已打印」绿勾（落库共享，企业内全设备可见）并本地行即时
-   *  刷新；标记落库失败不打断打印流程（下次加载自然回填） */
-  const markPrinted = (kind: "boxMark" | "barcode", sns: string[]) => {
+  /** 只记录已打开打印页的单据。先落库再按最新筛选重查，避免旧结果覆盖打印记录。 */
+  const markPrinted = async (kind: "boxMark" | "barcode", sns: string[]) => {
     if (sns.length === 0) return
-    const key = kind === "boxMark" ? "boxMarkPrintedAt" : "barcodePrintedAt"
-    const now = new Date().toISOString()
-    setRows((prev) =>
-      prev.map((r) => (sns.includes(r.deliveryOrderSn) ? { ...r, [key]: r[key] ?? now } : r)),
-    )
-    void markShipPrintedAction({ store, sns, kind }).catch(() => {})
+    for (let i = 0; i < sns.length; i += 100) {
+      const saved = await markShipPrintedAction({ store, sns: sns.slice(i, i + 100), kind }).catch(() => null)
+      if (!saved?.ok) toast.warning("打印页已打开，但打印标记未能保存，请核对后再打印")
+    }
+    if (onlyUnprinted) setSelSns(new Set())
+    refreshPrints()
   }
 
   /** 打开官方打包标签打印页（行级/组级/批量共用；成功打开才标绿勾，返回是否成功打开）；
@@ -916,8 +927,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
   const printBoxMarkPage = async (sns: string[], refresh = true): Promise<boolean> => {
     if (await openShipBoxMarkPage(store, sns)) {
       if (refresh) {
-        markPrinted("boxMark", sns)
-        void load({ fresh: true })
+        await markPrinted("boxMark", sns)
       }
       return true
     }
@@ -937,18 +947,14 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
     }
     void Promise.all(batches.map((b) => b.ok)).then((oks) => {
       const marked = batches.flatMap((b, i) => (oks[i] ? b.sns : []))
-      if (marked.length > 0) {
-        markPrinted("boxMark", marked)
-        void load({ fresh: true })
-      }
+      if (marked.length > 0) void markPrinted("boxMark", marked)
     })
   }
 
   /** 打开官方商品条码打印页（skuIds 所属单号由调用方传入；成功打开才标绿勾） */
   const printBarcodePage = async (skuIds: number[], sns: string[]) => {
     if (await openShipBarcodePrint(store, skuIds, !!focus || ids.length > 1)) {
-      markPrinted("barcode", sns)
-      void load({ fresh: true })
+      await markPrinted("barcode", sns)
     }
   }
 
@@ -968,8 +974,7 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
       const marked = contrib
         .filter((r) => r.productSkuIds.filter((v) => v > 0).every((id) => done.has(id)))
         .map((r) => r.deliveryOrderSn)
-      if (marked.length > 0) markPrinted("barcode", marked)
-      if (done.size > 0) void load({ fresh: true })
+      if (marked.length > 0) await markPrinted("barcode", marked)
     })()
   }
 
@@ -1172,6 +1177,16 @@ function ShipWorkspaceContent({ store, ids, shops, view, viewSwitch, statusPrese
           />
           </>}
           <div className="ml-auto flex items-center gap-2">
+            {!focus && isShippingView && (
+              <label className="flex cursor-pointer items-center gap-1.5 whitespace-nowrap text-xs">
+                <Checkbox checked={onlyUnprinted} onCheckedChange={(checked) => {
+                  setUnprinted(checked === true)
+                  setSelSns(new Set())
+                  setPage(1)
+                }} />
+                只看未打印
+              </label>
+            )}
             {!focus && isShippingView && (
               <TemuDateRangeFilter
                 placeholder="预约取货日期"

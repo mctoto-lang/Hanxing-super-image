@@ -1113,6 +1113,14 @@ export function ProductsInfiniteTable({
                         <TooltipContent className="text-xs">热销款（销售管理标记）</TooltipContent>
                       </Tooltip>
                     )}
+                    {stoppedSkcs.has(r.productSkcId) && (
+                      <Tooltip>
+                        <TooltipTrigger className="cursor-default text-rose-500" aria-label="该链接已设置停止补货">
+                          <Ban className="size-3.5" aria-hidden="true" />
+                        </TooltipTrigger>
+                        <TooltipContent className="text-xs">该链接已设置停止补货</TooltipContent>
+                      </Tooltip>
+                    )}
                     {sales?.extra.isFirst && (
                       <Tooltip>
                         <TooltipTrigger className="cursor-default" aria-label="首单">

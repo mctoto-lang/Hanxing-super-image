@@ -44,12 +44,12 @@ import {
   batchApplyTemuStockingAction,
   autoStockingLinkAction,
   type TemuStockableRow,
-  type TemuStockApplyBatchResult,
 } from "@/server/actions/temu-fulfillment"
 import { addShipStagingAction } from "@/server/actions/temu-ship"
 import { getStopReplenishLinksAction } from "@/server/actions/temu"
 import { loadInvRef, loadPurchaseView, purchaseRequestError } from "./purchase-query"
 import { canJoinStage, prepareJoinRows, type PurchaseInventory } from "@/lib/temu/purchase-orders"
+import { needsStockProbe, stockLocked, type ProbeState, type StockStatus } from "@/lib/temu/stocking"
 import { EmptyHint } from "@/components/temu/products-table"
 import { TruncTip } from "@/components/temu/trunc-tip"
 import { TableSkeletonRows } from "@/components/temu/table-skeleton"
@@ -60,7 +60,7 @@ import { temuImageSrc } from "@/lib/temu/image"
  * 自动操作双弹窗（备货 Tab 工具栏「自动操作」入口）：
  * - AutoApplyDialog 自动申报备货：在售链接按近7日销量降序 → 大数值探测官方上限（错误
  *   文案解析）回填申报量并自动勾选 → 手改（≤上限，0 锁定）→ 筛选（上限<X 取消勾选）→
- *   批量申报（仅勾选行，逐块进度+可中止，状态列圆形图标逐行结果）
+ *   批量申报（仅勾选行，逐行进度、可中止，限频后手动继续）
  * - AutoJoinDialog 批量加入发货：可加入发货台的备货单（已接单+官方可加入标记+常规备货，
  *   默认全选）→ 一键加入发货台（逐块进度+可中止；2026-11-05 口径：不再自动创建发货单
  *   ——发货数/包裹/发货仓库在发货台创建视图里可控）→ 全部完成后跳转「发货」页·发货台
@@ -157,8 +157,7 @@ function StatusIconCell({
 /* ─── 弹窗1：自动申报备货 ─── */
 
 /** 单链接探测结果：max=各 SKU 上限最小值（null=解析失败），error=探测调用失败原因 */
-interface ProbeLimit {
-  max: number | null
+interface ProbeLimit extends ProbeState {
   perSku: Array<{ skuId: string; maxQuantity: number | null }>
   error?: string
 }
@@ -203,23 +202,49 @@ export function AutoApplyDialog({
   const [progress, setProgress] = React.useState<{ done: number; total: number } | null>(null)
   const [cursor, setCursor] = React.useState(-1)
   /** 批量申报逐行结果（行键 → 成功/失败，悬停官方错误原文） */
-  const [statusBySkc, setStatusBySkc] = React.useState<Record<string, { ok: boolean; error?: string }>>({})
+  const [statusBySkc, setStatusBySkc] = React.useState<Record<string, StockStatus>>({})
+  const [notice, setNotice] = React.useState("")
+  const [cooldown, setCooldown] = React.useState(0)
+  const coolUntil = React.useRef(0)
+  const [review, setReview] = React.useState("")
+  const running = React.useRef(false)
+  React.useEffect(() => {
+    if (!cooldown) return
+    const timer = setTimeout(() => setCooldown(Math.max(0, Math.ceil((coolUntil.current - Date.now()) / 1000))), 1000)
+    return () => clearTimeout(timer)
+  }, [cooldown])
   const [filterOpen, setFilterOpen] = React.useState(false)
   const [filterValue, setFilterValue] = React.useState("")
-  const [applying, startApplying] = React.useTransition()
+  const [applying, setApplying] = React.useState(false)
   const [confirming, setConfirming] = React.useState(false)
   /** 中止标记：关闭弹窗/点「中止」后不再继续逐链接探测或后续申报块 */
   const abortedRef = React.useRef(false)
-  /** 批量申报进度（按行计）与当前正在提交块内的行键（行高亮 + 状态列旋转图标） */
+  /** 一次只提交一个链接，暂停时其余行仍为未提交。 */
   const [applyProgress, setApplyProgress] = React.useState<{ done: number; total: number } | null>(null)
-  const [processingSkcs, setProcessingSkcs] = React.useState<Set<string>>(new Set())
+  const [processingSkc, setProcessingSkc] = React.useState("")
 
   /** 行唯一键（店+SKC）：本地唯一键是 (store_id, skc_id)，全部店铺视图同 skcId
    *  双落（历史 token 错绑残留）时勾选/数量/状态互不串行 */
   const rowKey = (r: { storeId: string; productSkcId: string }) => `${r.storeId}:${r.productSkcId}`
+  const isLocked = (row: StockRow) => stockLocked(limits[rowKey(row)], statusBySkc[rowKey(row)])
+  const blocked = !!review || cooldown > 0
+  const busy = probing || applying
+
+  function pause(row: StockRow, result: Pick<StockStatus, "issue" | "error" | "retryAfterMs">) {
+    if (result.retryAfterMs) {
+      coolUntil.current = Date.now() + result.retryAfterMs
+      setCooldown(Math.ceil(result.retryAfterMs / 1000))
+    }
+    if (result.issue === "uncertain") {
+      setReview(`${row.storeName} · SKC ${row.productSkcId} 结果待核实。${result.error ?? ""} 请先核对备货单，切勿重复提交。`)
+    }
+    if (result.issue === "limited") return "TEMU 限频，已暂停"
+    if (result.issue === "uncertain") return "结果待核实，已暂停"
+    if (result.issue === "paused") return result.error ?? "请求未发送，已暂停"
+    return ""
+  }
 
   React.useEffect(() => {
-    abortedRef.current = false
     let cancelled = false
     void (async () => {
       try {
@@ -309,8 +334,8 @@ export function AutoApplyDialog({
   }
   // 展示排序：禁选行置顶（停止补货 → 已无库存），可选行维持销量降序（保证可见不可操作）
   const orderedRows = [...visibleRows].sort((a, b) => rankOf(a) - rankOf(b))
-  /** 探测目标（禁选行不探测——不可申报也无须消耗官方调用） */
-  const probeTargets = orderedRows.filter((r) => blockReason(r) == null)
+  const eligible = orderedRows.filter(r => blockReason(r) == null)
+  const probeTargets = eligible.filter(r => needsStockProbe(limits[rowKey(r)], statusBySkc[rowKey(r)]))
 
   // 禁选口径异步晚到（停止补货集合/库存引用后到）时，探测期自动勾选的行可能已变
   // 禁选——到位后修剪勾选集，消除「禁选行仍计数」的 footer 虚高（提交另有
@@ -333,13 +358,14 @@ export function AutoApplyDialog({
 
   /** 可勾选行（停止补货/本地库存=0 禁选；探测出上限 0 的行申报无意义，同样禁用勾选） */
   const checkableRows = visibleRows.filter(
-    (r) => blockReason(r) == null && limits[rowKey(r)]?.max !== 0,
+    (r) => blockReason(r) == null && !isLocked(r) && limits[rowKey(r)]?.max !== 0,
   )
   const allChecked = checkableRows.length > 0 && checkableRows.every((r) => selected.has(rowKey(r)))
   const someChecked = checkableRows.some((r) => selected.has(rowKey(r)))
 
   // 部分勾选（半选「-」态）或全选时点击 = 取消全部（同 TEMU 主表/库存面板口径）
   const toggleAll = () => {
+    if (busy) return
     setSelected((s) => {
       const n = new Set(s)
       if (allChecked || someChecked) {
@@ -359,95 +385,73 @@ export function AutoApplyDialog({
     })
   }
 
-  /** 逐链接探测（dryRun 只探测不申报；探测被官方意外接受时 action 内自动取消回滚）。
-   *  停止补货/本地库存=0 的禁选行跳过（不可申报，也无须消耗官方调用） */
-  const probeAll = () => {
-    if (probeTargets.length === 0) return
+  /** 从可见行中只取失败或尚未探测的链接，成功上限（含 0）与手填量原样保留。 */
+  const probeAll = async () => {
+    if (blocked || running.current || !probeTargets.length) return
+    running.current = true
     abortedRef.current = false
+    setNotice("")
     setProbing(true)
     setProgress({ done: 0, total: probeTargets.length })
-    setCursor(0)
-    void (async () => {
-      let done = 0
-      const next: Record<string, ProbeLimit> = { ...limits }
-      for (let i = 0; i < orderedRows.length; i++) {
-        if (abortedRef.current) break
-        const row = orderedRows[i]!
-        if (blockReason(row) != null) continue
-        setCursor(i)
+    let reason = ""
+    let done = 0
+    let failed = 0
+    try {
+      for (const row of probeTargets) {
+        if (abortedRef.current) { reason = "探测已中止"; break }
+        const key = rowKey(row)
+        setCursor(orderedRows.indexOf(row))
+        let limit: ProbeLimit & { retryAfterMs?: number }
         try {
           const r = await autoStockingLinkAction({
             store: row.storeId,
             productSkcId: Number(row.productSkcId),
             productName: row.productName ?? undefined,
-            skuIds: row.skus.map((s) => s.skuId),
+            skuIds: row.skus.map(s => s.skuId),
             minQuantity: 1,
             probeQuantity: 100_000,
             dryRun: true,
           })
-          if (r.ok && !r.result.rollbackNote) {
-            const valid = r.result.skuLimits
-              .map((s) => s.maxQuantity)
-              .filter((x): x is number => x != null)
-            const max = valid.length > 0 ? Math.min(...valid) : null
-            next[rowKey(row)] = { max, perSku: r.result.skuLimits }
-            if (max != null && max > 0) {
-              // 回填申报量 + 自动勾选（0=不可申报无意义，不勾选）；用户已明确取消的
-              // 行不复活——重探测只回填上限，勾选态尊重先前的取消操作
-              setQuantities((s) => ({ ...s, [rowKey(row)]: String(max) }))
-              if (!excludedRef.current.has(rowKey(row))) {
-                setSelected((s) => {
-                  const n = new Set(s)
-                  n.add(rowKey(row))
-                  return n
-                })
-              }
-            } else {
-              setSelected((s) => {
-                if (!s.has(rowKey(row))) return s
-                const n = new Set(s)
-                n.delete(rowKey(row))
-                return n
-              })
-            }
-          } else if (r.ok) {
-            // 探测被官方接受（上限 ≥ 探测值）：已自动取消回滚，上限未知需人工处理
-            next[rowKey(row)] = {
-              max: null,
-              perSku: r.result.skuLimits,
-              error: r.result.rollbackNote,
-            }
+          if (!r.ok) {
+            limit = { max: null, perSku: [], error: r.error, issue: r.issue, retryAfterMs: r.retryAfterMs }
+          } else if (r.result.rollbackNote) {
+            limit = { max: null, perSku: [], error: r.result.rollbackNote,
+              issue: r.result.rolledBack ? "rolledBack" : "uncertain" }
           } else {
-            next[rowKey(row)] = { max: null, perSku: [], error: r.error }
+            const perSku = r.result.skuLimits
+            const valid = perSku.length === row.skus.length && perSku.every(s => s.maxQuantity != null)
+            limit = { max: valid ? Math.min(...perSku.map(s => s.maxQuantity!)) : null, perSku }
           }
         } catch (err) {
-          next[rowKey(row)] = {
-            max: null,
-            perSku: [],
-            error: purchaseRequestError(err, true),
-          }
+          limit = { max: null, perSku: [], error: purchaseRequestError(err, true), issue: "uncertain" }
         }
-        if (next[rowKey(row)]?.error) {
-          // 重查失败时不能沿用上次的勾选状态申报。
-          setSelected(prev => {
-            const selection = new Set(prev)
-            selection.delete(rowKey(row))
-            return selection
-          })
+        setLimits(prev => ({ ...prev, [key]: limit }))
+        if (limit.max == null) failed++
+        if (limit.max != null && limit.max > 0) {
+          const value = String(limit.max)
+          setQuantities(prev => ({ ...prev, [key]: value }))
         }
-        setLimits({ ...next })
-        done++
-        setProgress({ done, total: probeTargets.length })
+        const select = !!limit.max && !excludedRef.current.has(key)
+        setSelected(prev => {
+          const n = new Set(prev)
+          if (select) n.add(key)
+          else n.delete(key)
+          return n
+        })
+        setProgress({ done: ++done, total: probeTargets.length })
+        reason = pause(row, limit)
+        if (reason) break
       }
+      const summary = `${reason || "本轮探测完成"} · 成功 ${done - failed} · 失败 ${failed} · 未探测 ${probeTargets.length - done}`
+      setNotice(summary)
+      if (reason || failed) toast.warning(summary)
+      else toast.success(summary)
+    } finally {
+      running.current = false
       setCursor(-1)
       setProbing(false)
       setProgress(null)
-      if (abortedRef.current) {
-        toast.warning(`探测已中止：完成 ${done}/${probeTargets.length}，剩余未探测`, { duration: 8000 })
-      } else {
-        toast.success(`探测完成：${done} 个链接`)
-      }
-    })()
+    }
   }
 
   /** 筛选：可申报上限 < X 的行自动取消勾选（需先探测） */
@@ -476,91 +480,77 @@ export function AutoApplyDialog({
   const qtyState = (row: StockRow): { valid: boolean; value: number } | null => {
     const lim = limits[rowKey(row)]
     if (!lim || lim.max == null || lim.max <= 0) return null
-    const v = Math.round(Number(quantities[rowKey(row)]))
-    if (!Number.isFinite(v) || v < 1 || v > lim.max) return { valid: false, value: v }
+    const v = Number(quantities[rowKey(row)])
+    if (!Number.isSafeInteger(v) || v < 1 || v > lim.max) return { valid: false, value: v }
     return { valid: true, value: v }
   }
 
-  /** 批量申报目标 = 已勾选 且 数量有效；提交前硬过滤禁选行（同 AutoJoinDialog joinable
-   *  口径）——停止补货集合晚到时探测仍可能误勾选禁选行，此处兜底不被提交 */
+  /** 提交前再次检查可补货状态、勾选、数量以及上次申报结果。 */
   const applicable = orderedRows.filter(
-    (r) => blockReason(r) == null && selected.has(rowKey(r)) && qtyState(r)?.valid,
+    (r) => blockReason(r) == null && !isLocked(r) && selected.has(rowKey(r)) && qtyState(r)?.valid,
   )
 
   /** footer「已勾选」计数限定当前筛选可见行（与 applicable 同基），避免搜索隐藏行
    *  计入 selected 导致「取消勾选后数量不减」的误读 */
   const visibleChecked = visibleRows.filter((r) => selected.has(rowKey(r))).length
 
-  const runApply = () => {
-    // 按店铺分组（全部店铺视图跨店合并）→ 每店 ≤5/块串行（块小让逐块聚焦可见；服务端
-    // 仍逐项串行调官方 apply，官方调用总次数不变）；逐块结果写状态列，进度/中止同探测口径
-    const groups = new Map<string, Array<{ productSkcId: number; skuIds: string[]; quantity: number }>>()
-    for (const row of applicable) {
-      const item = {
-        productSkcId: Number(row.productSkcId),
-        skuIds: row.skus.map((s) => s.skuId),
-        quantity: qtyState(row)!.value,
-      }
-      const list = groups.get(row.storeId) ?? []
-      list.push(item)
-      groups.set(row.storeId, list)
-    }
-    const total = applicable.length
+  const runApply = async () => {
+    if (blocked || running.current || !applicable.length) return
+    running.current = true
     abortedRef.current = false
+    setNotice("")
+    setApplying(true)
+    const total = applicable.length
     setApplyProgress({ done: 0, total })
-    startApplying(async () => {
-      let done = 0
-      let okCount = 0
-      let badCount = 0
-      const merge = (storeId: string, items: TemuStockApplyBatchResult[]) => {
-        setStatusBySkc((prev) => {
-          const n = { ...prev }
-          for (const it of items)
-            n[`${storeId}:${it.productSkcId}`] = { ok: it.ok, ...(it.error ? { error: it.error } : {}) }
-          return n
-        })
-        okCount += items.filter((x) => x.ok).length
-        badCount += items.filter((x) => !x.ok).length
-      }
-      try {
-        let stopped = false
-        for (const [storeId, items] of groups) {
-          if (stopped) break
-          for (let i = 0; i < items.length; i += 5) {
-            if (abortedRef.current) {
-              stopped = true
-              break
-            }
-            const chunk = items.slice(i, i + 5)
-            setProcessingSkcs(new Set(chunk.map((c) => `${storeId}:${c.productSkcId}`)))
-            const r = await batchApplyTemuStockingAction({ store: storeId, items: chunk })
-            if (r.ok) merge(storeId, r.results)
-            else toast.error(r.error, { duration: 8000 })
-            done += chunk.length
-            setApplyProgress({ done, total })
-          }
+    let done = 0
+    let okCount = 0
+    let reason = ""
+    try {
+      for (const row of applicable) {
+        if (abortedRef.current) { reason = "已中止申报"; break }
+        const key = rowKey(row)
+        setProcessingSkc(key)
+        let status: StockStatus
+        try {
+          const r = await batchApplyTemuStockingAction({ store: row.storeId, items: [{
+            productSkcId: Number(row.productSkcId),
+            skuIds: row.skus.map(s => s.skuId),
+            quantity: qtyState(row)!.value,
+          }] })
+          status = !r.ok ? { ok: false, error: r.error, issue: "paused" } :
+            r.results[0] ?? { ok: false, error: "未收到申报回执", issue: "uncertain" }
+        } catch (err) {
+          status = { ok: false, error: purchaseRequestError(err, true), issue: "uncertain" }
         }
-        if (stopped) {
-          // 中止：已提交块不回滚，剩余行停留未处理，留在弹窗看结果
-          if (okCount > 0) onApplied()
-          toast.warning(`已中止申报：完成 ${done} / 共 ${total}，剩余 ${total - done} 行未提交`, { duration: 6000 })
-        } else if (okCount + badCount > 0) {
-          if (badCount === 0) toast.success(`已申报 ${okCount} 个链接的备货`)
-          else toast.warning(`申报完成：${okCount} 成功 / ${badCount} 失败`, { duration: 8000 })
-          if (okCount > 0) onApplied()
+        setStatusBySkc(prev => ({ ...prev, [key]: status }))
+        if (status.ok) okCount++
+        if (stockLocked(undefined, status)) {
+          setSelected(prev => {
+            const n = new Set(prev)
+            n.delete(key)
+            return n
+          })
         }
-      } catch (err) {
-        toast.error(purchaseRequestError(err, true), { duration: 8000 })
-      } finally {
-        setProcessingSkcs(new Set())
-        setApplyProgress(null)
+        setApplyProgress({ done: ++done, total })
+        reason = pause(row, status)
+        if (reason) break
       }
-    })
+      const summary = `${reason || "本轮申报完成"} · 成功 ${okCount} · 未成功 ${done - okCount} · 未提交 ${total - done}`
+      setNotice(summary)
+      if (reason || done !== okCount) toast.warning(summary)
+      else toast.success(summary)
+      if (okCount > 0) onApplied()
+    } finally {
+      running.current = false
+      setProcessingSkc("")
+      setApplyProgress(null)
+      setApplying(false)
+    }
   }
 
   const doneCount = Object.keys(statusBySkc).length
-  const okDone = Object.values(statusBySkc).filter((s) => s.ok).length
-  const busy = probing || applying
+  const okDone = Object.values(statusBySkc).filter(s => s.ok).length
+  const uncertain = Object.values(statusBySkc).filter(s => s.issue === "uncertain").length
 
   return (
     <>
@@ -580,9 +570,8 @@ export function AutoApplyDialog({
         <DialogHeader>
           <DialogTitle>自动申报备货（{rows.length} 个在售链接）</DialogTitle>
           <DialogDescription>
-            按近7日销量降序；停止补货与本地库存为 0 的链接置顶显示、不可勾选（可申报上限列徽标提示原因）。
-            探测 = 以超大数值调官方申报接口，从错误文案解析各 SKU
-            可申报上限并回填、自动勾选；上限 0 = 当前不可申报（锁定不可改），修改量不得超过上限。批量申报仅提交勾选行，结果见「状态」列。
+            获取可申报量会对当前列表中可补货的链接逐个尝试真实申报（每个 SKU 10 万件），从平台回复读取上限。若平台受理，将尝试自动取消。
+            继续探测只处理失败和未探测的链接。正式申报仅提交已勾选且数量有效的行。
           </DialogDescription>
         </DialogHeader>
 
@@ -610,9 +599,9 @@ export function AutoApplyDialog({
             </>
           ) : (
             <>
-              <Button size="sm" className="h-8 text-xs" disabled={busy || loading || probeTargets.length === 0} onClick={probeAll}>
+              <Button size="sm" className="h-8 text-xs" disabled={blocked || busy || loading || probeTargets.length === 0} onClick={probeAll}>
                 <Zap className="size-4" />
-                获取可申报量（{probeTargets.length}）
+                {Object.keys(limits).length ? "继续探测" : "获取可申报量"}（{probeTargets.length}）
               </Button>
               <Button
                 variant="outline"
@@ -630,6 +619,10 @@ export function AutoApplyDialog({
           )}
         </div>
 
+        {notice && <p role="status" className="text-xs text-muted-foreground">
+          {notice}{cooldown > 0 && ` · ${cooldown} 秒后可手动继续`}
+        </p>}
+        {review && <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-xs break-all text-destructive">{review}</p>}
         {partialErrors.length > 0 && (
           <p className="rounded-md bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-400">
             部分店铺加载失败：{partialErrors.map((e) => `${e.store}（${e.error}）`).join("；")}
@@ -666,19 +659,19 @@ export function AutoApplyDialog({
                 const lim = limits[rowKey(r)]
                 const qs = qtyState(r)
                 const over = qs != null && !qs.valid
-                const locked = !lim || lim.max == null || lim.max <= 0
+                const locked = isLocked(r) || !lim || lim.max == null || lim.max <= 0
                 const block = blockReason(r)
                 return (
                   <TableRow
                     key={rowKey(r)}
                     className={
-                      i === cursor || processingSkcs.has(rowKey(r)) ? "bg-primary/5" : undefined
+                      i === cursor || processingSkc === rowKey(r) ? "bg-primary/5" : undefined
                     }
                   >
                     <TableCell>
                       <Checkbox
                         checked={selected.has(rowKey(r))}
-                        disabled={busy || block != null || lim?.max === 0}
+                        disabled={busy || isLocked(r) || block != null || lim?.max === 0}
                         onCheckedChange={() =>
                           setSelected((s) => {
                             const n = new Set(s)
@@ -752,7 +745,8 @@ export function AutoApplyDialog({
                               <Tooltip>
                                 <TooltipTrigger className="cursor-default">
                                   <Badge className="rounded-[4px] bg-red-500/15 px-1 text-[10px] text-red-700 dark:text-red-400">
-                                    探测失败
+                                    {lim.issue === "limited" ? "平台限频" : lim.issue === "uncertain" ? "待核实" :
+                                      lim.issue === "rolledBack" ? "已自动取消" : "探测失败"}
                                   </Badge>
                                 </TooltipTrigger>
                                 <TooltipContent className="max-w-64 break-all">{lim.error}</TooltipContent>
@@ -820,7 +814,7 @@ export function AutoApplyDialog({
                       <StatusIconCell
                         status={statusBySkc[rowKey(r)]}
                         rowKey={`${store ? "" : `${r.storeName} · `}SKC ${r.productSkcId}`}
-                        processing={processingSkcs.has(rowKey(r))}
+                        processing={processingSkc === rowKey(r)}
                       />
                     </TableCell>
                     {!store && (
@@ -836,7 +830,7 @@ export function AutoApplyDialog({
         <DialogFooter className="items-center gap-2">
           <span className="mr-auto text-xs text-muted-foreground">
             {doneCount > 0
-              ? `申报结果：成功 ${okDone} / 失败 ${doneCount - okDone}（悬停状态列看原因）`
+              ? `申报结果：成功 ${okDone} / 失败 ${doneCount - okDone - uncertain} / 待核实 ${uncertain}`
               : applicable.length > 0
                 ? `已勾选 ${visibleChecked} 行，其中 ${applicable.length} 行数量有效待申报`
                 : "勾选并探测后按「批量申报」提交（数量需 ≤ 可申报上限）"}
@@ -862,7 +856,7 @@ export function AutoApplyDialog({
           ) : (
             <Button
               size="sm"
-              disabled={busy || applicable.length === 0}
+              disabled={blocked || busy || applicable.length === 0}
               onClick={() => setConfirming(true)}
             >
               <Send className="size-4" />

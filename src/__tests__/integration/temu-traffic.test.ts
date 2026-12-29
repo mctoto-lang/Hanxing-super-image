@@ -57,6 +57,26 @@ describe("TEMU 共享流量控制（真实 Redis，模拟网关）", () => {
     expect(next - times[2]).toBeGreaterThanOrEqual(360)
   })
 
+  it("探测和申报共享独立冷却，排队中的同应用请求退出且不重放，查询和其他应用可继续", async () => {
+    const ctx = shop()
+    const type = "bg.glo.purchaseorder.apply"
+    const sent = vi.fn()
+    let started!: () => void
+    const ready = new Promise<void>(resolve => { started = resolve })
+    const first = withTemuTraffic(ctx, type, async limited => {
+      started()
+      await delay(150)
+      limited("pa-test")
+    })
+    await ready
+    const queued = withTemuTraffic(shop(ctx.appKey), type, sent)
+    await Promise.all([first, expect(queued).rejects.toMatchObject({ name: "TemuStockCooldownError" })])
+    await expect(withTemuTraffic(ctx, type, sent)).rejects.toMatchObject({ name: "TemuStockCooldownError" })
+    expect(sent).not.toHaveBeenCalled()
+    await withTemuTraffic(ctx, "bg.glo.purchaseorder.get", async () => true)
+    await withTemuTraffic(shop(), type, async () => true)
+  })
+
   it("广告限频只让同应用广告冷却，排队的广告不阻塞履约查询", async () => {
     const ctx = shop()
     const type = "bg.glo.searchrec.ad.detail.query"

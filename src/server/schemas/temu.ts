@@ -61,6 +61,7 @@ export const temuProductFiltersSchema = z.strictObject({
 
 export const temuShipListQuerySchema = z.object({
   store: z.string().uuid(),
+  onlyUnprinted: z.boolean().optional(),
   stores: z.array(z.string().uuid()).max(100).optional(),
   batch: z.array(z.object({
     storeId: z.string().uuid(), deliveryOrderSn: z.string().trim().min(1).max(64),
@@ -115,6 +116,7 @@ export const temuShipBatchRowsQuerySchema = z.object({
  *  与列表查询同款条件），返回 {id, name, count} 供下拉徽标展示 */
 export const temuShipExpressOptionsSchema = z.object({
   store: z.string().uuid(),
+  onlyUnprinted: z.boolean().optional(),
   stores: z.array(z.string().uuid()).max(100).optional(),
   warehouseStore: z.string().uuid().optional(),
   statusPreset: z

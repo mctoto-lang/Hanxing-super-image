@@ -86,15 +86,20 @@ export async function requestShipBoxMarkQuiet(
 export async function openShipBoxMarkPage(store: string, sns: string[]): Promise<boolean> {
   if (sns.length === 0) return false
   const w = window.open("", "_blank")
+  if (!w) {
+    toast.error("打印窗口被拦截，请允许弹出窗口后重试")
+    return false
+  }
   try {
+    w.opener = null
     const r = await getShipBoxMarkPrintUrlAction({ store, deliveryOrderSns: sns })
     if (!r.ok) {
       w?.close()
       toast.error(r.error, { duration: 8000 })
       return false
     }
-    if (w) w.location.href = r.url
-    else window.open(r.url, "_blank", "noopener")
+    if (w.closed) return false
+    w.location.href = r.url
     toast.success(
       sns.length > 1
         ? `已打开官方打印页（${sns.length} 单打包标签合并一页；链接 10 分钟内单次有效）`
@@ -120,7 +125,12 @@ export async function openShipBarcodePrint(store: string, skuIds: Array<number |
     return false
   }
   const w = window.open("", "_blank")
+  if (!w) {
+    toast.error("打印窗口被拦截，请允许弹出窗口后重试")
+    return false
+  }
   try {
+    w.opener = null
     const r = await getShipBarcodePrintUrlAction({ store, productSkuIds: ids, onlyThisStore })
     if (!r.ok) {
       w?.close()
@@ -128,9 +138,17 @@ export async function openShipBarcodePrint(store: string, skuIds: Array<number |
       return false
     }
     const [first, ...rest] = r.urls
-    if (w) w.location.href = first
-    else window.open(first, "_blank", "noopener")
-    for (const u of rest) window.open(u, "_blank", "noopener")
+    if (w.closed) return false
+    w.location.href = first
+    for (const u of rest) {
+      const extra = window.open("", "_blank")
+      if (!extra) {
+        toast.warning("部分商品条码窗口被拦截，请核对已打开的打印页，本批未标记为已打印")
+        return false
+      }
+      extra.opener = null
+      extra.location.href = u
+    }
     if (r.urls.length > 1) {
       toast.success(`已打开 ${r.urls.length} 个官方打印页（发货单跨供应商主体，按主体分组；链接 10 分钟内单次有效）`, { duration: 10_000 })
     }

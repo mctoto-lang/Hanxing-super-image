@@ -42,9 +42,11 @@ vi.mock("@/server/services/temu-cache", async importOriginal => {
     },
   }
 })
+// 每个用例模拟独立应用，避免上一条真实 Redis 冷却影响下一条。
+let testApp = randomUUID()
 vi.mock("@/lib/temu-api/app-config", () => ({
   getTemuAppCredential: async () => ({
-    appKey: "test-temu-fulfillment-app",
+    appKey: testApp,
     appSecret: "test-app-secret",
     source: "test",
   }),
@@ -234,7 +236,10 @@ afterAll(async () => {
   vi.unstubAllGlobals()
 })
 
-afterEach(() => invalidateTemuCache(entId))
+afterEach(() => {
+  testApp = randomUUID()
+  invalidateTemuCache(entId)
+})
 
 describe("备货单查询", () => {
   it("网页查询限单店，保留企业、主体和备货权限校验，不允许空店铺查询全部", async () => {
@@ -634,7 +639,7 @@ describe("可申报备货商品与批量申报", () => {
     vi.stubGlobal("fetch", fn)
     const r = await batchApplyTemuStockingAction({
       store: storeId,
-      items: [{ productSkcId: 91001, productName: "可备货鸟笼", skuIds: ["111"], quantity: 2 }],
+      items: [{ productSkcId: 91003, productName: "可备货鸟笼", skuIds: ["111"], quantity: 2 }],
     })
     expect(r.ok).toBe(true)
     if (!r.ok) return
@@ -928,7 +933,7 @@ describe("自动备货（apply 大数值钓上限）", () => {
     mockSession.userId = ownerId
     const fn = mockFulfillmentFetch({}, { "bg.glo.purchaseorder.apply": { errorCode, errorMsg: "请求达到上限，请等待 120 秒" } })
     vi.stubGlobal("fetch", fn)
-    const r = await autoStockingLinkAction({ store: storeId, productSkcId: 2282117255, skuIds: ["111"], minQuantity: 10 })
+    const r = await autoStockingLinkAction({ store: storeId, productSkcId: 2200000000 + errorCode, skuIds: ["111"], minQuantity: 10 })
     expect(r.ok).toBe(false)
     expect(fn).toHaveBeenCalledTimes(1)
   })
@@ -956,13 +961,13 @@ describe("自动备货（apply 大数值钓上限）", () => {
     expect(applyBodies(fn)).toHaveLength(1)
   })
 
-  it("达标按最大量备满：探测失败→正式申报各 SKU 各自上限", async () => {
+  it("达标按最大量备满：探测失败→正式申报各 SKU 各自上限", { timeout: 15_000 }, async () => {
     mockSession.userId = ownerId
     const fn = seqAutoFetch("SKU 111 最多可申请300件，SKU 222 最多可申请500件")
     vi.stubGlobal("fetch", fn)
     const r = await autoStockingLinkAction({
       store: storeId,
-      productSkcId: 2282117255,
+      productSkcId: 2282117256,
       skuIds: ["111", "222"],
       minQuantity: 100,
     })
@@ -1026,7 +1031,7 @@ describe("自动备货（apply 大数值钓上限）", () => {
     vi.stubGlobal("fetch", fn)
     const r = await autoStockingLinkAction({
       store: storeId,
-      productSkcId: 2282117255,
+      productSkcId: 2282117257,
       skuIds: ["111"],
       minQuantity: 100,
     })
@@ -1038,6 +1043,35 @@ describe("自动备货（apply 大数值钓上限）", () => {
       .map((c) => JSON.parse(String(c[1]?.body)) as Record<string, unknown>)
       .find((b) => b.type === "bg.glo.purchaseorder.cancel")
     expect(cancel!.subPurchaseOrderSnList).toEqual(["WB2610229999"])
+    if (!isSuccess) {
+      const retry = await autoStockingLinkAction({ store: storeId, productSkcId: 2282117257,
+        skuIds: ["111"], minQuantity: 1, dryRun: true })
+      expect(retry).toMatchObject({ ok: false, issue: "uncertain" })
+      expect(fn).toHaveBeenCalledTimes(2)
+    }
+  })
+
+  it("申报首项限频即停，同应用后续探测不发出，已拒绝项不标为已受理", async () => {
+    mockSession.userId = ownerId
+    const fn = mockFulfillmentFetch({}, { "bg.glo.purchaseorder.apply": { errorCode: 4000004, errorMsg: "requests too frequently" } })
+    vi.stubGlobal("fetch", fn)
+    const items = [901, 902, 903].map(productSkcId => ({ productSkcId, skuIds: ["122"], quantity: 2 }))
+    const first = await batchApplyTemuStockingAction({ store: storeId, items })
+    expect(first).toMatchObject({ ok: true, results: [{ productSkcId: 901, ok: false, issue: "limited", retryAfterMs: 60000 }] })
+    const second = await autoStockingLinkAction({ store: storeId, productSkcId: 902, skuIds: ["122"], minQuantity: 1, dryRun: true })
+    expect(second).toMatchObject({ ok: false, issue: "limited", error: expect.stringContaining("未发送") })
+    expect(fn).toHaveBeenCalledOnce()
+  })
+
+  it.each([true, false])("申报回执正常返回 %s，再点同一链接不重发", async (received) => {
+    mockSession.userId = ownerId
+    const fn = mockFulfillmentFetch({ "bg.glo.purchaseorder.apply": { applyResult: true } })
+    if (!received) fn.mockRejectedValueOnce(new TypeError("fetch failed"))
+    vi.stubGlobal("fetch", fn)
+    const input = { store: storeId, items: [{ productSkcId: received ? 906 : 907, skuIds: ["122"], quantity: 2 }] }
+    expect(await batchApplyTemuStockingAction(input)).toMatchObject({ results: [received ? { ok: true } : { ok: false, issue: "uncertain" }] })
+    expect(await batchApplyTemuStockingAction(input)).toMatchObject({ results: [{ ok: false, issue: "uncertain" }] })
+    expect(fn).toHaveBeenCalledOnce()
   })
 })
 

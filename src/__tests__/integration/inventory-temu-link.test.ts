@@ -19,6 +19,9 @@ import { deductShipmentInventory } from "@/server/services/inventory-core"
 import {
   getShipInventoryRefAction,
   getShipOrdersNeedingBarcodeAction,
+  getTemuShipOrdersAction,
+  getShipExpressOptionsAction,
+  markShipPrintedAction,
   getTemuSyncShipOrdersAction,
   sendPackingAction,
   syncTemuShipDeductAction,
@@ -440,13 +443,13 @@ describe("装箱发货 × 库存联动", () => {
     }
   })
 
-  it("需要打印条码标记：档案条码为空→标记；填条码→不标记；未建档不标记", async () => {
+  it("需要打印条码标记：需要打印时标记，出厂已贴或未建档不标记", async () => {
     const r1 = await getShipOrdersNeedingBarcodeAction({
       sns: [snOf("BLOCK"), snOf("DIRECT"), snOf("NOARCH")],
     })
     expect(r1.ok).toBe(true)
     if (r1.ok) {
-      // B9001 档案条码为空（未预贴）→ 含该货号的单标记
+      // B9001 未预贴，含该货号的单标记
       expect(r1.sns).toContain(snOf("BLOCK"))
       expect(r1.sns).toContain(snOf("DIRECT"))
       // B9999 未建档 → 不标记
@@ -463,6 +466,33 @@ describe("装箱发货 × 库存联动", () => {
     const r2 = await getShipOrdersNeedingBarcodeAction({ sns: [snOf("BLOCK")] })
     expect(r2.ok).toBe(true)
     if (r2.ok) expect(r2.sns).toHaveLength(0)
+  })
+
+  it("待仓库收货只看未打印：分页前核对打包标签及必需条码，合并打印按单记录", async () => {
+    const date = new Date("2026-12-29T08:00:00+08:00")
+    await db.insert(inventoryProducts).values([false, true].map((barcodePrePasted, i) => ({
+      enterpriseId: entId, productCode: "PX" + (i + 1), name: "打印测试" + i, createdBy: userId, barcodePrePasted,
+    })))
+    const sns = ["A","B","C","D","E","F"].map(x => snOf("PRINT" + x))
+    await db.insert(temuShipOrders).values(sns.map((deliveryOrderSn, i) => ({
+      storeId, deliveryOrderSn, skcExtCode: ["PX01","PX2","PX1","PX2","PX1","PX3"][i],
+      status: 1, expressCompanyId: 901, expressBatchSn: "PRINT", expectPickUpGoodsTime: date,
+      // 平台自动生成了箱唛但仓库没打开打印页，也要能筛出来。
+      isPrintBoxMark: true, boxMarkPrintedAt: i >= 2 ? date : null, barcodePrintedAt: i === 4 ? date : null,
+      contentHash: "print-test", capturedAt: date,
+    })))
+    const opts = { store: storeId, statusPreset: "shipping", pickupFrom: "2026-12-29", pickupTo: "2026-12-29" }
+    const query = { ...opts, onlyUnprinted: true }
+    expect(await getTemuShipOrdersAction(opts)).toMatchObject({ total: 6 })
+    expect(await getTemuShipOrdersAction({ ...query, pageSize: 1, page: 2 }))
+      .toMatchObject({ total: 3, rows: [{ deliveryOrderSn: sns[1] }] })
+    expect(await getShipExpressOptionsAction(query)).toMatchObject({ rows: [{ id: 901, count: 3 }] })
+    await markShipPrintedAction({ store: storeId, sns: sns.slice(0, 2), kind: "boxMark" })
+    expect(await getTemuShipOrdersAction(query))
+      .toMatchObject({ total: 2, rows: [{ deliveryOrderSn: sns[2] }, { deliveryOrderSn: sns[0] }] })
+    await markShipPrintedAction({ store: storeId, sns: [sns[0]!, sns[2]!], kind: "barcode" })
+    expect(await getTemuShipOrdersAction(query)).toMatchObject({ total: 0 })
+    expect(await getTemuShipOrdersAction(opts)).toMatchObject({ total: 6 })
   })
 
   it("官方已受理但库存被其他业务用完时可跨日期对账，并发补扣只产生一笔流水", async () => {

@@ -11,6 +11,8 @@ import {
   callTemuApi,
   fulfillmentErrorHint,
   isDefiniteTemuRejection,
+  isTemuRateLimited,
+  type TemuCallContext,
   isTemuPermissionError,
   isTemuTokenExpired,
   TemuApiError,
@@ -18,7 +20,9 @@ import {
 import { getTemuCallContext } from "@/server/services/temu-sync"
 import { temuCached, invalidateTemuCache } from "@/server/services/temu-cache"
 import { PURCHASE_ORDER_STATUS } from "@/lib/temu-api/workbench-labels"
-import { TemuQueueTimeoutError } from "@/lib/temu-api/rate-limit"
+import { STOCK_COOLDOWN_MS, TemuQueueTimeoutError, TemuStockCooldownError } from "@/lib/temu-api/rate-limit"
+import { StockPendingError, withStockAttempt } from "@/server/services/temu-stock-guard"
+import { parseStockLimits, type StockStatus } from "@/lib/temu/stocking"
 import {
   mergePurchaseOrders, PURCHASE_PAGE_BUDGET_MS, PURCHASE_PAGE_SIZE, PURCHASE_PAGES_PER_BATCH, type StockingType,
 } from "@/lib/temu/purchase-orders"
@@ -550,11 +554,24 @@ export async function getStockableProductsAction(input: {
   })
 }
 
-export interface TemuStockApplyBatchResult {
+export interface TemuStockApplyBatchResult extends StockStatus {
   productSkcId: number
   productName: string
-  ok: boolean
-  error?: string
+}
+
+async function stockFailure(storeId: string, err: unknown) {
+  const error = await toWorkbenchError(storeId, err)
+  if (err instanceof TemuStockCooldownError) {
+    return { ok: false, error, issue: "limited", retryAfterMs: err.retryAfterMs } as const
+  }
+  const limited = isTemuRateLimited(err)
+  const uncertain = err instanceof StockPendingError || (err instanceof TemuApiError && !isDefiniteTemuRejection(err))
+  return {
+    ok: false, error,
+    issue: uncertain ? "uncertain" : limited ? "limited" :
+      err instanceof TemuQueueTimeoutError || !(err instanceof TemuApiError) ? "paused" : undefined,
+    retryAfterMs: limited ? STOCK_COOLDOWN_MS : undefined,
+  } as const
 }
 
 /**
@@ -574,7 +591,7 @@ export async function batchApplyTemuStockingAction(
   const results: TemuStockApplyBatchResult[] = []
   for (const item of q.items) {
     try {
-      await callTemuApi(
+      await withStockAttempt(built, guard.store.id, item.productSkcId, ctx => callTemuApi(
         "bg.glo.purchaseorder.apply",
         {
           productSkcId: item.productSkcId,
@@ -583,16 +600,17 @@ export async function batchApplyTemuStockingAction(
             productSkuPurchaseQuantity: item.quantity,
           })),
         },
-        built,
-      )
+        ctx,
+      ))
       results.push({ productSkcId: item.productSkcId, productName: item.productName ?? "", ok: true })
     } catch (err) {
+      const failure = await stockFailure(guard.store.id, err)
       results.push({
         productSkcId: item.productSkcId,
         productName: item.productName ?? "",
-        ok: false,
-        error: await toWorkbenchError(guard.store.id, err),
+        ...failure,
       })
+      if (failure.issue) break
     }
   }
   // 任一项申报成功都会改变备货单/可申报池，失效面板缓存（与工作台写路径对齐）
@@ -999,39 +1017,33 @@ export interface TemuAutoStockResult {
   rollbackNote?: string
 }
 
-/** 从探测错误的官方原始文案解析上限数字（0=不可申报也是有效上限）：先剔除 skuId 自身数字
- *  与错误码（本次 errorCode / 3002 / 3000 定制品码），再按数量对齐；单数字=各 SKU 同值 */
-function parseLimitsFromError(
-  officialMsg: string,
-  skuIds: string[],
-  errCode?: number,
-): Array<number | null> {
-  let msg = officialMsg
-  for (const id of skuIds) msg = msg.split(id).join(" ")
-  const nums = (msg.match(/\d+/g) ?? [])
-    .map(Number)
-    .filter((n) => n >= 0 && n <= 100_000 && n !== 3002 && n !== 3000 && n !== errCode)
-  if (nums.length === 0) return skuIds.map(() => null)
-  if (nums.length === 1) return skuIds.map(() => nums[0]!)
-  if (nums.length === skuIds.length) return nums
-  return skuIds.map(() => null)
-}
+type StockProbeResponse = { ok: true; result: TemuAutoStockResult } | Awaited<ReturnType<typeof stockFailure>> |
+  { ok: false; error: string; issue?: undefined; retryAfterMs?: undefined }
 
-/** 单链接自动备货：探测（大数值）→ 解析上限 → 达标 SKU 按最大量申报；客户端逐链接调用。
- *  非 dryRun 分支自 stock-view 删除后仅集成测试使用，保留供后续恢复 UI，勿直接在新 UI 接线 */
-export async function autoStockingLinkAction(
-  input: unknown,
-): Promise<{ ok: true; result: TemuAutoStockResult } | { ok: false; error: string }> {
-  const q = temuAutoStockSchema.parse(input)
-  const guard = await requireTemuStore(q.store, "temu_purchase")
+/** 保留大数值探测。dryRun 只跳过按上限正式申报，探测本身仍是真实写操作。 */
+export async function autoStockingLinkAction(input: unknown): Promise<StockProbeResponse> {
+  const parsed = temuAutoStockSchema.safeParse(input)
+  if (!parsed.success) return { ok: false, error: "请核对备货商品及 SKU 参数" }
+  const q = parsed.data
+  const guard = await requireTemuWriteStore(q.store, "temu_purchase", "temu_apply_stocking")
   if (!guard.ok) return guard
   const built = await getTemuCallContext(guard.store)
   if ("error" in built) return { ok: false, error: built.error }
+  try {
+    return await withStockAttempt(built, guard.store.id, q.productSkcId, (ctx, recordRollback) =>
+      probeStock(q, guard.store, ctx, recordRollback))
+  } catch (err) {
+    return stockFailure(guard.store.id, err)
+  }
+}
 
+async function probeStock(
+  q: z.infer<typeof temuAutoStockSchema>, store: StoreRow, built: TemuCallContext,
+  recordRollback: (confirmed: boolean) => void,
+): Promise<StockProbeResponse> {
   // 1) 探测：全 SKU 报大数值，期望官方以错误文案返回各自上限
   let rawError: string | null = null
   let officialMsg: string | null = null
-  let errCode: number | undefined
   let probeAccepted = false
   let probeRaw = ""
   try {
@@ -1047,10 +1059,12 @@ export async function autoStockingLinkAction(
       built,
     )
     probeAccepted = true
+    recordRollback(false)
     probeRaw = JSON.stringify(env.result ?? env)
   } catch (err) {
-    rawError = await toWorkbenchError(guard.store.id, err)
-    if (isTemuPermissionError(err) || isTemuTokenExpired(err)) return { ok: false, error: rawError }
+    const failure = await stockFailure(store.id, err)
+    rawError = failure.error
+    if (failure.issue || isTemuPermissionError(err) || isTemuTokenExpired(err)) return failure
     // 系统异常、限频或权限错误中的等待秒数、请求号等数字均不能作为申报上限。
     if (!(err instanceof TemuApiError) || !isDefiniteTemuRejection(err) || err.errorCode === 4000004 ||
       !err.errorMsg || !/(?:申请|申报|备货|下单|采购|数量|件数)/.test(err.errorMsg) ||
@@ -1058,7 +1072,6 @@ export async function autoStockingLinkAction(
       return { ok: false, error: rawError }
     }
     officialMsg = err.errorMsg
-    errCode = err.errorCode
   }
   if (probeAccepted) {
     // 探测被官方接受（无上限拦截）：尽力回滚，绝不停留在大数值申报
@@ -1088,13 +1101,14 @@ export async function autoStockingLinkAction(
       rollbackNote = "探测申报被官方接受且响应未含单号——请立即到「备货单」页核查并手动取消！"
     }
     // 探测已真实产生/取消过备货单，失效面板缓存让备货单列表立即反映回滚结果
-    invalidateTemuCache(guard.store.enterpriseId)
+    recordRollback(rolledBack)
+    invalidateTemuCache(store.enterpriseId)
     return {
       ok: true,
       result: {
         dryRun: q.dryRun,
         rawError: null,
-        skuLimits: q.skuIds.map((id) => ({ skuId: id, maxQuantity: q.probeQuantity })),
+        skuLimits: q.skuIds.map((id) => ({ skuId: id, maxQuantity: null })),
         applied: [],
         rolledBack,
         rollbackNote,
@@ -1103,7 +1117,7 @@ export async function autoStockingLinkAction(
   }
 
   // 2) 解析上限（数量对齐 skuIds；单数字=各 SKU 同值；对不齐=解析失败交试跑人工确认）
-  const limits = parseLimitsFromError(officialMsg ?? "", q.skuIds, errCode)
+  const limits = parseStockLimits(officialMsg ?? "", q.skuIds)
   const skuLimits: TemuAutoStockSkuLimit[] = q.skuIds.map((id, i) => ({
     skuId: id,
     maxQuantity: limits[i] ?? null,
@@ -1144,9 +1158,9 @@ export async function autoStockingLinkAction(
       built,
     )
   } catch (err) {
-    return { ok: false, error: `按上限申报失败：${await toWorkbenchError(guard.store.id, err)}` }
+    return stockFailure(store.id, err)
   }
   // 申报成功后失效面板缓存：备货单待办/可申报池立即刷新
-  invalidateTemuCache(guard.store.enterpriseId)
+  invalidateTemuCache(store.enterpriseId)
   return { ok: true, result: { dryRun: false, rawError, skuLimits, applied: qualified.map((x) => ({ skuId: x.skuId, quantity: x.maxQuantity! })) } }
 }

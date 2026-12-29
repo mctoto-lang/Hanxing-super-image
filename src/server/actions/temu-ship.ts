@@ -50,6 +50,7 @@ import {
   getMainWarehouseId,
   loadProductMapBySnKey,
   normalizeSn,
+  normalizedProductSn,
   requireInventory,
   shipmentAllowsStockDeduction,
   shipmentConfirmed,
@@ -519,10 +520,18 @@ function shipListOrders(ids: string[], preferredStore: string, batch?: Map<strin
     .as("ship_list")
 }
 
-function shipListConditions(orders: ReturnType<typeof shipListOrders>, q: Partial<typeof temuShipListQuerySchema._output>) {
+function shipListConditions(orders: ReturnType<typeof shipListOrders>, q: Partial<typeof temuShipListQuerySchema._output>, enterpriseId?: string) {
   const conditions = []
   const statusList = q.statusPreset && STATUS_PRESET[q.statusPreset]
   if (statusList) conditions.push(inArray(orders.status, statusList))
+  // 在去重后、分页前按本站实际打开打印页的记录筛选。自动预约生成箱唛不代表仓库已打印。
+  if (q.statusPreset === "shipping" && q.onlyUnprinted && enterpriseId) {
+    const needBarcode = db.select({ code: normalizedProductSn(inventoryProducts.productCode) })
+      .from(inventoryProducts).where(and(eq(inventoryProducts.enterpriseId, enterpriseId),
+        sql`coalesce(${inventoryProducts.barcodePrePasted}, false) = false`))
+    conditions.push(or(isNull(orders.boxMarkPrintedAt),
+      and(isNull(orders.barcodePrintedAt), inArray(normalizedProductSn(orders.skcExtCode), needBarcode))))
+  }
   if (q.skcExtCode) conditions.push(eq(orders.skcExtCode, q.skcExtCode.trim()))
   if (q.subPurchaseOrderSn) conditions.push(eq(orders.subPurchaseOrderSn, q.subPurchaseOrderSn.trim()))
   if (q.deliveryOrderSn) conditions.push(eq(orders.deliveryOrderSn, q.deliveryOrderSn.trim()))
@@ -661,7 +670,7 @@ export async function getTemuShipOrdersAction(input: unknown) {
     batch!.set(item.storeId, list)
   }
   const orders = shipListOrders(ids, (q.warehouseId != null ? q.warehouseStore : undefined) ?? q.store, batch)
-  const where = and(...shipListConditions(orders, q))
+  const where = and(...shipListConditions(orders, q, stores[0]?.enterpriseId))
   const pageRows = () => db.select({ sn: orders.deliveryOrderSn, status: orders.status, storeId: orders.storeId })
     .from(orders).where(where)
     .orderBy(sql`coalesce(${orders.deliverTime}, ${orders.deliveryOrderCreateTime}) desc nulls last`, desc(orders.deliveryOrderSn))
@@ -861,7 +870,7 @@ export async function getShipExpressOptionsAction(input: unknown) {
   const orders = shipListOrders(scope.ids, (q.warehouseId != null ? q.warehouseStore : undefined) ?? q.store)
   const rows = scope.ids.length ? await db.select({ id: orders.expressCompanyId,
     name: sql<string | null>`max(${orders.expressCompany})`, count: sql<number>`count(*)::int` })
-    .from(orders).where(and(...shipListConditions(orders, q), isNotNull(orders.expressCompanyId)))
+    .from(orders).where(and(...shipListConditions(orders, q, scope.stores[0]?.enterpriseId), isNotNull(orders.expressCompanyId)))
     .groupBy(orders.expressCompanyId).orderBy(desc(sql`count(*)`), orders.expressCompanyId) : []
   return { ok: true as const, rows: rows.map(r => ({ id: r.id!, name: r.name ?? "物流商 " + r.id, count: r.count })) }
 }
