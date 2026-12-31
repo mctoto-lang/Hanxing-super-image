@@ -31,6 +31,7 @@ import {
   getShipBarcodePrintUrlAction,
   getShipBoxMarkPrintUrlAction,
   sendPackingAction,
+  type TemuShipMallAddress,
   type TemuShipOrderRow,
   type TemuShipPackingMatchResult,
 } from "@/server/actions/temu-ship"
@@ -166,6 +167,7 @@ export const chunkSns = packingBatches<string>
 
 type PackingProps = {
   store: string
+  storeLabel: string
   rows: TemuShipOrderRow[]
   onOpenChange: (open: boolean) => void
   onDone: () => void
@@ -176,11 +178,11 @@ export function PackingDialog({ open, ...props }: PackingProps & { open: boolean
   return open && props.rows.length ? <PackingBatches {...props} /> : null
 }
 
-function PackingBatches({ store, rows, onOpenChange, onDone }: PackingProps) {
+function PackingBatches({ store, storeLabel, rows, onOpenChange, onDone }: PackingProps) {
   const batches = React.useMemo(() => packingBatches(rows), [rows])
   const [index, setIndex] = React.useState(0)
   const [factoryDirect, setFactoryDirect] = React.useState(false)
-  return <PackingStep key={index} store={store} rows={batches[index]!}
+  return <PackingStep key={index} store={store} storeLabel={storeLabel} rows={batches[index]!}
     index={index} count={batches.length} factoryDirect={factoryDirect} setFactoryDirect={setFactoryDirect}
     onOpenChange={open => {
       if (!open && index > 0) onDone()
@@ -195,7 +197,7 @@ function PackingBatches({ store, rows, onOpenChange, onDone }: PackingProps) {
     }} />
 }
 
-function PackingStep({ store, rows, onOpenChange, onDone, index, count, factoryDirect, setFactoryDirect }: PackingProps & {
+function PackingStep({ store, storeLabel, rows, onOpenChange, onDone, index, count, factoryDirect, setFactoryDirect }: PackingProps & {
   index: number
   count: number
   factoryDirect: boolean
@@ -206,7 +208,8 @@ function PackingStep({ store, rows, onOpenChange, onDone, index, count, factoryD
   const [weightKg, setWeightKg] = React.useState("")
   const [volume, setVolume] = React.useState("")
   const [matchInfo, setMatchInfo] = React.useState<TemuShipPackingMatchResult | null>(null)
-  const [mallAddrs, setMallAddrs] = React.useState<Array<{ id: number; label: string; isDefault: boolean; fullText: string }>>([])
+  const [mallAddrs, setMallAddrs] = React.useState<TemuShipMallAddress[]>([])
+  const [addressError, setAddressError] = React.useState("")
   const [addressId, setAddressId] = React.useState<number | null>(null)
   const [pkgNum, setPkgNum] = React.useState("")
   const [logistics, setLogistics] = React.useState<Awaited<ReturnType<typeof getLogisticsMatchAction>> | null>(null)
@@ -227,7 +230,8 @@ function PackingStep({ store, rows, onOpenChange, onDone, index, count, factoryD
   const totalPackages = rows.reduce((acc, r) => acc + pkgCountOf(r), 0)
   const totalSkus = rows.reduce((acc, r) => acc + (r.deliverSkcNum ?? 0), 0)
   const receive = rows[0]?.receiveAddress ?? null
-  const selAddr = mallAddrs.find((a) => a.id === (addressId ?? rows[0]?.deliveryAddressId))
+  const selAddr = mallAddrs.find((a) => a.id === addressId)
+  const fieldsDisabled = loading || sending || !mallAddrs.length
   /** 所选公司可约时段（官方对象数组 → 槽位；选择器共用组件解析） */
   const slots = React.useMemo(() => parsePickupSlots(selOption?.channelScheduleTimeList), [selOption])
 
@@ -240,7 +244,7 @@ function PackingStep({ store, rows, onOpenChange, onDone, index, count, factoryD
     setPickTimeMs(null)
   }
 
-  const fetchLogistics = (kg: number | undefined, vol: string | undefined, addrId: number | null, packages: number) => {
+  const fetchLogistics = (kg: number | undefined, vol: string | undefined, addrId: number, packages: number) => {
     clearQuote()
     const first = rows[0]
     if (!first?.receiveAddress) {
@@ -270,7 +274,7 @@ function PackingStep({ store, rows, onOpenChange, onDone, index, count, factoryD
         const r = await getLogisticsMatchAction({
           ...input,
           receiveAddressInfo: first.receiveAddress!,
-          deliveryAddressId: addrId ?? first.deliveryAddressId ?? 0,
+          deliveryAddressId: addrId,
           predictTotalPackageWeight: estimate.kg * 1000,
           subWarehouseId: first.subWarehouseId ?? 0,
           totalPackageNum: packages,
@@ -288,13 +292,25 @@ function PackingStep({ store, rows, onOpenChange, onDone, index, count, factoryD
   React.useEffect(() => {
     let cancelled = false
     const packages = Math.max(1, totalPackages)
-    const addr = rows[0]?.deliveryAddressId ?? null
     setPkgNum(String(packages))
-    setAddressId(addr)
-    getMallAddressesAction(store).then(r => {
-      if (!cancelled && r.ok) setMallAddrs(r.rows)
+    // 先核对操作店的仓库，再用同一地址比价和提交。旧地址失效时由用户选择新地址。
+    void getMallAddressesAction(store).catch(() => null).then(r => {
+      if (cancelled) return
+      if (!r?.ok || !r.rows.length) {
+        setAddressError(r && !r.ok ? r.error : "未取得当前操作店铺的发货仓库，请核对后重新打开")
+        return
+      }
+      setMallAddrs(r.rows)
+      const addresses = new Set(rows.map(row => row.deliveryAddressId))
+      const addr = r.rows.find(a => addresses.has(a.id))
+      if (!addr || addresses.size !== 1) {
+        setAddressError(addresses.size > 1 ? "本批发货地址不一致，请选择本次发货仓库并重新比价" :
+          "原发货地址在当前操作店铺不可用，请选择发货仓库并重新比价")
+        return
+      }
+      setAddressId(addr.id)
+      fetchLogistics(undefined, undefined, addr.id, packages)
     })
-    fetchLogistics(undefined, undefined, addr, packages)
     return () => {
       cancelled = true
       current.current = null
@@ -304,12 +320,12 @@ function PackingStep({ store, rows, onOpenChange, onDone, index, count, factoryD
 
   const submitPacking = () => {
     const opt = selOption
-    if (opt?.expressCompanyId == null || !opt.expressCompanyName || !validVolume(volume.trim())) return
+    if (!selAddr || opt?.expressCompanyId == null || !opt.expressCompanyName || !validVolume(volume.trim())) return
     startSending(async () => {
       const r = await sendPackingAction({
         store,
         deliveryOrderSns: sns,
-        deliveryAddressId: addressId ?? rows[0]?.deliveryAddressId ?? 0,
+        deliveryAddressId: selAddr.id,
         predictPackageVolume: volume.trim(),
         factoryDirect: factoryDirect || undefined,
         payload: {
@@ -341,6 +357,7 @@ function PackingStep({ store, rows, onOpenChange, onDone, index, count, factoryD
         <SheetHeader className="border-b px-5 py-4">
           <SheetTitle className="text-base">装箱发货{count > 1 && ` · 第 ${index + 1} / ${count} 批`}</SheetTitle>
           <SheetDescription className="text-xs">
+            <span className="mb-1 block font-medium text-foreground">操作店铺 {storeLabel}</span>
             本批 {sns.length} 单，使用平台推荐物流。{count > 1 && "每批最多 50 单，请分别核对重量、体积和报价。"}成功后转入「待仓库收货」。
           </SheetDescription>
         </SheetHeader>
@@ -402,7 +419,7 @@ function PackingStep({ store, rows, onOpenChange, onDone, index, count, factoryD
                   min={1}
                   step={1}
                   value={weightKg}
-                  disabled={loading || sending}
+                  disabled={fieldsDisabled}
                   onChange={(e) => { setWeightKg(e.target.value); clearQuote() }}
                   placeholder="系统预估自动回填"
                 />
@@ -413,7 +430,7 @@ function PackingStep({ store, rows, onOpenChange, onDone, index, count, factoryD
                 <Input
                   className="h-8 text-xs tabular-nums"
                   value={volume}
-                  disabled={loading || sending}
+                  disabled={fieldsDisabled}
                   onChange={(e) => { setVolume(e.target.value); setNotice(""); clearQuote() }}
                   placeholder="官方预估自动回填"
                 />
@@ -429,7 +446,7 @@ function PackingStep({ store, rows, onOpenChange, onDone, index, count, factoryD
                   inputMode="numeric"
                   min={1}
                   value={pkgNum}
-                  disabled={loading || sending}
+                  disabled={fieldsDisabled}
                   onChange={(e) => { setPkgNum(e.target.value); clearQuote() }}
                 />
                 <p className="text-[11px] text-muted-foreground">填写交接给快递公司的预估箱数</p>
@@ -440,17 +457,18 @@ function PackingStep({ store, rows, onOpenChange, onDone, index, count, factoryD
                 </Label>
                 <Select
                   items={mallAddrs.map((a) => ({ value: String(a.id), label: a.label }))}
-                  value={String(addressId ?? rows[0]?.deliveryAddressId ?? "")}
-                  disabled={loading || sending}
+                  value={selAddr ? String(selAddr.id) : null}
+                  disabled={fieldsDisabled}
                   onValueChange={(v) => {
                     if (!v) return
                     setAddressId(Number(v))
+                    setAddressError("")
                     // 仓库变化影响比价口径，清空已选公司
                     clearQuote()
                   }}
                 >
-                  <SelectTrigger className="h-8 text-xs">
-                    <SelectValue placeholder={mallAddrs.length === 0 ? "地址加载中…" : "选择发货仓库"} />
+                  <SelectTrigger className="h-8 w-full min-w-0 text-xs" aria-label="发货仓库">
+                    <SelectValue placeholder={!mallAddrs.length && !addressError ? "地址加载中…" : "选择发货仓库"} />
                   </SelectTrigger>
                   {/* 弹层默认锁触发器宽（w-(--anchor-width)），地址长会被截断——放宽，项内自显全文 */}
                   <SelectContent className="w-auto min-w-72 max-w-[26rem]">
@@ -465,6 +483,7 @@ function PackingStep({ store, rows, onOpenChange, onDone, index, count, factoryD
               </div>
             </div>
 
+            {addressError && <p role="status" className="text-xs text-amber-700 dark:text-amber-400">{addressError}</p>}
             {notice && <p className="text-xs text-amber-700 dark:text-amber-400">{notice}</p>}
             {matchInfo && (
               <div className="flex flex-wrap gap-x-4 gap-y-1 rounded-md bg-muted/40 px-2.5 py-2 text-[11px] text-muted-foreground">
@@ -490,8 +509,8 @@ function PackingStep({ store, rows, onOpenChange, onDone, index, count, factoryD
                   variant="outline"
                   size="sm"
                   className="h-7 text-xs"
-                  onClick={() => fetchLogistics(weightKg ? Number(weightKg) : undefined, volume.trim() || undefined, addressId, Number(pkgNum))}
-                  disabled={loading || sending}
+                  onClick={() => selAddr && fetchLogistics(weightKg ? Number(weightKg) : undefined, volume.trim() || undefined, selAddr.id, Number(pkgNum))}
+                  disabled={loading || sending || !selAddr}
                 >
                   {loading ? <DashRing className="size-3.5" /> : <RefreshCw className="size-3.5" />} 重新比价
                 </Button>
@@ -611,6 +630,7 @@ function PackingStep({ store, rows, onOpenChange, onDone, index, count, factoryD
             disabled={
               sending ||
               loading ||
+              !selAddr ||
               selOption?.expressCompanyId == null ||
               !selOption?.expressCompanyName
             }

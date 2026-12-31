@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
-import { selectedShipStores, shipmentGroups, uniqueTargets, type ShipTarget } from "@/lib/temu/auto-shipment"
+import {
+  packingDestinationError, reservationFocus, selectedShipStores, shipmentGroups, shipmentRoutes,
+  uniqueTargets, type ShipTarget,
+} from "@/lib/temu/auto-shipment"
 import { defaultPickup, parsePickupSlots, pickupMs, validPickup } from "@/lib/temu/pickup-windows"
 import { logisticsBatchKg } from "@/lib/temu/shipping-estimates"
 import { packingBatches } from "@/components/temu/ship-packing-estimate"
@@ -205,6 +208,58 @@ it("退出时停止后续申请，未确认操作店不读取该店资料", asyn
   expect(api.getMallAddressesAction.mock.calls).toEqual([["A"], ["B"]])
   expect(api.requestShipBoxMarkQuiet).toHaveBeenCalledTimes(1)
   expect(api.readReservationPackagesAction).not.toHaveBeenCalled()
+})
+
+it("操作店原地址失效时不借用默认仓，也不换店申请标签", async () => {
+  const row = { ...order("A"), deliveryAddressId: 999 }
+  setup([row])
+  const result = await prepare([row])
+  expect(result.groups).toEqual([])
+  expect(result.issues).toMatchObject([{ storeId: "A", state: "skipped", reason: expect.stringContaining("原发货地址") }])
+  expect(api.getMallAddressesAction.mock.calls).toEqual([["A"]])
+  expect(api.requestShipBoxMarkQuiet).not.toHaveBeenCalled()
+  expect(api.readReservationPackagesAction).not.toHaveBeenCalled()
+})
+
+it("按请求的店铺和单号核对，忽略异店镜像和批次外返回的单据", async () => {
+  const target = order("A", "shared")
+  api.getReservationRowsAction.mockResolvedValue({
+    ok: true, issues: [], rows: [order("B", "shared"), order("A", "other")],
+    confirmedShipments: [{ ...order("B", "shared"), state: "accepted" }],
+  })
+  const result = await prepare([target])
+  expect(result.groups).toEqual([])
+  expect(result.issues).toMatchObject([{ storeId: "A", deliveryOrderSn: "shared", state: "skipped" }])
+  expect(api.requestShipBoxMarkQuiet).not.toHaveBeenCalled()
+  const uncertain = { ...target, state: "uncertain" as const, reason: "待核实" }
+  expect(await reviewUncertain([uncertain])).toEqual([uncertain])
+})
+
+it("未确认店铺的跳过项保留在明细中，不能用展示店回查失败批次", () => {
+  const ambiguous = { ...order("B"), confirmed: false, state: "skipped" as const, reason: "多店可见" }
+  const failed = { ...order("A"), state: "failed" as const, reason: "明确失败" }
+  const accepted = { ...order("C"), state: "accepted" as const, reason: "" }
+  expect(reservationFocus([ambiguous, failed])).toEqual({
+    status: "pending", targets: [failed], results: [ambiguous, failed],
+  })
+  expect(reservationFocus([ambiguous, failed, accepted])).toEqual({
+    status: "shipping", targets: [accepted], results: [ambiguous, failed, accepted],
+  })
+})
+
+it("同一收货仓下地址变化后，快捷勾选和预约拆组，手动装箱不混用首单地址", () => {
+  const receiveAddress = { receiverName: "测试", phone: "", provinceName: "", provinceCode: 1,
+    cityName: "", cityCode: 2, districtName: "", districtCode: 3, detailAddress: "北门" }
+  const first = { ...order("A", "first"), receiveAddress }
+  const second = { ...order("A", "second"), receiveAddress: { ...receiveAddress } }
+  const changed = { ...second, receiveAddress: { ...receiveAddress, detailAddress: "南门" } }
+  expect(packingDestinationError([first, second])).toBe("")
+  expect(packingDestinationError([first, changed])).toContain("分批装箱")
+  expect(packingDestinationError([first, { ...second, receiveAddress: null }])).toContain("缺少")
+  expect(packingDestinationError([first, { ...second, subWarehouseId: 602 }])).toContain("分批装箱")
+  expect(shipmentRoutes([first, second])).toHaveLength(1)
+  expect(shipmentRoutes([first, changed])).toHaveLength(2)
+  expect(shipmentGroups([first, changed]).map(group => group.rows)).toEqual([[first], [changed]])
 })
 
 it("25 单跨页核对只发给对应店铺，非本批单不参与，演示店不占真实库存", async () => {

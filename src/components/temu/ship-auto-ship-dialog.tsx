@@ -31,7 +31,7 @@ import { LogisticsPrefEditor } from "./ship-logistics-pref-editor"
 import { AutoShipGroupCard } from "./ship-auto-ship-group-card"
 import { projectStock } from "./ship-auto-ship-plan"
 import { DEFAULT_RUNTIME, type GroupRuntime, type RowState } from "./ship-auto-ship-shared"
-import type { ShipStoreOption } from "./ship-store-picker"
+import { shipStoreLabel, type ShipStoreOption } from "./ship-store-picker"
 
 function issueFor(rt: GroupRuntime) {
   if (rt.error) return rt.error
@@ -133,13 +133,13 @@ export function AutoShipDialog({ targets, shops, onClose, onDone }: {
     }
   }
   const count = eligible.reduce((sum, g) => sum + g.rows.length, 0)
+  const needsStore = !waiting && !count && issues.length > 0 && !issues.some(row => row.confirmed)
   // 优先级决定哪几单可发。按最终提交的组序展示扣减前后余额，跳过的单据不占用预览库存。
   const displayStock = !plan || waiting ? plan?.stock : projectStock(
     eligible.flatMap(g => g.rows.filter(row => !row.isDemo)), plan.inv,
   )
   function storeName(id: string) {
-    const shop = shops.find(s => s.id === id)
-    return shop ? shop.appName + " / " + shop.name : "店铺待核实"
+    return shipStoreLabel(shops.find(s => s.id === id))
   }
 
   async function run() {
@@ -223,7 +223,7 @@ export function AutoShipDialog({ targets, shops, onClose, onDone }: {
             <p className="flex items-center gap-2 font-medium"><TriangleAlert className="size-4" />本次不提交 {issues.length} 单</p>
             <div className="max-h-36 overflow-auto">
               {issues.map(row => <p key={row.deliveryOrderSn} className="break-all py-0.5">
-                {storeName(row.storeId)} · {row.deliveryOrderSn} · {row.reason}
+                {row.confirmed ? storeName(row.storeId) : "操作店铺待核实"} · {row.deliveryOrderSn} · {row.reason}
               </p>)}
             </div>
           </section>}
@@ -262,10 +262,10 @@ export function AutoShipDialog({ targets, shops, onClose, onDone }: {
               {plan && (waiting ? "正在预估和比价…" : `可提交 ${count} 单 · 不提交 ${issues.length} 单`)}
             </span>
             <Button variant="outline" size="sm" onClick={onClose}>关闭</Button>
-            {(error || (!waiting && issues.length > 0)) && <Button variant="outline" size="sm"
+            {(error || (!waiting && !needsStore && issues.length > 0)) && <Button variant="outline" size="sm"
               disabled={prefDirty} onClick={() => reload(invLinked)}>重新核对</Button>}
-            {!waiting && !count && issues.length > 0 && <Button size="sm" onClick={() => onDone(issues)}>
-              查看未提交单据
+            {!waiting && !count && issues.length > 0 && <Button size="sm" onClick={needsStore ? onClose : () => onDone(issues)}>
+              {needsStore ? "返回选择操作店铺" : "查看未提交单据"}
             </Button>}
             <Button size="sm" disabled={waiting || !count} onClick={() => void run()}>
               <Zap className="size-3.5" /> 确认发货（{count} 单）

@@ -14,6 +14,10 @@ import styles from "./ship-store-picker.module.css"
 
 export interface ShipStoreOption { id: string; name: string; appId: string | null; appName: string; isShippingMain: boolean }
 
+export function shipStoreLabel(shop: ShipStoreOption | undefined) {
+  return shop ? `${shop.appName} / ${shop.name}` : "店铺待核实"
+}
+
 const ALL_SUBJECTS = "__all__"
 
 function OptionName({ name }: { name: string }) {
@@ -97,7 +101,7 @@ export function ShipStorePicker({ shops, ids, operator, multi = false, defaultMu
       }
       setOpen(nextOpen)
     }}>
-      <TooltipHint text={multipleSelected ? `${triggerLabel} · 操作店铺 ${current?.name ?? ""}` : triggerLabel}>
+      <TooltipHint text={multipleSelected ? `${triggerLabel} · 操作店铺 ${shipStoreLabel(current)}` : triggerLabel}>
         <PopoverTrigger
           aria-label={`选择店铺，${triggerLabel}`}
           render={<Button variant="outline" className="w-48 min-w-0 shrink justify-between gap-1 px-1.5 text-xs" disabled={!shops.length && !allowAll} />}

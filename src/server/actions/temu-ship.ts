@@ -321,8 +321,10 @@ const STATUS_PRESET: Record<string, number[] | undefined> = {
 export interface TemuShipOrderRow {
   storeId: string
   sourceStoreIds: string[]
-  /** 跨店列表保留已核实的操作店，同单多店且无法唯一匹配时为空。 */
+  /** 单店可见时用该店，多店可见时仅用同状态的当前操作店。 */
   reservationStoreId?: string | null
+  /** 仓库筛选展示别店镜像时，装箱必须使用操作店自己的地址、标签和包裹。 */
+  operatorRow?: TemuShipOrderRow
   deliveryOrderSn: string
   inventoryRegion: number | null
   subPurchaseOrderSn: string | null
@@ -732,7 +734,7 @@ export async function getTemuShipOrdersAction(input: unknown) {
     const pageStores = batch ? [...new Set(page.map(r => r.storeId))] : ids
     const pageScope = batch ? new Map(pageStores.map(id => [id, sns.filter(sn => batchOwners.get(sn) === id)])) : undefined
     const [copies, packages] = await Promise.all([
-      db.select({ order: temuShipOrders, productStoreId: temuProducts.storeId, productName: temuProducts.productName,
+      db.select({ order: temuShipOrders, productName: temuProducts.productName,
         mainImageCosUrl: temuProducts.mainImageCosUrl, mainImageUrl: temuProducts.mainImageUrl })
         .from(temuShipOrders).leftJoin(temuProducts, and(eq(temuProducts.storeId, temuShipOrders.storeId),
           sql`${temuShipOrders.productSkcId}::text = ${temuProducts.productSkcId}`))
@@ -740,19 +742,30 @@ export async function getTemuShipOrdersAction(input: unknown) {
       db.select({ store: temuShipPackages.storeId, sn: temuShipPackages.deliveryOrderSn, pkg: temuShipPackages.packageSn })
         .from(temuShipPackages).where(and(inArray(temuShipPackages.storeId, pageStores), inArray(temuShipPackages.deliveryOrderSn, sns))),
     ])
-    const addresses = new Map(await Promise.all(stores.filter(s => copies.some(c =>
+    const displayStores = new Set(page.map(row => row.storeId))
+    if (q.statusPreset === "pending" && !batch) displayStores.add(q.store)
+    const addresses = new Map(await Promise.all(stores.filter(s => displayStores.has(s.id) && copies.some(c =>
       c.order.storeId === s.id && c.order.deliveryAddressId != null)).map(async s =>
       [s.id, await loadMallAddressLabels(s)] as const)))
+    function mapCopy(copy: ShipOrderViewRow) {
+      const { storeId, deliveryOrderSn } = copy.order
+      const pkgs = packages.filter(p => p.store === storeId && p.sn === deliveryOrderSn).map(p => p.pkg)
+      return mapShipOrderRows([copy], new Map([[deliveryOrderSn, pkgs]]), addresses.get(storeId) ?? new Map())[0]!
+    }
     for (const row of page) {
       const visible = copies.filter(c => c.order.deliveryOrderSn === row.sn)
       const copy = visible.find(c => c.order.storeId === row.storeId && c.order.status === row.status)
       if (!copy) continue
-      const id = copy.order.storeId
-      const pkgMap = new Map([[row.sn, packages.filter(p => p.store === id && p.sn === row.sn).map(p => p.pkg)]])
-      const [mapped] = mapShipOrderRows([copy], pkgMap, addresses.get(id) ?? new Map())
-      const candidates = visible.filter(c => c.order.status === row.status && c.productStoreId)
-      const reservationStoreId = visible.length === 1 ? id : candidates.length === 1 ? candidates[0]!.order.storeId : null
-      result.push({ ...mapped, reservationStoreId, sourceStoreIds: visible.map(c => c.order.storeId).sort() })
+      // 同一物理单可在多个店铺查询。商品档案归属不能决定预约时用哪个店铺的凭证。
+      // 回执批次已由 pageScope 限定为一店，普通独家订单也沿用其唯一来源。
+      const operator = visible.find(c => c.order.storeId === q.store && c.order.status === row.status)
+      const reservationStoreId = visible.length === 1 ? row.storeId : operator?.order.storeId ?? null
+      result.push({
+        ...mapCopy(copy),
+        reservationStoreId,
+        sourceStoreIds: visible.map(c => c.order.storeId).sort(),
+        ...(row.status === 0 && operator && operator !== copy ? { operatorRow: mapCopy(operator) } : {}),
+      })
     }
   }
   const matchingSns = batch && q.statusPreset === "pending"

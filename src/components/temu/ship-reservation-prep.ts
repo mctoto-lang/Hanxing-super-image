@@ -106,8 +106,18 @@ export async function prepareReservation(
         part.forEach(row => skip(row, res?.error ?? "发货单状态核对失败"))
         continue
       }
-      issues.push(...res.issues.map(issue => ({ ...issue, confirmed: true })))
-      for (const row of res.rows) {
+      for (const target of part) {
+        const matches = (row: ShipTarget) => row.storeId === store && row.deliveryOrderSn === target.deliveryOrderSn
+        const issue = res.issues.find(matches)
+        if (issue) {
+          issues.push({ ...issue, confirmed: true })
+          continue
+        }
+        const row = res.rows.find(matches)
+        if (!row) {
+          skip(target, "未取得操作店铺的发货单，请刷新核对")
+          continue
+        }
         const id = row.deliveryAddressId ?? address.rows.find(a => a.isDefault)?.id ?? address.rows[0]!.id
         if (!address.rows.some(a => a.id === id)) {
           skip({ ...row, confirmed: true }, "原发货地址已不可用，请核对店铺仓库")
@@ -168,6 +178,7 @@ export async function prepareReservation(
         progress(`核对包裹号 · ${ready.length} / ${eligible.length} 单`)
         const found = await readReservationPackagesAction({ store, sns }).catch(() => [])
         for (const { sn, result } of found) {
+          if (!sns.includes(sn)) continue
           if (!result.ok) { failed.add(sn); reasons.set(sn, result.error); continue }
           const packages = [...new Map(result.rows.filter(p => p.packageSn?.trim()).map(p => [p.packageSn, p])).values()]
           const expected = part.find(r => r.deliveryOrderSn === sn)?.deliverPackageNum
@@ -200,7 +211,11 @@ export async function reviewUncertain(results: ShipOutcome[]) {
   for (const [store, rows] of byStore(results.filter(r => r.state === "uncertain" && r.confirmed))) {
     for (const part of chunk(rows, 20)) {
       const r = await getReservationRowsAction({ store, deliveryOrderSns: numbers(part) }).catch(() => null)
-      if (r?.ok) for (const row of r.confirmedShipments) confirmed.set(row.deliveryOrderSn, row)
+      if (r?.ok) for (const row of r.confirmedShipments) {
+        if (row.storeId === store && part.some(target => target.deliveryOrderSn === row.deliveryOrderSn)) {
+          confirmed.set(row.deliveryOrderSn, row)
+        }
+      }
     }
   }
   return results.map(row => confirmed.get(row.deliveryOrderSn) ?? row)

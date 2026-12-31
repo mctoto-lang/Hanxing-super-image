@@ -1,7 +1,6 @@
 "use client"
 
 import * as React from "react"
-import { toast } from "sonner"
 
 import {
   Sheet,
@@ -12,6 +11,7 @@ import {
 } from "@/components/ui/sheet"
 import { getProductionOrderDetailAction } from "@/server/actions/inventory-production"
 import { LogisticsSection } from "./logistics-section"
+import { OrderBatchSummary } from "./order-batch-summary"
 import { cn } from "@/lib/utils"
 import { formatDateTime } from "@/lib/datetime"
 import { InvBadge } from "../inv-badge"
@@ -23,9 +23,7 @@ import {
   PRODUCTION_STATUS_LABELS,
 } from "../labels"
 
-/** 生产单详情右抽屉（对齐货号详情抽屉模板：border-b 头部 + 滚动体分区）：
- *  直发记录 + 入库/直发流水（含冲正） */
-
+/** 生产单详情右抽屉：批次信息、成品物流、直发记录和库存流水。 */
 export function OrderDetailSheet({
   orderId,
   onOpenChange,
@@ -33,9 +31,10 @@ export function OrderDetailSheet({
   orderId: string | null
   onOpenChange: (open: boolean) => void
 }) {
-  const [loaded, setData] = React.useState<Awaited<
-    ReturnType<typeof getProductionOrderDetailAction>
-  > | null>(null)
+  const [loaded, setData] = React.useState<{
+    id: string
+    result: Awaited<ReturnType<typeof getProductionOrderDetailAction>>
+  } | null>(null)
   const [, startLoad] = React.useTransition()
 
   React.useEffect(() => {
@@ -48,27 +47,27 @@ export function OrderDetailSheet({
     startLoad(async () => {
       try {
         const r = await getProductionOrderDetailAction(orderId)
-        if (!active) return
-        if (r.ok) setData(r)
-        else toast.error(r.error)
-      } catch { if (active) toast.error("读取生产单详情失败") }
+        if (active) setData({ id: orderId, result: r })
+      } catch {
+        if (active) setData({ id: orderId, result: { ok: false, error: "读取生产单详情失败，请重新打开" } })
+      }
     })
     return () => { active = false }
   }, [orderId])
 
-  const data = loaded?.ok && loaded.order.id === orderId ? loaded : null
+  const result = loaded?.id === orderId ? loaded.result : null
+  const data = result?.ok && result.order.id === orderId ? result : null
   const order = data?.order ?? null
-  const remain = order ? order.quantity - order.directQty - order.shippedQty : 0
 
   return (
     <Sheet open={Boolean(orderId)} onOpenChange={onOpenChange}>
       <SheetContent
-        className="flex h-full w-full flex-col gap-0 p-0 sm:max-w-[520px]"
+        className="flex h-full flex-col gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-[520px]"
         overlayBlur={false}
       >
         <SheetHeader className="border-b px-5 py-4">
-          <SheetTitle className="flex items-center gap-2.5">
-            {data?.ok && data.product.imageUrl ? (
+          <SheetTitle className="flex items-center gap-2.5 pr-9">
+            {data?.product.imageUrl ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img
                 src={data.product.imageUrl}
@@ -77,11 +76,11 @@ export function OrderDetailSheet({
               />
             ) : null}
             <span className="min-w-0 flex-1">
-              <span className="block truncate font-normal">
-                {data?.ok ? data.product.productCode : ""}
+              <span className="block wrap-anywhere">
+                {data?.product.productCode ?? "生产单详情"}
               </span>
-              <span className="block truncate text-sm font-normal text-muted-foreground">
-                {data?.ok ? data.product.name : ""}
+              <span className="line-clamp-2 text-sm font-normal wrap-anywhere text-muted-foreground">
+                {data?.product.name}
               </span>
             </span>
             {order ? (
@@ -93,31 +92,32 @@ export function OrderDetailSheet({
               </InvBadge>
             ) : null}
           </SheetTitle>
-          <SheetDescription className="pt-1">
-            {order
-              ? `${data?.ok ? data.factory.code : ""} · 数量 ${order.quantity} · 直发 ${order.directQty} · 入库 ${order.shippedQty} · 余量 ${remain}`
-              : ""}
+          <SheetDescription className="pt-1 text-xs wrap-anywhere">
+            {data ? `工厂 ${data.factory.code} · ${data.factory.name}` :
+              result && !result.ok ? result.error : "正在读取生产单…"}
           </SheetDescription>
         </SheetHeader>
 
-        <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-5 py-4 scrollbar-hide">
-          {data && <LogisticsSection key={data.order.id} orderId={data.order.id} initial={data.logistics} />}
+        {data && <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
+          <OrderBatchSummary order={data.order} />
+          <LogisticsSection key={data.order.id} orderId={data.order.id} initial={data.logistics} />
           <section>
             <h4 className="mb-2 text-xs font-normal text-muted-foreground">直发记录</h4>
             <div className="space-y-1.5">
-              {(data?.ok ? data.ships : []).map((s) => (
+              {data.ships.map((s) => (
                 <div
                   key={s.id}
-                  className="flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs wrap-anywhere"
                 >
                   <span>{s.shipDate}</span>
                   <span>{s.destType === "temu" ? "TEMU 直发" : "直发自有仓"}</span>
                   <span className="font-normal tabular-nums">{s.qty} 件</span>
-                  <span className="text-muted-foreground">箱 {s.boxQty ?? "—"}</span>
-                  <span className="text-muted-foreground">{s.temuRef ?? s.note ?? ""}</span>
+                  <span className="text-muted-foreground">{s.boxQty ?? "—"} 箱</span>
+                  {s.temuRef && <span className="text-muted-foreground">{s.temuRef}</span>}
+                  {s.note && <span className="w-full whitespace-pre-wrap text-muted-foreground">{s.note}</span>}
                 </div>
               ))}
-              {data?.ok && data.ships.length === 0 ? (
+              {data.ships.length === 0 ? (
                 <p className="text-xs text-muted-foreground">无直发记录</p>
               ) : null}
             </div>
@@ -127,10 +127,10 @@ export function OrderDetailSheet({
               入库/直发流水（含冲正）
             </h4>
             <div className="space-y-1.5">
-              {(data?.ok ? data.movements : []).map((m) => (
+              {data.movements.map((m) => (
                 <div
                   key={m.id}
-                  className="flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs wrap-anywhere"
                 >
                   <InvBadge className={MOVEMENT_TYPE_BADGE[m.type] ?? ""}>
                     {MOVEMENT_TYPE_LABELS[m.type] ?? m.type}
@@ -148,12 +148,12 @@ export function OrderDetailSheet({
                   <span className="text-muted-foreground">{formatDateTime(m.createdAt)}</span>
                 </div>
               ))}
-              {data?.ok && data.movements.length === 0 ? (
+              {data.movements.length === 0 ? (
                 <p className="text-xs text-muted-foreground">无流水</p>
               ) : null}
             </div>
           </section>
-        </div>
+        </div>}
       </SheetContent>
     </Sheet>
   )

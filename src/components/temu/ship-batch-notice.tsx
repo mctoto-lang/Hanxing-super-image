@@ -3,8 +3,8 @@
 import { useTransition } from "react"
 import { reviewUncertain } from "./ship-reservation-prep"
 import { Button } from "@/components/ui/button"
-import type { ShipFocus, ShipTarget } from "@/lib/temu/auto-shipment"
-import type { ShipStoreOption } from "./ship-store-picker"
+import { reservationFocus, type ShipFocus, type ShipTarget } from "@/lib/temu/auto-shipment"
+import { shipStoreLabel, type ShipStoreOption } from "./ship-store-picker"
 
 const labels = { accepted: "已受理", failed: "明确失败", skipped: "已跳过", uncertain: "待核实" }
 
@@ -31,9 +31,7 @@ export function ShipBatchNotice({ batch, shops, visible, retry, update, exit }: 
         <div className="ml-auto flex flex-wrap gap-2">
           {!!uncertain.length && <Button variant="outline" size="sm" disabled={checking} onClick={() => startChecking(async () => {
             const reviewed = await reviewUncertain(results)
-            const accepted = reviewed.filter(row => row.state === "accepted")
-            update({ ...batch, results: reviewed, status: accepted.length ? "shipping" : "pending",
-              targets: accepted.length ? accepted : reviewed })
+            update({ ...batch, ...reservationFocus(reviewed) })
           })}>{checking ? "核对中…" : "核对待核实单"}</Button>}
           {!!retryable.length && <Button variant="outline" size="sm" disabled={checking} onClick={() => retry(retryable)}>仅重试异常单（{retryable.length}）</Button>}
           <Button variant="ghost" size="sm" disabled={checking} onClick={exit}>退出本批</Button>
@@ -48,7 +46,7 @@ export function ShipBatchNotice({ batch, shops, visible, retry, update, exit }: 
         <div className="max-h-32 overflow-auto">
           {details.map(row => <div key={row.deliveryOrderSn} className="flex flex-wrap items-center gap-2 py-1">
             <span className="font-medium">{labels[row.state]}</span>
-            <span>{shops.find(s => s.id === row.storeId)?.name}</span>
+            <span>{row.confirmed ? shipStoreLabel(shops.find(s => s.id === row.storeId)) : "操作店铺待核实"}</span>
             <span className="font-mono">{row.deliveryOrderSn}</span>
             <span>{row.reason}</span>
             {retryable.includes(row) && <Button variant="link" size="sm" className="h-6" disabled={checking} onClick={() => retry([row])}>单独重试</Button>}

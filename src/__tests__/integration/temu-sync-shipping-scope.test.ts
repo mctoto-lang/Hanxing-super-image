@@ -3,7 +3,7 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest"
 import { and, eq, inArray } from "drizzle-orm"
 import { db } from "@/db/client"
 import { enterprises, users, temuApps, temuStores, temuProducts, temuSalesOverviews,
-  temuAdsDailies, temuShipOrders, temuPriorityLinks, inventoryMovements, inventoryProducts, inventoryStocks, inventoryWarehouses } from "@/db/schema"
+  temuAdsDailies, temuShipOrders, temuShipPackages, temuPriorityLinks, inventoryMovements, inventoryProducts, inventoryStocks, inventoryWarehouses } from "@/db/schema"
 import { MODULE_NAMES } from "@/db/schema/_shared"
 import { encrypt } from "@/lib/crypto"
 import { getTemuProductsPageAction, setTemuShippingMainAction } from "@/server/actions/temu"
@@ -13,6 +13,7 @@ import {
 } from "@/server/actions/temu-ship"
 import { quoteReservationAction, sendReservationAction } from "@/server/actions/temu-reservation"
 import { prepareReservation, reservationEstimate } from "@/components/temu/ship-reservation-prep"
+import { packingRowsForStore, reservationTarget } from "@/lib/temu/auto-shipment"
 import { recordSyncResult, syncErrorText } from "@/server/services/temu-sync-issues"
 import { temuDayStr } from "@/server/services/temu-time"
 
@@ -219,6 +220,7 @@ it("镜像单的物流商筛选、仓库筛选和展示使用同一店铺快照"
 it("打包标签、运单标签和预约装箱只使用操作店的凭证", { timeout: 20_000 }, async () => {
   await db.insert(temuShipOrders).values([
     { storeId: x, deliveryOrderSn: "A-1", expressDeliverySn: "waybill-A" },
+    { storeId: x, deliveryOrderSn: "B-1", expressDeliverySn: "waybill-B" },
     { storeId: y, deliveryOrderSn: "B-1", expressDeliverySn: "waybill-B" },
     { storeId: y, deliveryOrderSn: "B-2", expressDeliverySn: "waybill-B" },
   ].map(order => ({ ...order, expressCompanyId: 123, status: 0, contentHash: "fixture", capturedAt: new Date() })))
@@ -350,21 +352,45 @@ it("单张预约查询连续两次 SYSTEM_EXCEPTION，恢复后等待箱唛同�
   expect(calls.every(c => c.access_token === "test-0")).toBe(true)
 })
 
-it("多店镜像按唯一商品匹配，建单批次只关联回执店的地址、商品和包裹", async () => {
+it("多店镜像按操作店发货，商品匹配和仓库筛选不改提交店，建单批次只关联回执店", async () => {
   const sn = "RESERVATION-MIRROR"
   await db.insert(temuProducts).values({ storeId: y, productSkcId: "714151", productName: "所属店商品",
     skcStatus: 1, lastSeenAt: new Date() })
   await db.insert(temuShipOrders).values([x, y].map(storeId => ({
-    storeId, deliveryOrderSn: sn, productSkcId: 714151, deliveryAddressId: 101,
+    storeId, deliveryOrderSn: sn, productSkcId: 714151, deliveryAddressId: storeId === x ? 101 : 202,
+    isPrintBoxMark: storeId === x,
     status: 0, contentHash: "mirror", capturedAt: stamp,
+  })))
+  await db.insert(temuShipPackages).values([x, y].map(storeId => ({
+    storeId, deliveryOrderSn: sn, packageSn: storeId === x ? "PK-X" : "PK-Y", capturedAt: stamp,
   })))
   const calls: string[] = []
   vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
-    calls.push(JSON.parse(init.body).access_token)
-    return Response.json({ success: true, result: [{ id: 101, addressLabel: "地址" }] })
+    const { access_token } = JSON.parse(init.body)
+    calls.push(access_token)
+    return Response.json({ success: true, result: [{ id: access_token === "test-0" ? 101 : 202, addressLabel: "地址" }] })
   }))
   const scope = { store: x, stores: [x, y], statusPreset: "pending", deliveryOrderSn: sn }
-  expect(await getTemuShipOrdersAction(scope)).toMatchObject({ rows: [{ storeId: x, reservationStoreId: y }] })
+  const current = { storeId: x, deliveryAddressId: 101, isPrintBoxMark: true, productName: null, packageSns: ["PK-X"] }
+  expect(await getTemuShipOrdersAction(scope)).toMatchObject({ rows: [{ ...current, reservationStoreId: x }] })
+  expect(calls).toEqual(["test-0"])
+  expect(await getTemuShipOrdersAction({ ...scope, store: y })).toMatchObject({
+    rows: [{ storeId: y, reservationStoreId: y, deliveryAddressId: 202, packageSns: ["PK-Y"] }],
+  })
+  const filtered = await getTemuShipOrdersAction({ ...scope, warehouseStore: y, warehouseId: 202 })
+  if (!filtered.ok) throw new Error(filtered.error)
+  expect(filtered.rows).toMatchObject([{ storeId: y, deliveryAddressId: 202, reservationStoreId: x }])
+  expect(packingRowsForStore(filtered.rows, x)).toMatchObject([current])
+  const ambiguous = await getTemuShipOrdersAction({ ...scope, store: z, stores: [x, y, z] })
+  if (!ambiguous.ok) throw new Error(ambiguous.error)
+  expect(ambiguous.rows.map(reservationTarget)).toMatchObject([{ confirmed: false }])
+  expect(packingRowsForStore(ambiguous.rows, z)).toEqual([])
+  await db.insert(temuShipOrders).values({ storeId: z, deliveryOrderSn: sn, status: 1, contentHash: "older",
+    capturedAt: new Date(stamp.getTime() - 1000), syncedAt: new Date(stamp.getTime() - 1000) })
+  const stale = await getTemuShipOrdersAction({ ...scope, store: z, stores: [z, y, x] })
+  if (!stale.ok) throw new Error(stale.error)
+  expect(stale.rows).toMatchObject([{ status: 0, reservationStoreId: null }])
+  expect(packingRowsForStore(stale.rows, z)).toEqual([])
   calls.length = 0
   const batch = [{ storeId: y, deliveryOrderSn: sn }]
   expect(await getTemuShipOrdersAction({ ...scope, batch })).toMatchObject({
@@ -372,6 +398,81 @@ it("多店镜像按唯一商品匹配，建单批次只关联回执店的地址�
   })
   expect(calls).not.toContain("test-0")
   expect(await getTemuShipOrdersAction({ ...scope, batch: [...batch, { storeId: x, deliveryOrderSn: sn }] })).toMatchObject({ ok: false })
+})
+
+it("五张共享单走操作店，独家单仍可跨店预约，地址、包裹、报价和提交使用对应店铺", { timeout: 30_000 }, async () => {
+  const shared = Array.from({ length: 5 }, (_, i) => "SHARED-RESERVE-" + i)
+  const solo = "SOLO-RESERVE"
+  const code = "SHIP-SCOPE"
+  await db.insert(temuProducts).values({ storeId: y, productSkcId: "718222", productName: "只在另一店建档",
+    skcStatus: 1, lastSeenAt: stamp })
+  await db.insert(temuShipOrders).values([x, y].flatMap(storeId =>
+    (storeId === x ? shared : [...shared, solo]).map(deliveryOrderSn => ({
+      storeId, deliveryOrderSn, productSkcId: 718222, skcExtCode: code, deliveryAddressId: deliveryOrderSn === solo ? 202 : 101,
+      status: 0, contentHash: "mock", capturedAt: stamp,
+    }))))
+  const calls: Array<{ type: string; access_token: string; deliveryOrderSnList?: string[]; deliveryOrderSn?: string;
+    deliveryOrderSns?: string[]; deliveryAddressId?: number }> = []
+  const printed = new Set<string>()
+  const sent = new Set<string>()
+  vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+    const body = JSON.parse(init.body)
+    calls.push(body)
+    if (body.type === "bg.logistics.boxmarkinfo.get") {
+      for (const sn of body.deliveryOrderSnList) printed.add(sn)
+    }
+    if (body.type === "bg.shiporder.packing.send") {
+      for (const sn of body.deliveryOrderSnList) sent.add(sn)
+    }
+    const results: Record<string, unknown> = {
+      "bg.mall.address.get": [{ id: body.access_token === "test-0" ? 101 : 202, addressLabel: "本店仓库" }],
+      "bg.shiporderv2.get": { list: (body.deliveryOrderSnList ?? []).map((sn: string) => ({
+        ...receipt, deliveryOrderSn: sn, productSkcId: 718222, skcExtCode: code,
+        status: sent.has(sn) ? 1 : 0, isPrintBoxMark: printed.has(sn), deliveryAddressId: sn === solo ? 202 : 101,
+      })) },
+      "bg.logistics.boxmarkinfo.get": "mock-only",
+      "bg.shiporder.package.get": { packageInfo: [{ packageSn: "PK-" + body.deliveryOrderSn }] },
+      "bg.shiporderv3.logisticsmatch.get": { list: [{ expressCompanyId: 123, expressCompanyName: "预约",
+        predictId: 1, channelScheduleTimeList: [slot] }] },
+      "bg.shiporder.packing.send": { expressBatchSn: "mock-batch-" + body.deliveryAddressId },
+    }
+    return Response.json({ success: true, errorCode: 1000000, result: results[body.type] ?? {} })
+  }))
+  const list = await getTemuShipOrdersAction({ store: x, stores: [y, x], statusPreset: "pending", skcExtCode: code })
+  if (!list.ok) throw new Error(list.error)
+  expect(list.total).toBe(6)
+  expect(packingRowsForStore(list.rows, x).map(r => r.deliveryOrderSn).sort()).toEqual(shared)
+  const plan = await prepareReservation(list.rows.map(reservationTarget), false, new Set(), vi.fn(), () => false)
+  expect(plan.issues).toEqual([])
+  expect(plan.groups).toHaveLength(2)
+  for (const group of plan.groups) {
+    const sns = group.rows.map(row => row.deliveryOrderSn)
+    const own = group.store === x
+    expect(sns).toEqual(own ? shared : [solo])
+    expect(group.addressId).toBe(own ? 101 : 202)
+    const quote = await quoteReservationAction({ ...receipt, store: group.store, deliveryOrderSns: sns,
+      deliveryAddressId: group.addressId, totalPackageNum: sns.length, predictTotalPackageWeight: 5000, predictVolume: "0.2" })
+    if (!quote.ok) throw new Error(quote.error)
+    expect(await sendReservationAction({ store: group.store, quoteId: quote.quoteId, companyId: 123,
+      pickup: validTime, skipInventory: true })).toMatchObject({ ok: true })
+  }
+  const labels = calls.filter(c => c.type === "bg.logistics.boxmarkinfo.get")
+  expect(labels).toHaveLength(2)
+  expect(labels.find(c => c.access_token === "test-0")?.deliveryOrderSnList).toEqual(shared)
+  expect(labels.find(c => c.access_token === "test-2")?.deliveryOrderSnList).toEqual([solo])
+  const packages = calls.filter(c => c.type === "bg.shiporder.package.get")
+  expect(packages).toHaveLength(6)
+  for (const call of packages) {
+    expect(call.access_token).toBe(call.deliveryOrderSn === solo ? "test-2" : "test-0")
+  }
+  for (const type of ["bg.shiporderv3.logisticsmatch.get", "bg.shiporder.packing.send"]) {
+    const requests = calls.filter(c => c.type === type).map(c => ({
+      token: c.access_token, address: c.deliveryAddressId, sns: c.deliveryOrderSns ?? c.deliveryOrderSnList,
+    }))
+    expect(requests).toHaveLength(2)
+    expect(requests).toContainEqual({ token: "test-0", address: 101, sns: shared })
+    expect(requests).toContainEqual({ token: "test-2", address: 202, sns: [solo] })
+  }
 })
 
 it("预约绑定收货地址、逐单包数和具体报价，混合批次只将已提交单列为受理", { timeout: 30_000 }, async () => {

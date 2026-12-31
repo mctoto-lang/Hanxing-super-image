@@ -18,10 +18,12 @@ import {
   deleteFactoryAction,
   deleteProductionOrderAction,
   finishProductionOrderAction,
+  getProductionOrderDetailAction,
   listProductionOrdersAction,
   receiveProductionAction,
   registerFactoryShipAction,
   sendMaterialsAction,
+  updateProductionOrderAction,
 } from "@/server/actions/inventory-production"
 
 /**
@@ -116,6 +118,19 @@ async function getStock(pid: string, wid: string) {
     .where(and(eq(inventoryStocks.productId, pid), eq(inventoryStocks.warehouseId, wid)))
   return row?.qty ?? 0
 }
+
+it("生产单详情读取本批次的交货包装状态，修改包装记录不改变库存", async () => {
+  const before = await getStock(productId, mainWhId)
+  const input = { productId, factoryId, quantity: 30, productionDate: "2026-10-02" }
+  const created = await createProductionOrderAction({ ...input, packaged: false })
+  if (!created.ok) throw new Error(created.error)
+  const orderId = created.order.id
+  expect(await getProductionOrderDetailAction(orderId)).toMatchObject({ ok: true, order: { packaged: false } })
+  expect(await updateProductionOrderAction(orderId, { ...input, packaged: true })).toMatchObject({ ok: true })
+  expect(await getProductionOrderDetailAction(orderId)).toMatchObject({ ok: true, order: { packaged: true }, movements: [] })
+  expect(await getStock(productId, mainWhId)).toBe(before)
+  await deleteProductionOrderAction({ orderId, reason: "测试清理" })
+})
 
 describe("生产单五态 + 直发 + 入库 + 冲正", () => {
   let orderId: string
